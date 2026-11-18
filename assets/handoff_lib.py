@@ -25,7 +25,7 @@ from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 DATE_RE = re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
 FLEX_DATE_TOKEN_RE = re.compile(
@@ -42,9 +42,11 @@ NO_SPACE_PROGRESS_HEAD_RE = re.compile(r"^ {0,3}(#{2,3})(进度回写.*)$")
 LIST_ITEM_RE = re.compile(r"^([ \t]*)([-*+]|\d+[.)])(?:[ \t]+(.*)|[ \t]*)$")
 CHECKBOX_PREFIX_RE = re.compile(r"^\[([ xX]?)\](.*)$")
 PROMPT_TITLE_RE = re.compile(r"(?:📋|提示词)")
-STATE_RE = re.compile(r"🟠|⬜|⏳|🟡|🔵|✅|⛔|🗄")
+STATE_RE = re.compile(r"🟠|⬜|⏳|🟡|🔵|✅|⛔|🗄|⏸")
 CARD_STATE_LINE_RE = re.compile(r"^(?:[-*+][ \t]+)?\**状态\**[ \t]*[:：]\**(.*)$")
 CLOSED = ("✅", "🗄")
+PAUSED = ("⏸",)
+SELF_CHECK_OK_TYPES = ("格式整理", "数据与出图")
 
 PLACEHOLDER_SPAN_RE = re.compile(
     r"【\s*(?:待填|TODO|fill)(?:[^【】\n]|【[^【】\n]*】)*】"
@@ -902,7 +904,7 @@ def extract_valid_card_id(stem: str) -> str:
 
 
 def collect_active_card_ids(root: Path, cfg: HandoffConfig) -> list[str]:
-    """Return card IDs of active task cards (parsed state present and not in ✅/🗄️) under cards_dir."""
+    """Return card IDs of active task cards (parsed state present and not in ✅/🗄️/⏸️) under cards_dir."""
     cards_dir = root / cfg.cards_dir
     if not cards_dir.is_dir():
         return []
@@ -912,7 +914,7 @@ def collect_active_card_ids(root: Path, cfg: HandoffConfig) -> list[str]:
         if "复核" in fp.stem:
             continue
         st = parse_card_state(read_utf8(fp))
-        if st is None or st in CLOSED:
+        if st is None or st in CLOSED or st in PAUSED:
             continue
         cid = extract_card_id(fp.stem)
         if cid and cid.upper() not in seen:
@@ -1081,6 +1083,7 @@ _DEFAULT_STATE_WORDS: dict[str, str] = {
     "✅": "已收口",
     "⛔": "退回",
     "🗄": "作废",
+    "⏸": "暂缓",
 }
 _EMPTY_FAMILY_TOKENS = {"", "unknown", "无", "未填", "待填", "略", "n/a", "na", "none", "-", "—", "--"}
 
@@ -1254,7 +1257,7 @@ def parse_card_state_label(text: str) -> tuple[Optional[str], str]:
             if not mark:
                 return None, ""
             sym = mark.group(0)
-            disp_sym = "🗄️" if sym == "🗄" else sym
+            disp_sym = "🗄️" if sym == "🗄" else ("⏸️" if sym == "⏸" else sym)
             tail = src_val[mark.end() :].lstrip("\ufe0f \t*")
             m_word = re.match(r"^([^\s（(【\[<；;，,。/|`*—–\-]+)", tail)
             cand_word = m_word.group(1) if m_word else ""
@@ -2136,7 +2139,7 @@ def _cli_main(argv: Optional[list[str]] = None) -> int:
 
     parser = argparse.ArgumentParser(description="handoff_lib 维护工具（生成或校验 协作规矩.md 首行哈希）")
     parser.add_argument("--stamp-rules", metavar="FILE", help="计算正文 SHA-256 并写入 FILE 第一行（UTF-8 LF）")
-    parser.add_argument("--rules-version", default="0.5.1", help="写入首行的规矩版本号（默认 0.5.1）")
+    parser.add_argument("--rules-version", default="0.5.2", help="写入首行的规矩版本号（默认 0.5.2）")
     parser.add_argument("--verify-rules", metavar="FILE", help="校验 FILE 的首行版本与正文 SHA-256")
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)

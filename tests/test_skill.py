@@ -1200,10 +1200,10 @@ def test_041_d2_no_assets_pycache() -> None:
 
 
 def test_041_d3_versions_and_changelog() -> None:
-    """D3: All six scripts expose __version__ == '0.5.1' and --version; CHANGELOG.md documents 0.5.1 and upgrade guide."""
-    check(getattr(hl_mod, "__version__", None) == "0.5.1", "handoff_lib.__version__ must be '0.5.1'")
-    check(getattr(checker_mod, "__version__", None) == "0.5.1", "check_handoff.__version__ must be '0.5.1'")
-    check(getattr(archiver_mod, "__version__", None) == "0.5.1", "archive_status.__version__ must be '0.5.1'")
+    """D3: All six scripts expose __version__ == '0.5.2' and --version; CHANGELOG.md documents 0.5.2 and upgrade guide."""
+    check(getattr(hl_mod, "__version__", None) == "0.5.2", "handoff_lib.__version__ must be '0.5.2'")
+    check(getattr(checker_mod, "__version__", None) == "0.5.2", "check_handoff.__version__ must be '0.5.2'")
+    check(getattr(archiver_mod, "__version__", None) == "0.5.2", "archive_status.__version__ must be '0.5.2'")
 
     for sname in ("check_handoff.py", "archive_status.py", "sync_board.py", "upgrade.py", "fingerprint.py"):
         script = ASSETS_DIR / sname
@@ -1212,10 +1212,11 @@ def test_041_d3_versions_and_changelog() -> None:
             capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
         )
         combined = (res.stdout + res.stderr).strip()
-        check(res.returncode == 0 and "0.5.1" in combined, f"{script.name} --version must output 0.5.1, got: {combined}")
+        check(res.returncode == 0 and "0.5.2" in combined, f"{script.name} --version must output 0.5.2, got: {combined}")
 
     changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
-    check(bool(re.search(r"(?m)^##\s+0\.5\.1\b", changelog)), "CHANGELOG.md must have a ## 0.5.1 section")
+    check(bool(re.search(r"(?m)^##\s+0\.5\.2\b", changelog)), "CHANGELOG.md must have a ## 0.5.2 section")
+    check(bool(re.search(r"(?m)^##\s+0\.5\.1\b", changelog)), "CHANGELOG.md must preserve ## 0.5.1 section")
     check(bool(re.search(r"(?m)^##\s+0\.5\.0\b", changelog)), "CHANGELOG.md must preserve ## 0.5.0 section")
     check("从 0.4.x 升级" in changelog, "CHANGELOG.md must include '从 0.4.x 升级' section")
     check(bool(re.search(r"(?m)^##\s+0\.4\.2\b", changelog)), "CHANGELOG.md must preserve ## 0.4.2 section")
@@ -2637,7 +2638,7 @@ def test_050_conv1_collab_rules() -> None:
     m = hl_mod.RULES_HEADER_RE.match(first_ln)
     check(bool(m and sep), f"assets/协作规矩.md line 1 must match fixed header format, got: {first_ln!r}")
     decl_ver, decl_sha = m.group(1), m.group(2).lower()
-    check(decl_ver == "0.5.1", f"assets/协作规矩.md line 1 version must be 0.5.1, got: {decl_ver}")
+    check(decl_ver == "0.5.2", f"assets/协作规矩.md line 1 version must be 0.5.2, got: {decl_ver}")
     actual_sha = hl_mod.compute_rules_body_sha256(raw_rules)
     check(actual_sha == decl_sha, f"assets/协作规矩.md body sha256 mismatch: header={decl_sha}, actual={actual_sha}")
 
@@ -3507,7 +3508,7 @@ def test_050_r1_suggestions_1_to_7() -> None:
     rules_txt = (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8")
     check("其他项目删掉" in rules_txt, "Suggestion 4 ('其他项目删掉') missing in 协作规矩.md")
     check("任务卡文件名不得含“复核”" in rules_txt, "Suggestion 5 ('任务卡文件名不得含“复核”') missing in 协作规矩.md")
-    ok_sha, msg_sha = hl_mod.verify_rules_file(ASSETS_DIR / "协作规矩.md", "0.5.1")
+    ok_sha, msg_sha = hl_mod.verify_rules_file(ASSETS_DIR / "协作规矩.md", "0.5.2")
     check(ok_sha, f"协作规矩.md SHA-256 header invalid after R1 edits: {msg_sha}")
 
     # Suggestion 6
@@ -4454,9 +4455,118 @@ def main(argv: list[str] | None = None) -> int:
     test_051_r1_g2_column_mismatch_fallback()
     test_051_r1_suggestions_3_4_7()
 
+    test_052_paused_and_single_prompt_tier()
+    test_052_archive_decisions_and_rules_alignment()
+
     check(not (ASSETS_DIR / "__pycache__").exists(), "assets/__pycache__ must not exist at end of test suite")
     print("All skill self-tests passed.")
     return 0
+
+
+def test_052_paused_and_single_prompt_tier() -> None:
+    """0.5.2: ⏸️暂缓 cards skipped in A005/A006/A009 & archive pinning while staying unchecked in A007; 格式整理/数据与出图 allow single executor prompt."""
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        ag_txt = (line / "AGENTS.md").read_text(encoding="utf-8")
+        ag_txt = ag_txt.replace("## 4. 任务看板\n- [x] T1 初稿\n- [ ] T2 方法", "## 4. 任务看板\n<!-- board:start -->\n- [x] T1 初稿\n<!-- board:end -->")
+        write(line / "AGENTS.md", ag_txt)
+        write(line / "文档" / "任务卡_README.md", (ASSETS_DIR / "任务卡_README.md").read_text(encoding="utf-8"))
+        cards_dir = line / "文档" / "任务卡"
+        for old_fp in cards_dir.glob("*.md"):
+            old_fp.unlink()
+
+        # 1. Paused bloated card without prompts -> skipped by A005/A006/A009, unchecked in sync_board/A007
+        write(
+            cards_dir / "T1_旧挂起卡.md",
+            "# T1 旧挂起卡\n> 依赖：无\n> 产物类型：分析建模　成品给谁看：内部\n\n"
+            "## 进度回写\n- 状态：⏸️暂缓\n- 执行方：" + ("长" * 500) + "\n\n## 背景\n" + ("字" * 10000) + "\n",
+        )
+        # 2. 格式整理 card with ONLY executor prompt -> passes A005
+        write(
+            cards_dir / "T2_格式重排.md",
+            "# T2 格式重排\n> 依赖：无\n> 产物类型：格式整理　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：⬜可派\n\n## 📋 执行方派发提示词\n````text\n请执行 T2。\n````\n",
+        )
+        # 3. 数据与出图 card with ONLY executor prompt -> passes A005
+        write(
+            cards_dir / "T3_图表导出.md",
+            "# T3 图表导出\n> 依赖：无\n> 产物类型：数据与出图　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：⏳执行中\n\n## 📋 执行方派发提示词\n````text\n请执行 T3。\n````\n",
+        )
+        res_sb = subprocess.run(
+            [sys.executable, "-B", str(ASSETS_DIR / "sync_board.py"), str(line)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+        check(res_sb.returncode == 0, f"sync_board failed on 0.5.2 cards:\n{res_sb.stdout}\n{res_sb.stderr}")
+        agents_synced = (line / "AGENTS.md").read_text(encoding="utf-8")
+        check("- [ ] **T1 旧挂起卡** —— ⏸️暂缓" in agents_synced, f"T1 paused must be unchecked ⏸️暂缓:\n{agents_synced}")
+
+        rc, out = run(line)
+        check(
+            rc == 0 and "[A005] ✅" in out and "[A006] ✅" in out and "[A007] ✅" in out and "[A009] ✅" in out and "1 张暂缓" in out,
+            f"0.5.2 paused + 格式整理/数据与出图 single-prompt cards must pass A005/A006/A007/A009:\n{out}",
+        )
+
+        # 4. 分析建模 card with ONLY executor prompt -> still warns A005!
+        write(
+            cards_dir / "T4_参数率定.md",
+            "# T4 参数率定\n> 依赖：无\n> 产物类型：分析建模　成品给谁看：内部\n\n"
+            "## 进度回写\n- 状态：⬜可派\n\n## 📋 执行方派发提示词\n````text\n请执行 T4。\n````\n",
+        )
+        rc2, out2 = run(line)
+        check(
+            rc2 == 0 and "[A005] ⚠️" in out2 and "T4_参数率定.md" in out2 and "T2_格式重排.md" not in out2,
+            f"分析建模 card missing reviewer prompt must still warn A005:\n{out2}",
+        )
+
+        # 5. collect_active_card_ids skips ⏸️暂缓 so old handoff blocks mentioning T1 are not pinned forever
+        active_ids = hl_mod.collect_active_card_ids(line, hl_mod.load_handoff_config(line))
+        check("T1" not in active_ids and "T2" in active_ids, f"collect_active_card_ids must exclude T1 (⏸️): {active_ids}")
+
+
+def test_052_archive_decisions_and_rules_alignment() -> None:
+    """0.5.2: archive_status.py --archive-decisions moves SUPERSEDED rows verbatim, keeps ACTIVE rows, and preserves A013; rules cover 受众/方向/不新开D-xx."""
+    rules_txt = (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8")
+    for kw in ("受众叙事区分", "已登记否决的事项", "不新开决策号", "主控小改与直办", "⏸️暂缓"):
+        check(kw in rules_txt, f"0.5.2 协作规矩.md missing keyword {kw!r}")
+
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        agents_p = line / "AGENTS.md"
+        orig = agents_p.read_text(encoding="utf-8")
+        table_with_sup = (
+            "| ID | 日期 | 状态 | 决策摘要 | 依据 | 取代了谁 | 被谁取代 |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| D-01 | 2026-09-01 | SUPERSEDED | 初版参数 | 试算 | — | D-02 |\n"
+            "| D-02 | 2026-09-10 | ACTIVE | 修正参数 | 实测验证 | D-01 | — |\n"
+        )
+        patched = orig.replace("| ID | 决策 |\n|---|---|", table_with_sup.rstrip("\n"))
+        write(agents_p, patched)
+
+        # --dry-run does not modify AGENTS.md or create archive
+        res_dry = subprocess.run(
+            [sys.executable, "-B", str(ASSETS_DIR / "archive_status.py"), str(line), "--archive-decisions", "--dry-run", "--today", TODAY],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+        check(res_dry.returncode == 0 and "[DRY-RUN] AGENTS.md §3.5" in res_dry.stdout, f"dry-run failed:\n{res_dry.stdout}")
+        check("D-01" in agents_p.read_text(encoding="utf-8"), "dry-run must not modify AGENTS.md")
+
+        # Live --archive-decisions moves D-01 to 文档/决策记录/决策登记表_已取代归档_至2026-09-01.md and keeps D-02
+        res_live = subprocess.run(
+            [sys.executable, "-B", str(ASSETS_DIR / "archive_status.py"), str(line), "--archive-decisions", "--today", TODAY],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+        check(res_live.returncode == 0 and "已归档 1 条 SUPERSEDED" in res_live.stdout, f"live archive-decisions failed:\n{res_live.stdout}")
+        after_ag = agents_p.read_text(encoding="utf-8")
+        arch_fp = line / "文档" / "决策记录" / "决策登记表_已取代归档_至2026-09-01.md"
+        check(arch_fp.is_file(), "archived superseded decisions file must exist")
+        arch_txt = arch_fp.read_text(encoding="utf-8")
+        check(not re.search(r"(?m)^\|\s*D-01\s*\|", after_ag) and "| D-02 |" in after_ag and "决策登记表_已取代归档_至2026-09-01.md" in after_ag, f"AGENTS §3.5 mismatch:\n{after_ag}")
+        check("| D-01 | 2026-09-01 | SUPERSEDED |" in arch_txt, f"archived table missing D-01 verbatim row:\n{arch_txt}")
+
+        rc_chk, out_chk = run(line)
+        check(rc_chk == 0 and "[A013] ✅" in out_chk, f"A013 must pass after archiving SUPERSEDED row:\n{out_chk}")
 
 
 if __name__ == "__main__":

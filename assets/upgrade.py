@@ -36,7 +36,7 @@ from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 for _stream in (sys.stdout, sys.stderr):
     try:

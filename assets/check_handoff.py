@@ -28,11 +28,11 @@
        A002 多脚本同名口径常量集合一致（只看列表、集合、元组字面量，识别字符串与数字成员；自动排除 *_COLORS 等显示/配色常量，支持 # noqa: A002 豁免）
        A003 入口与任务卡索引体积（AGENTS ≤25KB、STATUS ≤40KB、任务卡索引 ≤15KB）
        A004 §4 看板至少勾了一项（模板占位行不算）
-       A005 在用任务卡同时带执行方和独立复核方派发提示词（跳过 ✅/🗄️）
-       A006 在用任务卡 ≤15KB、提示词段 ≤3（超限时列最大三节；跳过 ✅/🗄️）
+       A005 在用任务卡提示词齐备（格式整理/数据与出图可单段执行，其余含执行与复核；跳过 ✅/🗄️/⏸️）
+       A006 在用任务卡 ≤15KB、提示词段 ≤3（超限时列最大三节；跳过 ✅/🗄️/⏸️）
        A007 卡面状态与 §4 看板／任务卡索引一致（状态行顶格写；只比收口与否，支持一行多卡内联状态）
        A008 §3 ≤5 条、不挂已收口卡的“待审查”
-       A009 在用任务卡“进度回写”单行 ≤400 字（跳过 ✅/🗄️）
+       A009 在用任务卡“进度回写”单行 ≤400 字（跳过 ✅/🗄️/⏸️）
        A010 §3 单条 ≤600 字（顶层列表项连同缩进续行）
        A011 STATUS 最近 5 段交接（不足 5 段查全部）≤800 字且四节齐
        A012 未收口或无对应卡的复核报告末尾有单独一行 PASS 或 NEEDS_FIX（跳过 ✅/🗄️ 对应卡报告）
@@ -59,7 +59,7 @@ from typing import Optional
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -368,9 +368,9 @@ def _sec4_item_groups(body: str, states: dict[str, tuple[str, str]]) -> tuple[st
         prev_seps = [m.end() for m in hl.CLAUSE_SEP_RE.finditer(masked[:start])]
         clause_start = prev_seps[-1] if prev_seps else 0
         prefix_in_clause = masked[clause_start:start]
-        if re.fullmatch(r"[\s🟠⬜⏳🟡🔵✅⛔🗄\ufe0f]*", prefix_in_clause):
+        if re.fullmatch(r"[\s🟠⬜⏳🟡🔵✅⛔🗄⏸\ufe0f]*", prefix_in_clause):
             return True
-        if not bold_spans and re.search(r"[🟠⬜⏳🟡🔵✅⛔🗄]\ufe0f?\s*$", masked[:start]):
+        if not bold_spans and re.search(r"[🟠⬜⏳🟡🔵✅⛔🗄⏸]\ufe0f?\s*$", masked[:start]):
             return True
         return False
 
@@ -658,7 +658,8 @@ def advisories(
         )
     if agents_sz > 25_000:
         a003_hints.append(
-            "AGENTS 超限多半在 §3.5 决策登记表，需按决策表规矩把全文原样迁到 文档/决策记录/决策登记表_全文.md、§3.5 改短行索引"
+            "AGENTS 超限多半在 §3.5 决策登记表，可跑 python scripts/archive_status.py --archive-decisions 归档 SUPERSEDED 旧行，"
+            "并按决策表规矩把全文原样迁到 文档/决策记录/决策登记表_全文.md、§3.5 改短行索引"
             "（若在 §3 快照超 5 条，也可跑 archive_status.py 归档 §3 旧条）"
         )
     if index_sz > 15_000:
@@ -687,38 +688,53 @@ def advisories(
     active_cards: list[tuple[Path, str]] = []
     unparsed_cards: list[str] = []
     lacking: list[str] = []
+    closed_cnt = 0
+    paused_cnt = 0
     for fp in cards:
         text = hl.read_utf8(fp)
         st_mark = hl.parse_card_state(text)
         if st_mark is None:
             unparsed_cards.append(fp.name)
         elif st_mark in hl.CLOSED:
+            closed_cnt += 1
+            continue
+        elif st_mark in hl.PAUSED:
+            paused_cnt += 1
             continue
         active_cards.append((fp, text))
+        hdr = hl.parse_card_header(text, fp.stem)
         heads = hl.extract_prompt_headings(text)
-        if not (any("执行" in h for h in heads) and any("复核" in h for h in heads)):
+        has_exec = any("执行" in h for h in heads)
+        has_rev = any("复核" in h for h in heads)
+        needs_rev = hdr.artifact_type not in hl.SELF_CHECK_OK_TYPES
+        if not has_exec or (needs_rev and not has_rev):
             lacking.append(fp.name)
-    closed_cnt = len(cards) - len(active_cards)
+    skip_parts: list[str] = []
+    if closed_cnt:
+        skip_parts.append(f"{closed_cnt} 张收口/作废")
+    if paused_cnt:
+        skip_parts.append(f"{paused_cnt} 张暂缓")
+    skip_clause = f"（跳过 {'、'.join(skip_parts)}）" if skip_parts else ""
     unparsed_note = (
         f"（其中状态行无法解析、暂按在用卡检查：{'、'.join(unparsed_cards[:5])}）"
         if unparsed_cards
         else ""
     )
     skip_note = (
-        f"{len(active_cards)} 张在用卡（跳过 {closed_cnt} 张收口/作废）{unparsed_note}"
-        if closed_cnt
+        f"{len(active_cards)} 张在用卡{skip_clause}{unparsed_note}"
+        if skip_parts
         else (f"{len(active_cards)} 张卡{unparsed_note}" if cards else "无任务卡（未检查）")
     )
     add(
         "A005",
-        "任务卡同时带执行方和独立复核方提示词",
+        "在用卡提示词齐备（格式整理/数据与出图可单段执行，其余含执行与复核）",
         not lacking,
         (
             f"{len(lacking)} 张缺："
             + "、".join(lacking[:5])
             + ("…" if len(lacking) > 5 else "")
             + unparsed_note
-            + "；一个任务一张卡，复核写在同一张卡里（已收口 ✅ 与作废 🗄️ 卡不查）"
+            + "；一个任务一张卡，需复核的卡把复核写在同一张卡里（格式整理/数据与出图可只留执行提示词；已收口 ✅、作废 🗄️ 与暂缓 ⏸️ 卡不查）"
         )
         if lacking
         else skip_note,
@@ -738,7 +754,7 @@ def advisories(
         "任务卡 ≤15KB、提示词段 ≤3",
         not bloated,
         (
-            f"{len(bloated)} 张在用卡超限（跳过 {closed_cnt} 张收口/作废）{unparsed_note}："
+            f"{len(bloated)} 张在用卡超限{skip_clause}{unparsed_note}："
             + "；".join(bloated[:6])
             + ("…" if len(bloated) > 6 else "")
             + "；超限部分该挪到 STATUS 或开新卡，就地改并删用过的提示词（见 任务卡_README.md 卡面规矩）"
@@ -901,7 +917,7 @@ def advisories(
         (
             "；".join(long_rows[:4])
             + ("…" if len(long_rows) > 4 else "")
-            + (f"（跳过 {closed_cnt} 张收口/作废）" if closed_cnt else "")
+            + skip_clause
             + unparsed_note
             + "；一句话结果之外的细节写进 STATUS 或结果说明"
         )

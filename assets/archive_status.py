@@ -5,6 +5,7 @@
 用法：
     python scripts/archive_status.py                      # 保留 STATUS 最近 10 段、AGENTS §3 最近 5 条
     python scripts/archive_status.py PATH --keep 10       # 指定项目根与保留段数
+    python scripts/archive_status.py PATH --archive-decisions  # 一并归档 AGENTS §3.5 中 SUPERSEDED 旧行
     python scripts/archive_status.py PATH --dry-run       # 只预览不写盘
     python scripts/archive_status.py --version            # 查看脚本版本号
 
@@ -15,7 +16,7 @@
      “交回说明”等不算交接；日期支持 YYYY-MM-DD、YYYY/MM/DD、YYYY.MM.DD、YYYY年MM月DD日。）
   - AGENTS.md：§3 可归档快照条数 > --agents-keep（默认 5）时，保留最近 M 条（保留“阻塞”与 `→` 指针行），
     其余原样移到 文档/AGENTS_归档_至<日期>.md，并在 §3 留一行 `>` 引用。
-    （若 AGENTS.md 超 25KB 是因 §3.5 决策登记表过长，需按 §3.5 规矩手动迁出全文，本脚本不拆决策表。）
+    加 `--archive-decisions` 时，将 §3.5 表内状态为 `SUPERSEDED` 的旧行原样迁至 `文档/决策记录/决策登记表_已取代归档_至<日期>.md` 并留 `>` 引用（`ACTIVE` 行原样保留；完整长表仍可按规矩迁至 `文档/决策记录/决策登记表_全文.md`）。
   - 换行符保持：写回原文件时保持原文件的 LF 或 CRLF；新建归档文件的换行符与对应源文件（默认 STATUS.md）一致。
 """
 from __future__ import annotations
@@ -29,7 +30,7 @@ from typing import Optional
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -298,11 +299,155 @@ def archive_agents_sec3(
     )
 
 
+def archive_decisions_sec35(
+    root: Path,
+    cfg: hl.HandoffConfig,
+    today: date,
+    dry_run: bool,
+    status_eol: Optional[str] = None,
+) -> None:
+    agents_path = root / "AGENTS.md"
+    if not agents_path.is_file():
+        return
+
+    raw_bytes = agents_path.read_bytes()
+    agents_eol = hl.detect_eol(raw_bytes)
+    raw = raw_bytes.decode("utf-8-sig")
+    before_bytes = len(raw_bytes)
+
+    doc = hl.parse_markdown(raw)
+    sec_start: Optional[int] = None
+    sec_end: int = len(doc.lines)
+    for idx, b in enumerate(doc.blocks):
+        if b.kind == "heading" and b.level in (2, 3):
+            if re.match(r"^3\.5(?:\.(?!\d)|\s|$)", b.title) or "决策登记表" in b.title:
+                sec_start = b.start_line
+                sec_lvl = b.level
+                for bj in doc.blocks[idx + 1 :]:
+                    if bj.kind == "heading" and bj.level <= sec_lvl:
+                        sec_end = bj.start_line
+                        break
+                break
+
+    if sec_start is None:
+        print("AGENTS.md §3.5：未找到 §3.5 决策登记表节，跳过。")
+        return
+
+    sec_tbl_blocks = [
+        b for b in doc.blocks if sec_start <= b.start_line and b.end_line <= sec_end and b.kind == "table_row"
+    ]
+    hdr_blk: Optional[hl.Block] = None
+    sep_blk: Optional[hl.Block] = None
+    id_col = 0
+    st_col: Optional[int] = None
+    data_blocks: list[hl.Block] = []
+
+    for pos, b in enumerate(sec_tbl_blocks):
+        if b.is_separator:
+            continue
+        next_is_sep = (
+            pos + 1 < len(sec_tbl_blocks)
+            and sec_tbl_blocks[pos + 1].is_separator
+            and sec_tbl_blocks[pos + 1].start_line <= b.start_line + 2
+        )
+        clean_cells = [c.strip(" *`") for c in b.cells]
+        if hdr_blk is None and next_is_sep and any(c.upper() in ("ID", "编号", "决策ID") for c in clean_cells):
+            hdr_blk = b
+            sep_blk = sec_tbl_blocks[pos + 1]
+            for ci, cname in enumerate(clean_cells):
+                if cname.upper() in ("ID", "编号", "决策ID"):
+                    id_col = ci
+                elif cname in ("状态", "Status", "STATUS"):
+                    st_col = ci
+            prev_end = sep_blk.end_line
+            for rb in sec_tbl_blocks[pos + 2 :]:
+                if rb.is_separator or rb.start_line > prev_end:
+                    break
+                data_blocks.append(rb)
+                prev_end = rb.end_line
+            break
+
+    if hdr_blk is None or sep_blk is None or st_col is None:
+        print("AGENTS.md §3.5：未找到含“状态”列的决策登记表，跳过。")
+        return
+
+    superseded_blocks: list[hl.Block] = []
+    kept_count = 0
+    for rb in data_blocks:
+        clean_cells = [c.strip(" *`") for c in rb.cells]
+        raw_id = clean_cells[id_col] if id_col < len(clean_cells) else ""
+        if not raw_id or raw_id.startswith("【") or hl.PLACEHOLDER_RE.search(raw_id):
+            kept_count += 1
+            continue
+        raw_st = (clean_cells[st_col] if st_col < len(clean_cells) else "").upper()
+        if raw_st == "SUPERSEDED":
+            superseded_blocks.append(rb)
+        else:
+            kept_count += 1
+
+    if not superseded_blocks:
+        prefix = "[DRY-RUN] " if dry_run else ""
+        print(f"{prefix}AGENTS.md §3.5：无 SUPERSEDED 决策行（保留 {kept_count} 行），无需归档。")
+        return
+
+    sup_text = "\n".join(rb.lines[0] for rb in superseded_blocks)
+    d_sup = hl.latest_date(sup_text, today)
+    arch_date_str = d_sup.isoformat() if d_sup is not None else today.isoformat()
+    rel_arch = f"{cfg.docs_dir}/决策记录/决策登记表_已取代归档_至{arch_date_str}.md"
+    arch_path = root / cfg.docs_dir / "决策记录" / f"决策登记表_已取代归档_至{arch_date_str}.md"
+
+    lines = list(doc.lines)
+    lead_before_tbl = lines[sec_start + 1 : hdr_blk.start_line]
+    updated_lead = upsert_quote_ref(
+        lead_before_tbl,
+        marker="决策登记表_已取代归档_",
+        default_prefix="已取代（SUPERSEDED）决策已原样归档到",
+        ref_rel=rel_arch,
+    )
+    if updated_lead and updated_lead[-1].strip():
+        updated_lead.append("")
+
+    drop_lines = {ln_idx for rb in superseded_blocks for ln_idx in range(rb.start_line, rb.end_line)}
+    tbl_and_after = [lines[idx] for idx in range(hdr_blk.start_line, sec_end) if idx not in drop_lines]
+
+    new_lines = lines[: sec_start + 1] + updated_lead + tbl_and_after + lines[sec_end:]
+    new_agents_lf = "\n".join(new_lines).rstrip() + "\n"
+    new_agents_final = new_agents_lf.replace("\n", "\r\n") if agents_eol == "\r\n" else new_agents_lf
+    after_bytes = len(new_agents_final.encode("utf-8"))
+
+    if dry_run:
+        print(
+            f"[DRY-RUN] AGENTS.md §3.5：将归档 {len(superseded_blocks)} 条 SUPERSEDED 决策 → {rel_arch}，"
+            f"保留 {kept_count} 行；体积 {before_bytes}B → {after_bytes}B。"
+        )
+        return
+
+    arch_default_eol = status_eol if status_eol is not None else agents_eol
+    table_chunk = "\n".join([hdr_blk.lines[0], sep_blk.lines[0], *(rb.lines[0] for rb in superseded_blocks)])
+    append_or_create_archive(
+        arch_path,
+        header_title=f"决策登记表已取代条目归档（原样迁出，至 {arch_date_str}）",
+        header_note="自 `AGENTS.md` §3.5 原样移出的 `SUPERSEDED` 旧决策行，只作历史查阅；现行有效决策以 `AGENTS.md` §3.5 为准。",
+        body=table_chunk,
+        default_eol=arch_default_eol,
+    )
+    hl.write_with_eol(agents_path, new_agents_lf, agents_eol)
+    print(
+        f"AGENTS.md §3.5：已归档 {len(superseded_blocks)} 条 SUPERSEDED 决策 → {rel_arch}，"
+        f"保留 {kept_count} 行；体积 {before_bytes}B → {after_bytes}B。"
+    )
+
+
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="归档 STATUS.md 旧交接段与 AGENTS.md §3 旧快照")
+    parser = argparse.ArgumentParser(description="归档 STATUS.md 旧交接段、AGENTS.md §3 旧快照与 §3.5 已取代决策")
     parser.add_argument("root", nargs="?", default=".")
     parser.add_argument("--keep", "-k", type=int, default=10, help="STATUS.md 保留最近 N 段交接（默认 10）")
     parser.add_argument("--agents-keep", type=int, default=5, help="AGENTS.md §3 保留最近 M 条快照（默认 5）")
+    parser.add_argument(
+        "--archive-decisions",
+        action="store_true",
+        help="将 AGENTS.md §3.5 决策登记表中状态为 SUPERSEDED 的旧行原样迁至 文档/决策记录/",
+    )
     parser.add_argument("--today", help="YYYY-MM-DD，覆盖今天日期（测试用）")
     parser.add_argument("--dry-run", action="store_true", help="只预览不写文件")
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
@@ -326,6 +471,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"提示：{w}")
     status_eol = archive_status_file(root, cfg, args.keep, today, args.dry_run)
     archive_agents_sec3(root, cfg, args.agents_keep, today, args.dry_run, status_eol=status_eol)
+    if args.archive_decisions:
+        archive_decisions_sec35(root, cfg, today, args.dry_run, status_eol=status_eol)
     return 0
 
 
