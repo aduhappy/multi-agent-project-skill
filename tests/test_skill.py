@@ -2762,7 +2762,7 @@ def test_050_conv2_card_template_and_a017() -> None:
         rc, out = run(line)
         check(rc == 0 and "[A017] ⚠️" in out and "T1（分析建模）复核方家族为空" in out, f"missing reviewer family on 分析建模 must warn A017:\n{out}")
 
-        # 2. 分析建模 closed card with UNKNOWN reviewer family -> A017 warn
+        # 2. 分析建模 closed card with UNKNOWN reviewer family -> A017 hard-blocks (0.5.3 rc==1)
         write(
             c1,
             "# T1 初稿\n> 依赖：无\n> 产物类型：分析建模　成品给谁看：内部\n\n"
@@ -2771,7 +2771,7 @@ def test_050_conv2_card_template_and_a017() -> None:
             "- 复核方：工具【Cursor】/ 模型【未知】/ 家族【UNKNOWN】\n",
         )
         rc, out = run(line)
-        check(rc == 0 and "[A017] ⚠️" in out and "UNKNOWN" in out, f"UNKNOWN reviewer family must warn A017:\n{out}")
+        check(rc == 1 and "[A017] ❌" in out and "UNKNOWN" in out, f"UNKNOWN reviewer family must hard-block A017 (rc==1):\n{out}")
 
         # 3. 分析建模 closed card with same non-empty family -> A017 passes (cross-family only required for 头条数字)
         write(
@@ -2784,7 +2784,7 @@ def test_050_conv2_card_template_and_a017() -> None:
         rc, out = run(line)
         check(rc == 0 and "[A017] ✅" in out, f"分析建模 with non-empty reviewer family must pass A017:\n{out}")
 
-        # 4. 头条数字 closed card with same family (case-insensitive) -> A017 warn
+        # 4. 头条数字 closed card with same family (case-insensitive) -> A017 hard-blocks (0.5.3 rc==1)
         write(
             c1,
             "# T1 初稿\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
@@ -2793,7 +2793,7 @@ def test_050_conv2_card_template_and_a017() -> None:
             "- 复核方：工具【Cursor】/ 模型【o4】/ 家族【openai】\n",
         )
         rc, out = run(line)
-        check(rc == 0 and "[A017] ⚠️" in out and "同家族" in out, f"头条数字 with same family must warn A017:\n{out}")
+        check(rc == 1 and "[A017] ❌" in out and "同家族" in out, f"头条数字 with same family must hard-block A017 (rc==1):\n{out}")
 
         # 5. 头条数字 closed card with cross-family reviewer -> A017 passes
         write(
@@ -4461,6 +4461,7 @@ def main(argv: list[str] | None = None) -> int:
 
     test_053_multifamily_parsing_and_a017_precision()
     test_053_member_snapshot_superset_and_upgrade_isolation()
+    test_053_r2_a017_hard_block_and_negation_matrix()
 
     check(not (ASSETS_DIR / "__pycache__").exists(), "assets/__pycache__ must not exist at end of test suite")
     print("All skill self-tests passed.")
@@ -4617,7 +4618,7 @@ def test_053_multifamily_parsing_and_a017_precision() -> None:
         rc, out = run(line)
         check(rc == 0 and "[A017] ✅" in out, f"negated declaration must not trigger A017:\n{out}")
 
-        # 4. Multi-family overlap on 论文结论: Google+Anthropic vs Anthropic -> BLOCKED (A017 warn)
+        # 4. Multi-family overlap on 论文结论: Google+Anthropic vs Anthropic -> HARD BLOCK (rc==1, ❌ FAIL)
         write(
             c1,
             "# T1 核心结论\n> 依赖：无\n> 产物类型：论文结论　成品给谁看：对外\n\n"
@@ -4626,7 +4627,7 @@ def test_053_multifamily_parsing_and_a017_precision() -> None:
             "- 复核方：工具【CLI】/ 模型【Claude Opus】/ 家族：【Anthropic】\n",
         )
         rc, out = run(line)
-        check(rc == 0 and "[A017] ⚠️" in out and "同家族" in out and "Anthropic" in out, f"Google+Anthropic vs Anthropic must be caught by A017:\n{out}")
+        check(rc == 1 and "[A017] ❌" in out and "同家族" in out and "Anthropic" in out, f"Google+Anthropic vs Anthropic must hard-block A017 (rc==1):\n{out}")
 
         # 5. Multi-family disjoint on 论文结论: Google+Anthropic vs Cognition -> PASS
         write(
@@ -4639,7 +4640,7 @@ def test_053_multifamily_parsing_and_a017_precision() -> None:
         rc, out = run(line)
         check(rc == 0 and "[A017] ✅" in out, f"disjoint multi-family vs Cognition must pass A017:\n{out}")
 
-        # 6. Custom long artifact_type with explicit cross-family declaration ('须跨模型家族独立复核') -> MUST be checked
+        # 6. Custom long artifact_type with explicit cross-family declaration ('须跨模型家族独立复核') -> MUST hard-block overlap
         write(
             c1,
             "# T1 评估报告\n> 依赖：无\n> 产物类型：全工作区只读盘点与评估报告（须跨模型家族独立复核）\n\n"
@@ -4648,9 +4649,9 @@ def test_053_multifamily_parsing_and_a017_precision() -> None:
             "- 复核方：工具【CLI】/ 模型【Gemini】/ 家族：【Google】\n",
         )
         rc, out = run(line)
-        check(rc == 0 and "[A017] ⚠️" in out and "同家族" in out and "Google" in out, f"custom long artifact_type with explicit cross-family must catch overlap:\n{out}")
+        check(rc == 1 and "[A017] ❌" in out and "同家族" in out and "Google" in out, f"custom long artifact_type with explicit cross-family must hard-block overlap (rc==1):\n{out}")
 
-        # 7. Explicit '须独立复核' (non-cross-family) & '参数选定': empty reviewer caught, same family allowed
+        # 7. Explicit '须独立复核' (non-cross-family) & '参数选定': empty reviewer warns (rc==0), same family allowed
         write(
             c1,
             "# T1 参数率定\n> 依赖：无\n> 产物类型：参数选定　成品给谁看：内部\n\n"
@@ -4658,7 +4659,7 @@ def test_053_multifamily_parsing_and_a017_precision() -> None:
             "- 执行方：家族：【Google】\n- 复核方：家族：【】\n",
         )
         rc, out = run(line)
-        check(rc == 0 and "[A017] ⚠️" in out and "复核方家族为空" in out, f"参数选定 missing reviewer must warn A017:\n{out}")
+        check(rc == 0 and "[A017] ⚠️" in out and "复核方家族为空" in out, f"参数选定 missing reviewer must warn A017 (rc==0):\n{out}")
 
         write(
             c1,
@@ -4669,7 +4670,7 @@ def test_053_multifamily_parsing_and_a017_precision() -> None:
         rc, out = run(line)
         check(rc == 0 and "[A017] ✅" in out, f"参数选定 with same non-empty family must pass A017:\n{out}")
 
-        # 8. UNKNOWN default block (no extra strict flag needed) on both executor and reviewer
+        # 8. UNKNOWN default hard-block (rc==1, ❌ FAIL) on both executor and reviewer
         write(
             c1,
             "# T1 评估\n> 依赖：无\n> 产物类型：头条数字\n\n"
@@ -4677,7 +4678,7 @@ def test_053_multifamily_parsing_and_a017_precision() -> None:
             "- 执行方：家族：【Google+UnknownVendor】\n- 复核方：家族：【DeepSeek】\n",
         )
         rc, out = run(line)
-        check(rc == 0 and "[A017] ⚠️" in out and "UNKNOWN" in out, f"UNKNOWN in executor family must be blocked by default:\n{out}")
+        check(rc == 1 and "[A017] ❌" in out and "UNKNOWN" in out, f"UNKNOWN in executor family must hard-block A017 (rc==1):\n{out}")
 
 
 def test_053_member_snapshot_superset_and_upgrade_isolation() -> None:
@@ -4692,7 +4693,7 @@ def test_053_member_snapshot_superset_and_upgrade_isolation() -> None:
         snap_dir.mkdir(parents=True, exist_ok=True)
         snap_fp = snap_dir / "members.json"
 
-        # 1. Missing snapshot file when explicitly declared -> caught by A017
+        # 1. Missing snapshot file when explicitly declared -> hard-blocked by A017 (rc==1)
         write(
             c1,
             "# T1 多代理计算\n> 依赖：无\n> 产物类型：头条数字\n\n"
@@ -4701,9 +4702,9 @@ def test_053_member_snapshot_superset_and_upgrade_isolation() -> None:
             "- 复核方：家族：【Cognition】\n",
         )
         rc, out = run(line)
-        check(rc == 0 and "[A017] ⚠️" in out and "成员快照文件不存在" in out, f"missing snapshot file must be caught:\n{out}")
+        check(rc == 1 and "[A017] ❌" in out and "成员快照文件不存在" in out, f"missing snapshot file must hard-block (rc==1):\n{out}")
 
-        # 2. Under-reported family (snapshot has Anthropic worker, executor only declared Google) -> caught with member & model named
+        # 2. Under-reported family (snapshot has Anthropic worker, executor only declared Google) -> hard-blocked with member & model named
         snap_fp.write_text(
             _json.dumps(
                 {
@@ -4726,8 +4727,8 @@ def test_053_member_snapshot_superset_and_upgrade_isolation() -> None:
         )
         rc, out = run(line)
         check(
-            rc == 0 and "[A017] ⚠️" in out and "漏报" in out and "Anthropic" in out and "worker-code" in out and "claude-opus-5-5-high" in out,
-            f"under-reported snapshot family must name member & model:\n{out}",
+            rc == 1 and "[A017] ❌" in out and "漏报" in out and "Anthropic" in out and "worker-code" in out and "claude-opus-5-5-high" in out,
+            f"under-reported snapshot family must hard-block and name member & model (rc==1):\n{out}",
         )
 
         # 3. Valid superset (declared Google+Anthropic+OpenAI >= evidence Google+Anthropic) & alias 'Swarm快照' -> PASS
@@ -4741,7 +4742,7 @@ def test_053_member_snapshot_superset_and_upgrade_isolation() -> None:
         rc, out = run(line)
         check(rc == 0 and "[A017] ✅" in out, f"valid superset snapshot with alias must pass A017:\n{out}")
 
-        # 4. Snapshot with unrecognized model (UNKNOWN) -> blocked by default
+        # 4. Snapshot with unrecognized model (UNKNOWN) -> hard-blocked by default (rc==1)
         snap_fp.write_text(
             _json.dumps(
                 {"members": [{"name": "worker-x", "model": "mystery-llm-99", "family": ""}]},
@@ -4750,7 +4751,7 @@ def test_053_member_snapshot_superset_and_upgrade_isolation() -> None:
             encoding="utf-8",
         )
         rc, out = run(line)
-        check(rc == 0 and "[A017] ⚠️" in out and "UNKNOWN" in out and "worker-x" in out, f"UNKNOWN model in snapshot must be blocked:\n{out}")
+        check(rc == 1 and "[A017] ❌" in out and "UNKNOWN" in out and "worker-x" in out, f"UNKNOWN model in snapshot must hard-block (rc==1):\n{out}")
 
         # 5. Host-agnostic rules & SKILL.md conditional route check
         rules_txt = (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8")
@@ -4787,6 +4788,158 @@ def test_053_member_snapshot_superset_and_upgrade_isolation() -> None:
             capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
         )
         check(res_u2.returncode == 0 and "文件变更：0 项" in res_u2.stdout, f"second upgrade.py --apply must be idempotent:\n{res_u2.stdout}")
+
+
+def test_053_r2_a017_hard_block_and_negation_matrix() -> None:
+    """0.5.3 r2: A017 hard-block exit code (rc==1) on redlines, full Chinese negation/advisory stripping matrix, and end-to-end same-family negated cards."""
+    # 1. Full Cartesian negation & advisory matrix (zero false positives)
+    neg_prefixes = (
+        "无需", "无须", "不需", "不需要", "不必", "不用", "不要求",
+        "免于", "免", "非", "建议", "可选", "推荐",
+    )
+    modals = ("", "须", "需", "要", "必须")
+    targets = ("跨家族", "跨模型家族", "异家族", "不同模型家族", "跨模型家族独立复核", "独立复核")
+    for pref in neg_prefixes:
+        for mod in modals:
+            for tgt in targets:
+                phrase = f"格式整理（{pref}{mod}{tgt}）"
+                card_txt = f"# T1 矩阵用例\n> 依赖：无\n> 产物类型：{phrase}\n\n## 进度回写\n- 状态：✅已收口\n"
+                hdr = hl_mod.parse_card_header(card_txt, "T1_矩阵用例")
+                in_scope, need_cross, _ = checker_mod.classify_card_a017(card_txt, hdr)
+                check(
+                    not in_scope and not need_cross,
+                    f"negated/advisory phrase must NOT trigger A017: {phrase!r} -> ({in_scope}, {need_cross})",
+                )
+
+    # 2. Specific regression cases X01-X04 & coordinated / colon variants
+    extra_neg_cases = (
+        "格式整理（无需跨家族）",
+        "格式整理（无须跨模型家族独立复核）",
+        "格式整理（不要求跨家族）",
+        "格式整理（建议必须独立复核）",
+        "格式整理（无需独立复核或跨家族复核）",
+        "格式整理（不要求跨家族与独立复核）",
+        "格式整理（建议：必须跨模型家族独立复核）",
+        "格式整理（可选（非强制）跨家族复核）",
+    )
+    for phrase in extra_neg_cases:
+        card_txt = f"# T1 回归用例\n> 依赖：无\n> 产物类型：{phrase}\n\n## 进度回写\n- 状态：✅已收口\n"
+        hdr = hl_mod.parse_card_header(card_txt, "T1_回归用例")
+        in_scope, need_cross, _ = checker_mod.classify_card_a017(card_txt, hdr)
+        check(not in_scope and not need_cross, f"extra negated/advisory case falsely triggered A017: {phrase!r}")
+
+    # 3. Mixed clauses & multi-line boundary: negative clause must NOT erase sibling positive clause
+    mixed_cases = (
+        ("格式整理（无需跨家族，但须独立复核）", True, False),
+        ("自定义报告（必须独立复核，建议跨家族）", True, False),
+        ("自定义报告（非头条数字，须跨模型家族独立复核）", True, True),
+        ("自定义报告（本卡免去格式重排，必须独立复核）", True, False),
+    )
+    for phrase, exp_scope, exp_cross in mixed_cases:
+        card_txt = f"# T1 混合用例\n> 依赖：无\n> 产物类型：{phrase}\n\n## 进度回写\n- 状态：✅已收口\n"
+        hdr = hl_mod.parse_card_header(card_txt, "T1_混合用例")
+        in_scope, need_cross, _ = checker_mod.classify_card_a017(card_txt, hdr)
+        check(
+            (in_scope, need_cross) == (exp_scope, exp_cross),
+            f"mixed clause mismatch for {phrase!r}: got ({in_scope}, {need_cross}), expected ({exp_scope}, {exp_cross})",
+        )
+
+    multiline_card = (
+        "# T1 跨行边界\n> 依赖：无\n> 产物类型：自定义报告\n\n"
+        "## 进度回写\n- 状态：✅已收口\n\n"
+        "## 3. 🔒 硬约束\n变更前请先参考导师建议\n必须独立复核\n"
+    )
+    hdr_ml = hl_mod.parse_card_header(multiline_card, "T1_跨行边界")
+    check(
+        checker_mod.classify_card_a017(multiline_card, hdr_ml)[:2] == (True, False),
+        "negation/advisory stripper must never cross line breaks into next-line positive requirement",
+    )
+
+    # 4. Positive explicit declaration matrix (zero false negatives)
+    pos_cases = (
+        ("自定义报告（须跨家族）", True, True),
+        ("自定义报告（必须跨模型家族独立复核）", True, True),
+        ("自定义报告（异家族复核）", True, True),
+        ("自定义报告（不同模型家族独立复核）", True, True),
+        ("自定义报告（跨家族）", True, True),
+        ("自定义报告（须独立复核）", True, False),
+        ("自定义报告（必须独立复核）", True, False),
+    )
+    for phrase, exp_scope, exp_cross in pos_cases:
+        card_txt = f"# T1 正向用例\n> 依赖：无\n> 产物类型：{phrase}\n\n## 进度回写\n- 状态：✅已收口\n"
+        hdr = hl_mod.parse_card_header(card_txt, "T1_正向用例")
+        in_scope, need_cross, _ = checker_mod.classify_card_a017(card_txt, hdr)
+        check(
+            (in_scope, need_cross) == (exp_scope, exp_cross),
+            f"positive declaration missed for {phrase!r}: got ({in_scope}, {need_cross}), expected ({exp_scope}, {exp_cross})",
+        )
+
+    # 5. End-to-end subprocess tests: negated same-family passes rc==0; redlines fail rc==1; malformed snapshot fails rc==1
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+
+        # 5a. Same-family executor & reviewer + explicit '无需跨家族' / '无须跨模型家族独立复核' / '不要求跨家族' / '建议必须独立复核' -> rc==0, A017 PASS
+        for phrase in (
+            "格式整理（无需跨家族）",
+            "格式整理（无须跨模型家族独立复核）",
+            "格式整理（不要求跨家族）",
+            "格式整理（建议必须独立复核）",
+            "格式整理（无需跨家族，但须独立复核）",
+        ):
+            write(
+                c1,
+                f"# T1 同家族否定测试\n> 依赖：无\n> 产物类型：{phrase}\n\n"
+                "## 进度回写\n- 状态：✅已收口\n"
+                "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族：【Google】\n"
+                "- 复核方：工具【CLI】/ 模型【Gemini】/ 家族：【Google】\n",
+            )
+            rc, out = run(line)
+            check(
+                rc == 0 and "[A017] ✅" in out,
+                f"same-family card with {phrase!r} must pass A017 with rc==0:\n{out}",
+            )
+
+        # 5b. Empty reviewer on negated card ('格式整理（无需跨家族）') -> rc==0, A017 PASS
+        write(
+            c1,
+            "# T1 无需复核\n> 依赖：无\n> 产物类型：格式整理（无需跨家族）\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：家族：【Google】\n- 复核方：\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ✅" in out, f"empty reviewer on '格式整理（无需跨家族）' must pass with rc==0:\n{out}")
+
+        # 5c. Malformed snapshot JSON -> hard-block rc==1, [A017] ❌ FAIL
+        bad_snap = line / "runs" / "bad.json"
+        bad_snap.parent.mkdir(parents=True, exist_ok=True)
+        bad_snap.write_text("{not valid json", encoding="utf-8")
+        write(
+            c1,
+            "# T1 坏快照\n> 依赖：无\n> 产物类型：头条数字\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：家族：【Google】｜成员快照：runs/bad.json\n"
+            "- 复核方：家族：【Cognition】\n",
+        )
+        rc, out = run(line)
+        check(rc == 1 and "[A017] ❌" in out and "JSON 读取失败" in out, f"malformed snapshot JSON must hard-block (rc==1):\n{out}")
+
+        # 5d. Historical empty family (WARN) + hard UNKNOWN on another card -> hard-block dominates (rc==1, ❌ FAIL)
+        ag_two = (line / "AGENTS.md").read_text(encoding="utf-8").replace("- [ ] T2 方法", "- [x] T2 方法")
+        write(line / "AGENTS.md", ag_two)
+        write(
+            c1,
+            "# T1 历史空家族\n> 依赖：无\n> 产物类型：分析建模\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【】\n",
+        )
+        write(
+            line / "文档" / "任务卡" / "T2_方法.md",
+            "# T2 未知家族\n> 依赖：无\n> 产物类型：头条数字\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【UNKNOWN】\n",
+        )
+        rc, out = run(line)
+        check(rc == 1 and "[A017] ❌" in out and "UNKNOWN" in out, f"hard UNKNOWN alongside historical empty family must fail rc==1:\n{out}")
 
 
 if __name__ == "__main__":

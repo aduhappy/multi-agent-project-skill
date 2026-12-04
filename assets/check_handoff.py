@@ -23,7 +23,7 @@
   H007 至少一个薄指针指向 AGENTS.md（没有薄指针也算通过）
   H008 §4 看板存在且有真实任务行（仅含模板占位行不算）
   H009 TL;DR 日期与 §3 不矛盾（任一方没日期则跳过）
-  A001–A016 只提示不阻断：
+  A001–A016、A018 只提示不阻断；A017 分级阻断（红线违例 ❌ FAIL 硬阻断 rc=1，历史空家族 ⚠️ WARN 只提示）：
        A001 决策登记表存在
        A002 多脚本同名口径常量集合一致（只看列表、集合、元组字面量，识别字符串与数字成员；自动排除 *_COLORS 等显示/配色常量，支持 # noqa: A002 豁免）
        A003 入口与任务卡索引体积（AGENTS ≤25KB、STATUS ≤40KB、任务卡索引 ≤15KB）
@@ -40,7 +40,8 @@
        A014 AGENTS.md 剩余【待填】按节统计，§5“不可混用的维度”未填单独点名
        A015 任务卡目录存在且非空（缺失或 0 张卡时提示卡类检查未做）
        A016 协作规矩文件存在、版本不低于脚本版本且正文哈希与首行一致（被改过提示）
-       A017 受控枚举（分析建模/参数选定/头条数字/论文结论）及显式声明独立/跨家族复核的已收口卡家族合规（集合互斥、UNKNOWN 默认阻断、可选成员快照超集核验）
+       A017 受控枚举（分析建模/参数选定/头条数字/论文结论）及显式声明独立/跨家族复核的已收口卡家族合规
+            （红线违例：UNKNOWN、跨家族集合重叠、显式成员快照缺失/格式错/漏报家族 -> ❌ FAIL 硬阻断 rc=1；历史空家族 -> ⚠️ WARN 只提示）
        A018 关键数字表（关键数字.md）与对外名称对照表（对外名称对照.md）存在（只提示存在性）
 
 根索引检查（--scope index）：
@@ -87,19 +88,48 @@ SKIP_REVIEW_DIRS = {"决策记录", "原始资料", "_作废", "归档"}
 
 A017_INDEP_ENUM: frozenset[str] = frozenset({"分析建模", "参数选定"})
 A017_CROSS_ENUM: frozenset[str] = frozenset({"头条数字", "论文结论"})
-_A017_EXPLICIT_CROSS_RE = re.compile(
-    r"(?<!无需)(?<!不需)(?<!不必)(?<!不用)(?<!建议)(?<![免非])"
-    r"(?:须|必须|需|应|要)?(?:跨模型家族|跨家族|异家族|不同模型家族)"
+_A017_NEG_OR_ADV_PREFIX = (
+    r"(?:"
+    r"无须|无需|无需要"
+    r"|不需要|不需|不须|不必|不用|不要求|不强制|不做|不走|不进行|不采用"
+    r"|未要求|未强制"
+    r"|免于|免做|免除|免"
+    r"|可不做|可不|可免"
+    r"|非强制性|非强制|非必须|非"
+    r"|建议|可选|推荐"
+    r")"
 )
-_A017_EXPLICIT_INDEP_RE = re.compile(
-    r"(?<!无需)(?<!不需)(?<!不必)(?<!不用)(?<![免非])(?:须|必须)独立复核"
+_A017_NEG_BRIDGE = (
+    r"(?:"
+    r"(?:再|也|亦|都|均|一概|一律|先|优先|尽量|强制|要求|必须|须|需|应|要|由|以|用|走|做|进行|采用|使用|实行|执行|安排|启动|开展|找|派|请|委派)"
+    r"|[（(](?:可选|建议|推荐|非强制|视情况)[）)]"
+    r"|[ \t\u3000]"
+    r")*"
 )
+_A017_TARGET_UNIT = (
+    r"(?:[“”‘’\"'「」『』【】\[\]]*"
+    r"(?:(?:跨模型家族|跨家族|异家族|不同模型家族)(?:[“”‘’\"'「」『』【】\[\]]*[ \t\u3000]*(?:的)?[ \t\u3000]*独立)?(?:[“”‘’\"'「」『』【】\[\]]*[ \t\u3000]*复核)?"
+    r"|独立[ \t\u3000]*复核)"
+    r"[“”‘’\"'「」『』【】\[\]]*)"
+)
+_A017_NEG_OR_ADV_SPAN_RE = re.compile(
+    rf"{_A017_NEG_OR_ADV_PREFIX}(?:[ \t\u3000]*[:：])?{_A017_NEG_BRIDGE}{_A017_TARGET_UNIT}"
+    rf"(?:[ \t\u3000]*(?:或|及|与|和|/|／|、)[ \t\u3000]*{_A017_NEG_BRIDGE}{_A017_TARGET_UNIT})*"
+)
+_A017_EXPLICIT_CROSS_RE = re.compile(r"(?:跨模型家族|跨家族|异家族|不同模型家族)")
+_A017_EXPLICIT_INDEP_RE = re.compile(r"(?:须|必须)独立复核")
+
+
+def _strip_a017_negated_and_advisory_phrases(text: str) -> str:
+    """Strip negated, exempted, or non-mandatory advisory review clauses before positive A017 matching."""
+    return _A017_NEG_OR_ADV_SPAN_RE.sub(" ", text)
 
 
 def classify_card_a017(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool, bool, str]:
     """Classify a closed card for A017: return (in_scope, need_cross_family, label).
     Only inspects card header, post-progress blockquote metadata, and 🔒 rule sections (never prompt sections),
-    so legacy ordinary cards with two prompt blocks and no snapshot suffer zero false positives."""
+    strips negated/advisory clauses before positive matching, so legacy ordinary cards and negated/advisory wording
+    suffer zero false positives."""
     art = (hdr.artifact_type or "").strip()
     doc = hl.parse_markdown(text, strip_comments=True)
     decl_parts: list[str] = []
@@ -135,7 +165,7 @@ def classify_card_a017(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool, bool, s
         if in_locked_sec and b.kind not in ("fenced_code", "indented_code", "html_comment"):
             decl_parts.append(b.visible_text(include_code=True))
 
-    decl_text = "\n".join(decl_parts)
+    decl_text = _strip_a017_negated_and_advisory_phrases("\n".join(decl_parts))
     explicit_cross = bool(_A017_EXPLICIT_CROSS_RE.search(decl_text))
     explicit_indep = bool(_A017_EXPLICIT_INDEP_RE.search(decl_text))
 
@@ -1126,7 +1156,8 @@ def advisories(
             a016_detail = f"{a016_detail}；且 {residual_msg}"
     add("A016", "协作规矩文件存在、版本匹配且未被改动", a016_ok, a016_detail, True)
 
-    a017_issues: list[str] = []
+    a017_hard_issues: list[str] = []
+    a017_warn_issues: list[str] = []
     typed_closed_cnt = 0
     for fp in cards:
         text = hl.read_utf8(fp)
@@ -1149,9 +1180,9 @@ def advisories(
 
         if snap.has_snapshot:
             if snap.errors:
-                a017_issues.append(f"{cid_label}（{type_disp}）成员快照校验失败：{'；'.join(snap.errors)}")
+                a017_hard_issues.append(f"{cid_label}（{type_disp}）成员快照校验失败：{'；'.join(snap.errors)}")
             if "UNKNOWN" in exec_fams:
-                a017_issues.append(f"{cid_label}（{type_disp}）执行方家族含 UNKNOWN（不算通过）")
+                a017_hard_issues.append(f"{cid_label}（{type_disp}）执行方家族含 UNKNOWN（不算通过）")
                 exec_unknown_reported = True
             valid_ev = snap.evidence_fams - {"UNKNOWN"}
             effective_exec_fams |= valid_ev
@@ -1164,29 +1195,31 @@ def advisories(
                         if m_fam in missing_fams
                     ]
                     mem_txt = "、".join(bad_members[:4]) + ("…" if len(bad_members) > 4 else "")
-                    a017_issues.append(
+                    a017_hard_issues.append(
                         f"{cid_label}（{type_disp}）执行方家族漏报成员快照家族（漏报：{'+'.join(sorted(missing_fams))}；涉及成员：{mem_txt}）"
                     )
 
         if in_scope:
             if not rev_fams:
-                a017_issues.append(f"{cid_label}（{type_disp}）复核方家族为空")
+                a017_warn_issues.append(f"{cid_label}（{type_disp}）复核方家族为空")
             elif "UNKNOWN" in rev_fams:
-                a017_issues.append(f"{cid_label}（{type_disp}）复核方家族含 UNKNOWN（不算通过）")
+                a017_hard_issues.append(f"{cid_label}（{type_disp}）复核方家族含 UNKNOWN（不算通过）")
             if "UNKNOWN" in exec_fams and not exec_unknown_reported:
-                a017_issues.append(f"{cid_label}（{type_disp}）执行方家族含 UNKNOWN（不算通过）")
+                a017_hard_issues.append(f"{cid_label}（{type_disp}）执行方家族含 UNKNOWN（不算通过）")
                 exec_unknown_reported = True
             if need_cross:
                 valid_exec = effective_exec_fams - {"UNKNOWN"}
                 valid_rev = rev_fams - {"UNKNOWN"}
                 if not valid_exec and not exec_unknown_reported:
-                    a017_issues.append(f"{cid_label}（{type_disp}）执行方家族为空，无法核验跨家族复核")
+                    a017_warn_issues.append(f"{cid_label}（{type_disp}）执行方家族为空，无法核验跨家族复核")
                 elif valid_rev and valid_exec:
                     overlap = valid_rev & valid_exec
                     if overlap:
-                        a017_issues.append(
+                        a017_hard_issues.append(
                             f"{cid_label}（{type_disp}）复核方与执行方同家族（重叠：{'+'.join(sorted(overlap))}），须跨模型家族独立复核"
                         )
+    a017_issues = [*a017_hard_issues, *a017_warn_issues]
+    a017_advisory = not bool(a017_hard_issues)
     add(
         "A017",
         "受检已收口卡复核方家族、跨家族集合互斥与可选成员快照合规",
@@ -1194,7 +1227,7 @@ def advisories(
         ("；".join(a017_issues[:6]) + ("…" if len(a017_issues) > 6 else ""))
         if a017_issues
         else (f"{typed_closed_cnt} 张受检已收口卡合规" if typed_closed_cnt else "暂无受检已收口卡"),
-        True,
+        a017_advisory,
     )
 
     missing_tables = [
