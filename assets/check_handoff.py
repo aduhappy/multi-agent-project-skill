@@ -40,7 +40,7 @@
        A014 AGENTS.md 剩余【待填】按节统计，§5“不可混用的维度”未填单独点名
        A015 任务卡目录存在且非空（缺失或 0 张卡时提示卡类检查未做）
        A016 协作规矩文件存在、版本不低于脚本版本且正文哈希与首行一致（被改过提示）
-       A017 分析建模与头条数字类已收口卡复核方家族非空，且头条数字类与执行方不同家族
+       A017 受控枚举（分析建模/参数选定/头条数字/论文结论）及显式声明独立/跨家族复核的已收口卡家族合规（集合互斥、UNKNOWN 默认阻断、可选成员快照超集核验）
        A018 关键数字表（关键数字.md）与对外名称对照表（对外名称对照.md）存在（只提示存在性）
 
 根索引检查（--scope index）：
@@ -59,7 +59,7 @@ from typing import Optional
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -84,6 +84,71 @@ DISPLAY_CONST_RE = re.compile(
 )
 HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{3,8}$")
 SKIP_REVIEW_DIRS = {"决策记录", "原始资料", "_作废", "归档"}
+
+A017_INDEP_ENUM: frozenset[str] = frozenset({"分析建模", "参数选定"})
+A017_CROSS_ENUM: frozenset[str] = frozenset({"头条数字", "论文结论"})
+_A017_EXPLICIT_CROSS_RE = re.compile(
+    r"(?<!无需)(?<!不需)(?<!不必)(?<!不用)(?<!建议)(?<![免非])"
+    r"(?:须|必须|需|应|要)?(?:跨模型家族|跨家族|异家族|不同模型家族)"
+)
+_A017_EXPLICIT_INDEP_RE = re.compile(
+    r"(?<!无需)(?<!不需)(?<!不必)(?<!不用)(?<![免非])(?:须|必须)独立复核"
+)
+
+
+def classify_card_a017(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool, bool, str]:
+    """Classify a closed card for A017: return (in_scope, need_cross_family, label).
+    Only inspects card header, post-progress blockquote metadata, and 🔒 rule sections (never prompt sections),
+    so legacy ordinary cards with two prompt blocks and no snapshot suffer zero false positives."""
+    art = (hdr.artifact_type or "").strip()
+    doc = hl.parse_markdown(text, strip_comments=True)
+    decl_parts: list[str] = []
+    if art:
+        decl_parts.append(art)
+
+    # 1. Card header blocks before first H2
+    for b in doc.blocks:
+        if b.kind == "heading" and b.level == 2:
+            break
+        if b.kind not in ("fenced_code", "indented_code", "html_comment"):
+            decl_parts.append(b.visible_text(include_code=True))
+
+    # 2. Blockquote metadata lines directly inside 进度回写 (e.g. `> 范围：...`)
+    for b in hl.extract_progress_blocks(doc):
+        if b.kind == "paragraph":
+            for ln in b.visible_lines(include_code=True):
+                if ln.lstrip().startswith(">"):
+                    decl_parts.append(ln)
+
+    # 3. Rule sections whose heading contains 🔒 (excludes 📋 prompt sections & changelog)
+    in_locked_sec = False
+    locked_lvl = 2
+    for b in doc.blocks:
+        if b.kind == "heading":
+            if "🔒" in b.title:
+                in_locked_sec = True
+                locked_lvl = b.level
+                decl_parts.append(b.title)
+                continue
+            if in_locked_sec and b.level <= locked_lvl:
+                in_locked_sec = False
+        if in_locked_sec and b.kind not in ("fenced_code", "indented_code", "html_comment"):
+            decl_parts.append(b.visible_text(include_code=True))
+
+    decl_text = "\n".join(decl_parts)
+    explicit_cross = bool(_A017_EXPLICIT_CROSS_RE.search(decl_text))
+    explicit_indep = bool(_A017_EXPLICIT_INDEP_RE.search(decl_text))
+
+    if art in A017_CROSS_ENUM:
+        return True, True, art
+    if explicit_cross:
+        return True, True, art or "显式跨家族"
+    if art in A017_INDEP_ENUM:
+        return True, False, art
+    if explicit_indep:
+        return True, False, art or "显式独立复核"
+    return False, False, ""
+
 
 findings: list[tuple[str, str, bool, str, bool]] = []  # code, name, ok, detail, advisory
 
@@ -1069,29 +1134,66 @@ def advisories(
         if st_mark != "✅":
             continue
         hdr = hl.parse_card_header(text, fp.stem)
-        if hdr.artifact_type not in ("分析建模", "头条数字"):
+        in_scope, need_cross, type_label = classify_card_a017(text, hdr)
+        snap = hl.parse_member_snapshot_families(text, root)
+        if not in_scope and not snap.has_snapshot:
             continue
+
         typed_closed_cnt += 1
         cid_label = hdr.card_id or fp.stem
-        rev_fam = hl.extract_card_role_family(text, "reviewer")
-        exec_fam = hl.extract_card_role_family(text, "executor")
-        if not rev_fam or rev_fam == "UNKNOWN":
-            a017_issues.append(
-                f"{cid_label}（{hdr.artifact_type}）复核方家族"
-                + ("为 UNKNOWN（不算通过）" if rev_fam == "UNKNOWN" else "为空")
-            )
-        elif hdr.artifact_type == "头条数字":
-            if not exec_fam or exec_fam == "UNKNOWN":
-                a017_issues.append(f"{cid_label}（头条数字）执行方家族为空或 UNKNOWN，无法核验跨家族复核")
-            elif rev_fam.casefold() == exec_fam.casefold():
-                a017_issues.append(f"{cid_label}（头条数字）复核方与执行方同家族（{rev_fam}），须跨模型家族独立复核")
+        type_disp = (type_label[:24] + "…") if len(type_label) > 24 else (type_label or "成员快照")
+        exec_fams = hl.extract_card_role_families(text, "executor")
+        rev_fams = hl.extract_card_role_families(text, "reviewer")
+        effective_exec_fams = set(exec_fams)
+        exec_unknown_reported = False
+
+        if snap.has_snapshot:
+            if snap.errors:
+                a017_issues.append(f"{cid_label}（{type_disp}）成员快照校验失败：{'；'.join(snap.errors)}")
+            if "UNKNOWN" in exec_fams:
+                a017_issues.append(f"{cid_label}（{type_disp}）执行方家族含 UNKNOWN（不算通过）")
+                exec_unknown_reported = True
+            valid_ev = snap.evidence_fams - {"UNKNOWN"}
+            effective_exec_fams |= valid_ev
+            if valid_ev:
+                missing_fams = valid_ev - exec_fams
+                if missing_fams:
+                    bad_members = [
+                        f"{m_name}({m_model}->{m_fam})"
+                        for m_name, m_model, m_fam in snap.member_records
+                        if m_fam in missing_fams
+                    ]
+                    mem_txt = "、".join(bad_members[:4]) + ("…" if len(bad_members) > 4 else "")
+                    a017_issues.append(
+                        f"{cid_label}（{type_disp}）执行方家族漏报成员快照家族（漏报：{'+'.join(sorted(missing_fams))}；涉及成员：{mem_txt}）"
+                    )
+
+        if in_scope:
+            if not rev_fams:
+                a017_issues.append(f"{cid_label}（{type_disp}）复核方家族为空")
+            elif "UNKNOWN" in rev_fams:
+                a017_issues.append(f"{cid_label}（{type_disp}）复核方家族含 UNKNOWN（不算通过）")
+            if "UNKNOWN" in exec_fams and not exec_unknown_reported:
+                a017_issues.append(f"{cid_label}（{type_disp}）执行方家族含 UNKNOWN（不算通过）")
+                exec_unknown_reported = True
+            if need_cross:
+                valid_exec = effective_exec_fams - {"UNKNOWN"}
+                valid_rev = rev_fams - {"UNKNOWN"}
+                if not valid_exec and not exec_unknown_reported:
+                    a017_issues.append(f"{cid_label}（{type_disp}）执行方家族为空，无法核验跨家族复核")
+                elif valid_rev and valid_exec:
+                    overlap = valid_rev & valid_exec
+                    if overlap:
+                        a017_issues.append(
+                            f"{cid_label}（{type_disp}）复核方与执行方同家族（重叠：{'+'.join(sorted(overlap))}），须跨模型家族独立复核"
+                        )
     add(
         "A017",
-        "分析建模与头条数字类已收口卡复核方家族合规",
+        "受检已收口卡复核方家族、跨家族集合互斥与可选成员快照合规",
         not a017_issues,
         ("；".join(a017_issues[:6]) + ("…" if len(a017_issues) > 6 else ""))
         if a017_issues
-        else (f"{typed_closed_cnt} 张受检已收口卡合规" if typed_closed_cnt else "暂无标分析建模/头条数字的已收口卡"),
+        else (f"{typed_closed_cnt} 张受检已收口卡合规" if typed_closed_cnt else "暂无受检已收口卡"),
         True,
     )
 

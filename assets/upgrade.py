@@ -36,7 +36,7 @@ from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -182,13 +182,16 @@ def resolve_skill_assets(explicit_skill_dir: Optional[str] = None) -> Path:
     candidates.extend([_HERE, _HERE.parent / "assets"])
     home = Path.home()
     for sub in (
-        ".mirasim/skills/multi-agent-project/assets",
         ".agents/skills/multi-agent-project/assets",
         ".claude/skills/multi-agent-project/assets",
         ".gemini/skills/multi-agent-project/assets",
         ".codex/skills/multi-agent-project/assets",
     ):
         candidates.append((home / sub).resolve())
+    for dot_assets in sorted(home.glob(".*/skills/multi-agent-project/assets")):
+        res_dot = dot_assets.resolve()
+        if res_dot not in candidates:
+            candidates.append(res_dot)
 
     for cand in candidates:
         if (cand / hl.RULES_FILENAME).is_file() and (cand / "check_handoff.py").is_file():

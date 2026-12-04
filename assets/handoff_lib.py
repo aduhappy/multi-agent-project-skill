@@ -25,7 +25,7 @@ from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 
 DATE_RE = re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
 FLEX_DATE_TOKEN_RE = re.compile(
@@ -1047,15 +1047,15 @@ def check_card_role_identity(text: str, role: str) -> tuple[bool, str]:
         missing: list[str] = []
         vals: list[str] = []
         for k in fields:
-            m_brk = re.search(rf"{k}\s*【([^【】]*)】", role_rest)
+            m_brk = re.search(rf"{k}\s*[:：]?\s*【([^【】]*)】", role_rest)
             if not m_brk:
-                m_brk = re.search(rf"{k}\s*\[([^\[\]]*)\]", role_rest)
+                m_brk = re.search(rf"{k}\s*[:：]?\s*\[([^\[\]]*)\]", role_rest)
             if not m_brk:
-                m_brk = re.search(rf"{k}\s*[（(]([^（）()]*)[）)]", role_rest)
+                m_brk = re.search(rf"{k}\s*[:：]?\s*[（(]([^（）()]*)[）)]", role_rest)
             if m_brk is not None:
                 val = _clean_val(m_brk.group(1))
             else:
-                m_kv = re.search(rf"{k}\s*[:：]?\s*([^/；;，,\n【\[\(（]+)", role_rest)
+                m_kv = re.search(rf"{k}\s*[:：]?\s*([^/；;，,|｜）)\n【\[\(（]+)", role_rest)
                 val = _clean_val(m_kv.group(1)) if m_kv else ""
             if not val:
                 missing.append(k)
@@ -1085,7 +1085,53 @@ _DEFAULT_STATE_WORDS: dict[str, str] = {
     "🗄": "作废",
     "⏸": "暂缓",
 }
-_EMPTY_FAMILY_TOKENS = {"", "unknown", "无", "未填", "待填", "略", "n/a", "na", "none", "-", "—", "--"}
+_EMPTY_FAMILY_TOKENS = {"", "unknown", "无", "未填", "待填", "略", "n/a", "na", "none", "-", "—", "--", "tbd", "todo"}
+_BLANK_ONLY_FAMILY_TOKENS = _EMPTY_FAMILY_TOKENS - {"unknown"}
+CANONICAL_FAMILIES: tuple[str, ...] = (
+    "Google",
+    "Anthropic",
+    "OpenAI",
+    "Cognition",
+    "DeepSeek",
+    "GLM",
+    "Moonshot",
+    "Alibaba",
+    "xAI",
+)
+_FAMILY_ALIAS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("DeepSeek", re.compile(r"(?:deepseek|深度求索)", re.I)),
+    ("Anthropic", re.compile(r"(?:anthropic|claude|\bopus\b|\bsonnet\b|\bhaiku\b)", re.I)),
+    ("Google", re.compile(r"(?:google|deepmind|gemini|gemma|\bpalm\b)", re.I)),
+    ("OpenAI", re.compile(r"(?:openai|chatgpt|codex|\bgpt(?:[-_.\s]?\d|\b)|\bo[134](?:[-_.\s]|$|\b))", re.I)),
+    ("Cognition", re.compile(r"(?:cognition|devin|\bswe(?:[-_.]?\d|\b))", re.I)),
+    ("GLM", re.compile(r"(?:\bglm\b|glm[-_.\s]?\d|智谱|zhipu|chatglm|bigmodel)", re.I)),
+    ("Moonshot", re.compile(r"(?:moonshot|kimi|月之暗面)", re.I)),
+    ("Alibaba", re.compile(r"(?:alibaba|qwen|通义|千问|阿里|aliyun|dashscope)", re.I)),
+    ("xAI", re.compile(r"(?:\bxai\b|\bx\.ai\b|grok)", re.I)),
+)
+_FAMILY_SPLIT_RE = re.compile(r"[+＋、,，/;；&|｜]+")
+_ROLE_FIELD_STOP_RE = re.compile(
+    r"(?:\s*[；;）)\n]"
+    r"|\s*[|｜]\s*(?=(?:工具|模型|家族|模型家族|开工|交回|日期|结论|报告|产物|结果|一句话结果|偏离|说明|成员快照|子代理快照|Swarm\s*快照|20\d{2}[-/.年]))"
+    r"|\s*/\s*(?=(?:工具|模型|家族|模型家族|开工|交回|日期|结论|报告|产物|结果|一句话结果|偏离|说明|成员快照|子代理快照|Swarm\s*快照)))",
+    re.I,
+)
+_SNAPSHOT_FIELD_RE = re.compile(
+    r"(?:成员快照|子代理快照|Swarm\s*快照)\s*[:：]?\s*"
+    r"(?:【([^【】]*)】|\[([^\[\]]*)\]|`([^`\n]*)`|([^|｜；;，,\n）)\s]+))",
+    re.I,
+)
+_SNAPSHOT_KEY_PRESENT_RE = re.compile(r"(?:成员快照|子代理快照|Swarm\s*快照)\s*(?:[:：【\[]|$)", re.I)
+
+
+@dataclass
+class MemberSnapshotResult:
+    has_snapshot: bool
+    snapshot_path: str
+    resolved_path: Optional[Path]
+    evidence_fams: set[str]
+    member_records: tuple[tuple[str, str, str], ...]  # (name, model, canonical_family)
+    errors: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -1320,13 +1366,11 @@ def parse_card_state_note(text: str) -> str:
     return ""
 
 
-def extract_card_role_family(text: str, role: str) -> str:
-    """Extract cleaned model family from 执行方 ('executor') or 复核方 ('reviewer') line in 进度回写.
-    Returns '' if missing/empty, or 'UNKNOWN' if explicitly UNKNOWN."""
+def _extract_progress_role_rest(text: str, role: str) -> str:
+    """Return stripped text after '执行方：' or '复核方：' inside 进度回写, or '' if absent."""
     role_label = "执行方" if role == "executor" else "复核方"
     line_re = re.compile(rf"^(?:[-*+][ \t]+)?\**{role_label}\**[ \t]*[:：](.*)$")
     doc = parse_markdown(text, strip_comments=True)
-    role_rest: Optional[str] = None
     for b in extract_progress_blocks(doc):
         if b.kind == "list_item" and b.indent == 0:
             cands = b.visible_lines(include_code=True)[:1]
@@ -1337,46 +1381,271 @@ def extract_card_role_family(text: str, role: str) -> str:
         for ln in cands:
             m = line_re.match(ln.strip())
             if m:
-                role_rest = m.group(1).strip()
-                break
-        if role_rest is not None:
-            break
+                return m.group(1).strip()
+    return ""
 
+
+def normalize_family_name(raw: str) -> str:
+    """Normalize a family/model token to canonical family name, 'UNKNOWN' if unrecognized, or '' if blank/placeholder."""
+    if not raw or PLACEHOLDER_RE.search(raw):
+        return ""
+    s = strip_placeholder_spans(raw).strip(" \t\u3000—–-:：;；,，。/|.·()（）[]【】<>`'\"")
+    if not s:
+        return ""
+    low = s.lower()
+    if low in ("unknown", "未知", "不明"):
+        return "UNKNOWN"
+    if low in _BLANK_ONLY_FAMILY_TOKENS:
+        return ""
+    for canon, pat in _FAMILY_ALIAS_PATTERNS:
+        if pat.search(s):
+            return canon
+    return "UNKNOWN"
+
+
+def _extract_role_family_raw_slot(role_rest: str) -> str:
+    """Extract raw family slot text from a progress row (supports 家族：【...】, 家族：..., ｜【...】｜, and Tool/Model/Family)."""
     if not role_rest:
         return ""
 
-    def _clean_fam(v: str) -> str:
-        s = strip_placeholder_spans(v).strip(" \t\u3000—–-:：;；,，。/|.·()（）[]【】<>`'\"")
-        if not s or PLACEHOLDER_RE.search(v):
-            return ""
-        if s.lower() == "unknown":
-            return "UNKNOWN"
-        if s.lower() in _EMPTY_FAMILY_TOKENS:
-            return ""
-        return s
+    # 1. Explicit 家族 / 模型家族 tag (prefer the last non-empty explicit tag for multi-round rows)
+    explicit_pat = re.compile(
+        r"(?:模型家族|家族)\s*(?:"
+        r"[:：]?\s*【(?P<cn_brk>[^【】]*)】"
+        r"|[:：]?\s*\[(?P<sq_brk>[^\[\]]*)\]"
+        r"|[:：]?\s*[（(](?P<par_brk>[^（）()]*)[）)]"
+        r"|[:：]\s*(?P<kv>[^\n]+)"
+        r"|\s+(?P<sp>[^\s|｜；;）)/]+)"
+        r")"
+    )
+    matches = list(explicit_pat.finditer(role_rest))
+    if matches:
+        last_val = ""
+        for m in matches:
+            for grp in ("cn_brk", "sq_brk", "par_brk", "sp"):
+                val = m.group(grp)
+                if val is not None:
+                    last_val = val.strip()
+                    break
+            else:
+                kv = m.group("kv") or ""
+                last_val = _ROLE_FIELD_STOP_RE.split(kv, maxsplit=1)[0].strip()
+        return last_val
 
-    for key in ("模型家族", "家族"):
-        m_brk = (
-            re.search(rf"{key}\s*【([^【】]*)】", role_rest)
-            or re.search(rf"{key}\s*\[([^\[\]]*)\]", role_rest)
-            or re.search(rf"{key}\s*[（(]([^（）()]*)[）)]", role_rest)
-        )
-        if m_brk is not None:
-            return _clean_fam(m_brk.group(1))
-        m_kv = re.search(rf"{key}\s*[:：]\s*([^/；;，,\n【\[\(（]+)", role_rest)
-        if m_kv is not None:
-            return _clean_fam(m_kv.group(1))
-        m_sp = re.search(rf"{key}\s+([^/；;，,\n【\[\(（]+)", role_rest)
-        if m_sp is not None:
-            return _clean_fam(m_sp.group(1))
+    # 2. Legacy pipe-delimited row with bracketed family token, e.g. '（Tool｜Model｜【Google】｜2026-12-04）'
+    no_code = re.sub(r"`[^`]*`", " ", role_rest)
+    if "｜" in no_code or "|" in no_code:
+        for seg in re.split(r"[|｜]", no_code):
+            m_b = re.fullmatch(r"\s*【([^【】]+)】\s*", seg)
+            if m_b:
+                cand = m_b.group(1).strip()
+                if cand and not re.search(r"20\d{2}[-/.年]", cand):
+                    return cand
 
+    # 3. Legacy slash-separated 'Tool / Model / Family' (including r1/r2 '【Tool/Model/Family，date】')
     if not any(k in role_rest for k in ("工具", "模型", "家族")):
-        head_clause = re.split(r"[；;]", role_rest)[0]
-        parts = [_clean_fam(p) for p in head_clause.split("/")]
-        parts = [p for p in parts if p]
-        if len(parts) >= 3:
-            return parts[2]
+        brk_segs = re.findall(r"【([^【】]+)】", no_code)
+        for seg in reversed(brk_segs):
+            if seg.count("/") >= 2:
+                parts = [p.strip() for p in seg.split("/")]
+                if len(parts) >= 3 and parts[2]:
+                    return re.split(r"[，,；;｜|]", parts[2], maxsplit=1)[0].strip()
+        head_clause = re.split(r"[；;]", no_code)[0]
+        parts = [p.strip() for p in head_clause.split("/")]
+        if len(parts) >= 3 and parts[2]:
+            return re.split(r"[，,；;｜|]", parts[2], maxsplit=1)[0].strip()
     return ""
+
+
+def extract_card_role_family(text: str, role: str) -> str:
+    """Extract cleaned model family from 执行方 ('executor') or 复核方 ('reviewer') line in 进度回写.
+    Returns '' if missing/empty, or 'UNKNOWN' if explicitly UNKNOWN. Retained for backward compatibility."""
+    role_rest = _extract_progress_role_rest(text, role)
+    if not role_rest:
+        return ""
+    raw = _extract_role_family_raw_slot(role_rest)
+    if not raw or PLACEHOLDER_RE.search(raw):
+        return ""
+    s = strip_placeholder_spans(raw).strip(" \t\u3000—–-:：;；,，。/|.·()（）[]【】<>`'\"")
+    if not s:
+        return ""
+    if s.lower() == "unknown":
+        return "UNKNOWN"
+    if s.lower() in _EMPTY_FAMILY_TOKENS:
+        return ""
+    return s
+
+
+def extract_card_role_families(text: str, role: str) -> set[str]:
+    """Extract canonical model family set from 执行方 ('executor') or 复核方 ('reviewer') line in 进度回写.
+    Splits multi-family strings on [+＋、,，/;&|｜] and normalizes to canonical family names (unknown -> 'UNKNOWN')."""
+    role_rest = _extract_progress_role_rest(text, role)
+    if not role_rest:
+        return set()
+    raw = _extract_role_family_raw_slot(role_rest)
+    if not raw or PLACEHOLDER_RE.search(raw):
+        return set()
+    cleaned = strip_placeholder_spans(raw).strip()
+    if not cleaned:
+        return set()
+    fams: set[str] = set()
+    for tok in _FAMILY_SPLIT_RE.split(cleaned):
+        tok_s = tok.strip()
+        if not tok_s:
+            continue
+        norm = normalize_family_name(tok_s)
+        if norm:
+            fams.add(norm)
+    return fams
+
+
+def parse_member_snapshot_families(card_text: str, project_root: Path) -> MemberSnapshotResult:
+    """Parse optional member-model snapshot JSON referenced in 执行方 line ('成员快照：<path>').
+    Supports backward-compatible aliases ('子代理快照' / 'Swarm快照'). Returns has_snapshot=False when absent."""
+    role_rest = _extract_progress_role_rest(card_text, "executor")
+    if not role_rest or not _SNAPSHOT_KEY_PRESENT_RE.search(role_rest):
+        return MemberSnapshotResult(
+            has_snapshot=False,
+            snapshot_path="",
+            resolved_path=None,
+            evidence_fams=set(),
+            member_records=(),
+            errors=(),
+        )
+
+    m = _SNAPSHOT_FIELD_RE.search(role_rest)
+    raw_path = ""
+    if m is not None:
+        raw_path = next((g.strip() for g in m.groups() if g is not None), "").strip()
+    raw_path = raw_path.strip("`'\" \t")
+
+    if raw_path.lower() in ("无", "none", "-", "—", "--", "n/a"):
+        return MemberSnapshotResult(
+            has_snapshot=False,
+            snapshot_path="",
+            resolved_path=None,
+            evidence_fams=set(),
+            member_records=(),
+            errors=(),
+        )
+
+    if not raw_path or PLACEHOLDER_RE.search(raw_path):
+        return MemberSnapshotResult(
+            has_snapshot=True,
+            snapshot_path=raw_path,
+            resolved_path=None,
+            evidence_fams=set(),
+            member_records=(),
+            errors=("成员快照路径为空或未填",),
+        )
+
+    p = Path(raw_path)
+    resolved = p if p.is_absolute() else (Path(project_root) / p)
+    if not resolved.is_file():
+        return MemberSnapshotResult(
+            has_snapshot=True,
+            snapshot_path=raw_path,
+            resolved_path=resolved,
+            evidence_fams=set(),
+            member_records=(),
+            errors=(f"成员快照文件不存在：{raw_path}",),
+        )
+
+    try:
+        data = json.loads(resolved.read_bytes().decode("utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return MemberSnapshotResult(
+            has_snapshot=True,
+            snapshot_path=raw_path,
+            resolved_path=resolved,
+            evidence_fams=set(),
+            member_records=(),
+            errors=(f"成员快照 JSON 读取失败（{raw_path}）：{exc}",),
+        )
+
+    if not isinstance(data, dict):
+        return MemberSnapshotResult(
+            has_snapshot=True,
+            snapshot_path=raw_path,
+            resolved_path=resolved,
+            evidence_fams=set(),
+            member_records=(),
+            errors=(f"成员快照顶层须为 JSON 对象：{raw_path}",),
+        )
+
+    members = data.get("members")
+    if not isinstance(members, list) or not members:
+        return MemberSnapshotResult(
+            has_snapshot=True,
+            snapshot_path=raw_path,
+            resolved_path=resolved,
+            evidence_fams=set(),
+            member_records=(),
+            errors=(f"成员快照 members 字段缺失或为空：{raw_path}",),
+        )
+
+    evidence_fams: set[str] = set()
+    records: list[tuple[str, str, str]] = []
+    errors: list[str] = []
+
+    coord_model = str(data.get("coordinator_model") or "").strip()
+    coord_decl = str(data.get("coordinator_family") or "").strip()
+    if coord_model or coord_decl:
+        c_fam = normalize_family_name(coord_model) if coord_model else normalize_family_name(coord_decl)
+        if not c_fam:
+            c_fam = "UNKNOWN"
+        evidence_fams.add(c_fam)
+        records.append(("coordinator", coord_model or coord_decl, c_fam))
+        if c_fam == "UNKNOWN":
+            errors.append(f"成员快照 coordinator 模型无法识别为规范家族：{coord_model or coord_decl}")
+
+    for idx, item in enumerate(members, 1):
+        if not isinstance(item, dict):
+            evidence_fams.add("UNKNOWN")
+            errors.append(f"成员快照第 {idx} 项非 JSON 对象")
+            continue
+        name = str(item.get("name") or "").strip() or f"member#{idx}"
+        model = str(item.get("model") or "").strip()
+        decl = str(item.get("family") or "").strip()
+
+        fam_from_model = normalize_family_name(model) if model else ""
+        fam_from_decl = normalize_family_name(decl) if decl else ""
+
+        if model:
+            if not fam_from_model or fam_from_model == "UNKNOWN":
+                evidence_fams.add("UNKNOWN")
+                records.append((name, model, "UNKNOWN"))
+                errors.append(f"成员 {name}（模型 {model}）无法识别为规范家族（UNKNOWN）")
+            else:
+                evidence_fams.add(fam_from_model)
+                records.append((name, model, fam_from_model))
+                if fam_from_decl and fam_from_decl != "UNKNOWN" and fam_from_decl != fam_from_model:
+                    evidence_fams.add(fam_from_decl)
+                    errors.append(
+                        f"成员 {name} 模型 {model}（派生 {fam_from_model}）与声明家族 {decl}（{fam_from_decl}）不一致"
+                    )
+        elif decl:
+            fam_use = fam_from_decl or "UNKNOWN"
+            evidence_fams.add(fam_use)
+            records.append((name, decl, fam_use))
+            if fam_use == "UNKNOWN":
+                errors.append(f"成员 {name} 声明家族 {decl} 无法识别（UNKNOWN）")
+        else:
+            evidence_fams.add("UNKNOWN")
+            records.append((name, "", "UNKNOWN"))
+            errors.append(f"成员 {name} 缺少 model 与 family 字段（UNKNOWN）")
+
+    if not evidence_fams:
+        errors.append(f"成员快照未派生出任何有效家族：{raw_path}")
+
+    return MemberSnapshotResult(
+        has_snapshot=True,
+        snapshot_path=raw_path,
+        resolved_path=resolved,
+        evidence_fams=evidence_fams,
+        member_records=tuple(records),
+        errors=tuple(errors),
+    )
 
 
 def extract_prompt_headings(text: str) -> list[str]:
@@ -2139,7 +2408,7 @@ def _cli_main(argv: Optional[list[str]] = None) -> int:
 
     parser = argparse.ArgumentParser(description="handoff_lib 维护工具（生成或校验 协作规矩.md 首行哈希）")
     parser.add_argument("--stamp-rules", metavar="FILE", help="计算正文 SHA-256 并写入 FILE 第一行（UTF-8 LF）")
-    parser.add_argument("--rules-version", default="0.5.2", help="写入首行的规矩版本号（默认 0.5.2）")
+    parser.add_argument("--rules-version", default="0.5.3", help="写入首行的规矩版本号（默认 0.5.3）")
     parser.add_argument("--verify-rules", metavar="FILE", help="校验 FILE 的首行版本与正文 SHA-256")
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)

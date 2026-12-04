@@ -115,3 +115,4 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 
 - **参考文档**：[`references/install.md`](references/install.md)（各工具安装路径） · [`references/multi_line.md`](references/multi_line.md)（并列多线课题） · [`references/advanced.md`](references/advanced.md)（标准委派话术、模型战绩表 `模型战绩.csv`、卡头任务契约四行、ADR/config/环境锁/数字审计等） · [`references/example_filled_AGENTS.md`](references/example_filled_AGENTS.md)（完整填好范例）。
 - **自定义裁剪**：模板占位符统一为 `【待填】`；纯前端项目可简化 §5.5 工作盘，小项目跳过可选文件；薄指针内容保持统一，勿覆盖用户已有 `AGENTS.md`。
+- **宿主扩展**：仅 Mirasim（`mirasim` MCP 或 `~/.mirasim/bin/mirasim`）按需读 [`references/mirasim.md`](references/mirasim.md)；其他工具跳过，零依赖零激活。

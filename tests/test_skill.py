@@ -1200,10 +1200,10 @@ def test_041_d2_no_assets_pycache() -> None:
 
 
 def test_041_d3_versions_and_changelog() -> None:
-    """D3: All six scripts expose __version__ == '0.5.2' and --version; CHANGELOG.md documents 0.5.2 and upgrade guide."""
-    check(getattr(hl_mod, "__version__", None) == "0.5.2", "handoff_lib.__version__ must be '0.5.2'")
-    check(getattr(checker_mod, "__version__", None) == "0.5.2", "check_handoff.__version__ must be '0.5.2'")
-    check(getattr(archiver_mod, "__version__", None) == "0.5.2", "archive_status.__version__ must be '0.5.2'")
+    """D3: All six scripts expose __version__ == '0.5.3' and --version; CHANGELOG.md documents 0.5.3 and upgrade guide."""
+    check(getattr(hl_mod, "__version__", None) == "0.5.3", "handoff_lib.__version__ must be '0.5.3'")
+    check(getattr(checker_mod, "__version__", None) == "0.5.3", "check_handoff.__version__ must be '0.5.3'")
+    check(getattr(archiver_mod, "__version__", None) == "0.5.3", "archive_status.__version__ must be '0.5.3'")
 
     for sname in ("check_handoff.py", "archive_status.py", "sync_board.py", "upgrade.py", "fingerprint.py"):
         script = ASSETS_DIR / sname
@@ -1212,10 +1212,11 @@ def test_041_d3_versions_and_changelog() -> None:
             capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
         )
         combined = (res.stdout + res.stderr).strip()
-        check(res.returncode == 0 and "0.5.2" in combined, f"{script.name} --version must output 0.5.2, got: {combined}")
+        check(res.returncode == 0 and "0.5.3" in combined, f"{script.name} --version must output 0.5.3, got: {combined}")
 
     changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
-    check(bool(re.search(r"(?m)^##\s+0\.5\.2\b", changelog)), "CHANGELOG.md must have a ## 0.5.2 section")
+    check(bool(re.search(r"(?m)^##\s+0\.5\.3\b", changelog)), "CHANGELOG.md must have a ## 0.5.3 section")
+    check(bool(re.search(r"(?m)^##\s+0\.5\.2\b", changelog)), "CHANGELOG.md must preserve ## 0.5.2 section")
     check(bool(re.search(r"(?m)^##\s+0\.5\.1\b", changelog)), "CHANGELOG.md must preserve ## 0.5.1 section")
     check(bool(re.search(r"(?m)^##\s+0\.5\.0\b", changelog)), "CHANGELOG.md must preserve ## 0.5.0 section")
     check("从 0.4.x 升级" in changelog, "CHANGELOG.md must include '从 0.4.x 升级' section")
@@ -2638,7 +2639,7 @@ def test_050_conv1_collab_rules() -> None:
     m = hl_mod.RULES_HEADER_RE.match(first_ln)
     check(bool(m and sep), f"assets/协作规矩.md line 1 must match fixed header format, got: {first_ln!r}")
     decl_ver, decl_sha = m.group(1), m.group(2).lower()
-    check(decl_ver == "0.5.2", f"assets/协作规矩.md line 1 version must be 0.5.2, got: {decl_ver}")
+    check(decl_ver == "0.5.3", f"assets/协作规矩.md line 1 version must be 0.5.3, got: {decl_ver}")
     actual_sha = hl_mod.compute_rules_body_sha256(raw_rules)
     check(actual_sha == decl_sha, f"assets/协作规矩.md body sha256 mismatch: header={decl_sha}, actual={actual_sha}")
 
@@ -3508,7 +3509,7 @@ def test_050_r1_suggestions_1_to_7() -> None:
     rules_txt = (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8")
     check("其他项目删掉" in rules_txt, "Suggestion 4 ('其他项目删掉') missing in 协作规矩.md")
     check("任务卡文件名不得含“复核”" in rules_txt, "Suggestion 5 ('任务卡文件名不得含“复核”') missing in 协作规矩.md")
-    ok_sha, msg_sha = hl_mod.verify_rules_file(ASSETS_DIR / "协作规矩.md", "0.5.2")
+    ok_sha, msg_sha = hl_mod.verify_rules_file(ASSETS_DIR / "协作规矩.md", "0.5.3")
     check(ok_sha, f"协作规矩.md SHA-256 header invalid after R1 edits: {msg_sha}")
 
     # Suggestion 6
@@ -4458,6 +4459,9 @@ def main(argv: list[str] | None = None) -> int:
     test_052_paused_and_single_prompt_tier()
     test_052_archive_decisions_and_rules_alignment()
 
+    test_053_multifamily_parsing_and_a017_precision()
+    test_053_member_snapshot_superset_and_upgrade_isolation()
+
     check(not (ASSETS_DIR / "__pycache__").exists(), "assets/__pycache__ must not exist at end of test suite")
     print("All skill self-tests passed.")
     return 0
@@ -4567,6 +4571,222 @@ def test_052_archive_decisions_and_rules_alignment() -> None:
 
         rc_chk, out_chk = run(line)
         check(rc_chk == 0 and "[A013] ✅" in out_chk, f"A013 must pass after archiving SUPERSEDED row:\n{out_chk}")
+
+
+def test_053_multifamily_parsing_and_a017_precision() -> None:
+    """0.5.3: Multi-family set parsing, tiered dual-trigger A017, UNKNOWN default block, and zero false positives on legacy dual-prompt cards."""
+    # 1. Unit tests for extract_card_role_families & backward-compatible extract_card_role_family
+    c_multi = (
+        "# T1 多家族测试\n\n## 进度回写\n- 状态：✅已收口\n"
+        "- 执行方：已完成（工具：CLI｜模型：Gemini + Claude｜家族：【Google+Anthropic、智谱/阿里千问】｜日期：2026-12-04）\n"
+        "- 复核方：工具【Devin】/ 模型【SWE-2.1】/ 家族【Cognition；kimi|grok】\n"
+    )
+    ef = hl_mod.extract_card_role_families(c_multi, "executor")
+    rf = hl_mod.extract_card_role_families(c_multi, "reviewer")
+    check(ef == {"Google", "Anthropic", "GLM", "Alibaba"}, f"multi-family executor parse mismatch: {ef}")
+    check(rf == {"Cognition", "Moonshot", "xAI"}, f"multi-family reviewer parse mismatch: {rf}")
+    check(bool(hl_mod.extract_card_role_family(c_multi, "executor")), "legacy extract_card_role_family must still work")
+
+    c_unk = "# T2\n## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google+MysteryLLM】\n"
+    check(hl_mod.extract_card_role_families(c_unk, "executor") == {"Google", "UNKNOWN"}, "unrecognized family must map to UNKNOWN")
+
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+
+        # 2. Legacy ordinary card (no artifact_type, no snapshot, WITH both executor & reviewer prompts including 建议【不同家族的模型】) -> ZERO false positive!
+        write(
+            c1,
+            "# T1 整理旧资料\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【Cursor】/ 模型【Claude Sonnet】/ 家族【Anthropic】\n"
+            "- 复核方：未开始\n\n"
+            "## 📋 执行方派发提示词\n````text\n请整理旧资料。\n````\n\n"
+            "## 📋 独立复核方派发提示词（建议【不同家族的模型】）\n````text\n请独立复核。\n````\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ✅" in out, f"legacy ordinary dual-prompt card without snapshot must NOT false-positive A017:\n{out}")
+
+        # 3. Negated declaration ('无需独立复核 / 非头条数字') -> ZERO false positive!
+        write(
+            c1,
+            "# T1 常规排版\n> 依赖：无\n> 产物类型：格式整理（非头条数字，无需独立复核）\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族【OpenAI】\n- 复核方：\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ✅" in out, f"negated declaration must not trigger A017:\n{out}")
+
+        # 4. Multi-family overlap on 论文结论: Google+Anthropic vs Anthropic -> BLOCKED (A017 warn)
+        write(
+            c1,
+            "# T1 核心结论\n> 依赖：无\n> 产物类型：论文结论　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【Multi】/ 模型【Gemini + Claude】/ 家族：【Google+Anthropic】\n"
+            "- 复核方：工具【CLI】/ 模型【Claude Opus】/ 家族：【Anthropic】\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ⚠️" in out and "同家族" in out and "Anthropic" in out, f"Google+Anthropic vs Anthropic must be caught by A017:\n{out}")
+
+        # 5. Multi-family disjoint on 论文结论: Google+Anthropic vs Cognition -> PASS
+        write(
+            c1,
+            "# T1 核心结论\n> 依赖：无\n> 产物类型：论文结论　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【Multi】/ 模型【Gemini + Claude】/ 家族：【Google+Anthropic】\n"
+            "- 复核方：工具【CLI】/ 模型【SWE-2】/ 家族：【Cognition】\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ✅" in out, f"disjoint multi-family vs Cognition must pass A017:\n{out}")
+
+        # 6. Custom long artifact_type with explicit cross-family declaration ('须跨模型家族独立复核') -> MUST be checked
+        write(
+            c1,
+            "# T1 评估报告\n> 依赖：无\n> 产物类型：全工作区只读盘点与评估报告（须跨模型家族独立复核）\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini + Claude】/ 家族：【Google+Anthropic】\n"
+            "- 复核方：工具【CLI】/ 模型【Gemini】/ 家族：【Google】\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ⚠️" in out and "同家族" in out and "Google" in out, f"custom long artifact_type with explicit cross-family must catch overlap:\n{out}")
+
+        # 7. Explicit '须独立复核' (non-cross-family) & '参数选定': empty reviewer caught, same family allowed
+        write(
+            c1,
+            "# T1 参数率定\n> 依赖：无\n> 产物类型：参数选定　成品给谁看：内部\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：家族：【Google】\n- 复核方：家族：【】\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ⚠️" in out and "复核方家族为空" in out, f"参数选定 missing reviewer must warn A017:\n{out}")
+
+        write(
+            c1,
+            "# T1 参数率定\n> 依赖：无\n> 产物类型：参数选定　成品给谁看：内部\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ✅" in out, f"参数选定 with same non-empty family must pass A017:\n{out}")
+
+        # 8. UNKNOWN default block (no extra strict flag needed) on both executor and reviewer
+        write(
+            c1,
+            "# T1 评估\n> 依赖：无\n> 产物类型：头条数字\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：家族：【Google+UnknownVendor】\n- 复核方：家族：【DeepSeek】\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ⚠️" in out and "UNKNOWN" in out, f"UNKNOWN in executor family must be blocked by default:\n{out}")
+
+
+def test_053_member_snapshot_superset_and_upgrade_isolation() -> None:
+    """0.5.3: Optional 成员快照 superset check, alias compatibility, host-agnostic rules, SKILL.md conditional route, and upgrade.py isolation."""
+    import json as _json
+
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+        snap_dir = line / "runs" / "T1"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        snap_fp = snap_dir / "members.json"
+
+        # 1. Missing snapshot file when explicitly declared -> caught by A017
+        write(
+            c1,
+            "# T1 多代理计算\n> 依赖：无\n> 产物类型：头条数字\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【Multi】｜模型【Gemini + Claude】｜家族：【Google+Anthropic】｜成员快照：runs/T1/missing.json\n"
+            "- 复核方：家族：【Cognition】\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ⚠️" in out and "成员快照文件不存在" in out, f"missing snapshot file must be caught:\n{out}")
+
+        # 2. Under-reported family (snapshot has Anthropic worker, executor only declared Google) -> caught with member & model named
+        snap_fp.write_text(
+            _json.dumps(
+                {
+                    "coordinator_model": "gemini-4-neon-high",
+                    "members": [
+                        {"name": "worker-code", "model": "claude-opus-5-5-high", "family": "Anthropic"},
+                        {"name": "worker-scan", "model": "gemini-4-hydrogen-low", "family": "Google"},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        write(
+            c1,
+            "# T1 多代理计算\n> 依赖：无\n> 产物类型：头条数字\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【Multi】｜模型【Gemini】｜家族：【Google】｜成员快照：runs/T1/members.json\n"
+            "- 复核方：家族：【Cognition】\n",
+        )
+        rc, out = run(line)
+        check(
+            rc == 0 and "[A017] ⚠️" in out and "漏报" in out and "Anthropic" in out and "worker-code" in out and "claude-opus-5-5-high" in out,
+            f"under-reported snapshot family must name member & model:\n{out}",
+        )
+
+        # 3. Valid superset (declared Google+Anthropic+OpenAI >= evidence Google+Anthropic) & alias 'Swarm快照' -> PASS
+        write(
+            c1,
+            "# T1 多代理计算\n> 依赖：无\n> 产物类型：头条数字\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【Multi】｜模型【Gemini + Claude】｜家族：【Google+Anthropic+OpenAI】｜Swarm快照：runs/T1/members.json\n"
+            "- 复核方：家族：【Cognition】\n",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ✅" in out, f"valid superset snapshot with alias must pass A017:\n{out}")
+
+        # 4. Snapshot with unrecognized model (UNKNOWN) -> blocked by default
+        snap_fp.write_text(
+            _json.dumps(
+                {"members": [{"name": "worker-x", "model": "mystery-llm-99", "family": ""}]},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        rc, out = run(line)
+        check(rc == 0 and "[A017] ⚠️" in out and "UNKNOWN" in out and "worker-x" in out, f"UNKNOWN model in snapshot must be blocked:\n{out}")
+
+        # 5. Host-agnostic rules & SKILL.md conditional route check
+        rules_txt = (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8")
+        for kw in ("受控开窗派发", "成员快照", "绝不替代外部冷读独立复核"):
+            check(kw in rules_txt, f"0.5.3 协作规矩.md missing keyword {kw!r}")
+        forbidden_re = re.compile(r"mirasim|ui-cli|4970|trigger_review|dispatch_executor|/swarm|antigravity", re.I)
+        for p in sorted(ASSETS_DIR.rglob("*")):
+            if p.is_file():
+                check(not forbidden_re.search(p.read_text(encoding="utf-8")), f"host-specific token leaked into {p.name}")
+
+        skill_txt = (REPO / "SKILL.md").read_text(encoding="utf-8")
+        check("references/mirasim.md" in skill_txt and "其他工具跳过" in skill_txt, "SKILL.md must have conditional route pointer with skip clause")
+        check(len((REPO / "SKILL.md").read_bytes()) <= 15_000, "SKILL.md must remain <= 15 KB")
+
+        # 6. upgrade.py must NEVER copy assets/mirasim/ even if present in a skill assets dir, and remains idempotent
+        fake_assets = Path(temp) / "fake_skill_assets"
+        fake_assets.mkdir()
+        for src in ASSETS_DIR.iterdir():
+            if src.is_file():
+                (fake_assets / src.name).write_bytes(src.read_bytes())
+        (fake_assets / "mirasim").mkdir()
+        (fake_assets / "mirasim" / "host_only.py").write_text("# host only\n", encoding="utf-8")
+
+        target_proj = build(Path(temp) / "proj_upg")
+        res_u1 = subprocess.run(
+            [sys.executable, "-B", str(ASSETS_DIR / "upgrade.py"), str(target_proj), "--skill-dir", str(fake_assets), "--today", TODAY, "--apply"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+        check(res_u1.returncode == 0, f"upgrade.py --apply failed:\n{res_u1.stdout}\n{res_u1.stderr}")
+        check(not (target_proj / "scripts" / "mirasim").exists(), "upgrade.py must NEVER copy assets/mirasim/ into scripts/")
+        check(not (target_proj / "scripts" / "host_only.py").exists(), "upgrade.py must NEVER copy files inside assets/mirasim/")
+        res_u2 = subprocess.run(
+            [sys.executable, "-B", str(ASSETS_DIR / "upgrade.py"), str(target_proj), "--skill-dir", str(fake_assets), "--today", TODAY, "--apply"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+        check(res_u2.returncode == 0 and "文件变更：0 项" in res_u2.stdout, f"second upgrade.py --apply must be idempotent:\n{res_u2.stdout}")
 
 
 if __name__ == "__main__":
