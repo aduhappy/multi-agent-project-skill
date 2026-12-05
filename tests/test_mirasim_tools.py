@@ -1826,6 +1826,280 @@ class TestTriggerReview(MirasimToolsTestBase):
         calls = self.read_mock_calls()
         self.assertTrue(any("跨家族独立复核" in c.get("stdin", "") for c in calls))
 
+    def test_adv_r2_1_nested_duplicate_progress_heading_hard_blocked(self) -> None:
+        state_path = self.state_dir / "adv_r2_1_state.json"
+        lock_dir = self.state_dir / "adv_r2_1_locks"
+
+        nested_card = textwrap.dedent(
+            """\
+            # 任务卡 TR2A：嵌套同名进度回写对抗测试
+
+            > 产物类型：分析建模
+
+            ## 进度回写
+
+            - 状态：✅已收口
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+
+            ### 进度回写
+
+            - 状态：🟡待复核
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+
+            ## 📋 独立复核提示词
+
+            ```text
+            请核验产物。
+            ```
+            """
+        )
+        ws = self.make_workspace(card_id="TR2A", card_text=nested_card)
+        p = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TR2A",
+                "--mode", "mcp-lock", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p.returncode, 0, msg="Nested ### 进度回写 inside ## 进度回写 MUST be hard-blocked")
+        self.assertIn("BLOCKED", p.stderr)
+        self.assertFalse(state_path.exists())
+        self.assertFalse(lock_dir.exists())
+
+    def test_adv_r2_2_empty_status_or_exec_crossline_continuation_hard_blocked(self) -> None:
+        state_path = self.state_dir / "adv_r2_2_state.json"
+        lock_dir = self.state_dir / "adv_r2_2_locks"
+
+        # Case A: `- 状态：\n🟡待复核` cross-line continuation must NOT be swallowed
+        empty_status_card = make_card_text(card_id="TR2B1").replace(
+            "- 状态：🟡待复核",
+            "- 状态：\n🟡待复核",
+        )
+        ws1 = self.make_workspace(card_id="TR2B1", card_text=empty_status_card)
+        p1 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws1), "--card", "TR2B1",
+                "--mode", "mcp-lock", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p1.returncode, 0, msg="Empty `- 状态：` followed by newline continuation MUST be blocked")
+        self.assertIn("为空", p1.stderr)
+
+        # Case B: `- 执行方：\n已完成（...）` cross-line continuation must NOT be swallowed
+        empty_exec_card = make_card_text(card_id="TR2B2").replace(
+            "- 执行方：已完成",
+            "- 执行方：\n已完成",
+        )
+        ws2 = self.make_workspace(card_id="TR2B2", card_text=empty_exec_card)
+        p2 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws2), "--card", "TR2B2",
+                "--mode", "mcp-lock", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p2.returncode, 0, msg="Empty `- 执行方：` followed by newline continuation MUST be blocked")
+        self.assertIn("为空", p2.stderr)
+
+        self.assertFalse(state_path.exists())
+        self.assertFalse(lock_dir.exists())
+
+    def test_adv_r2_3_reconcile_whitespace_client_ref_rejected_and_ambiguous_kept_pending(self) -> None:
+        ws = self.make_workspace(card_id="TR2C")
+        state_path = self.state_dir / "adv_r2_3_state.json"
+        lock_dir = self.state_dir / "adv_r2_3_locks"
+
+        out = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws), "--card", "TR2C",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        fp = out["fp"]
+        ref = out["client_ref"]
+        lock_file = Path(out["lock_file"])
+
+        # 1. Leading/trailing whitespace in structured `clientRef` MUST NOT match (even if preview has exact tag!)
+        self.set_behavior({
+            "sessions": [
+                {
+                    "sessionKey": "pi:leading-space-cref",
+                    "agent": "pi",
+                    "workdir": str(ws),
+                    "clientRef": f" {ref}",
+                    "preview": f"[review_ref:{ref}] TR2C",
+                },
+                {
+                    "sessionKey": "pi:trailing-space-cref",
+                    "agent": "pi",
+                    "workdir": str(ws),
+                    "clientRef": f"{ref} ",
+                    "preview": f"[review_ref:{ref}] TR2C",
+                },
+            ]
+        })
+        p_ws = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile", "--force-reconcile", "--fp", fp,
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_ws.returncode, 0, msg=p_ws.stderr)
+        rec_ws = json.loads(p_ws.stdout)
+        self.assertEqual(
+            rec_ws["pending_results"][0]["outcome"],
+            "reconciled_failure",
+            msg="Whitespace-padded structured clientRef must NEVER match!",
+        )
+
+        # 2. Re-acquire and verify >1 exact live session matches -> ambiguous_live_sessions (keeps pending & lock!)
+        out2 = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws), "--card", "TR2C",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        ref2 = out2["client_ref"]
+        self.set_behavior({
+            "sessions": [
+                {
+                    "sessionKey": "pi:exact-match-1",
+                    "agent": "pi",
+                    "workdir": str(ws),
+                    "clientRef": ref2,
+                },
+                {
+                    "sessionKey": "pi:exact-match-2",
+                    "agent": "pi",
+                    "workdir": str(ws),
+                    "clientRef": ref2,
+                },
+            ]
+        })
+        p_amb = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile", "--force-reconcile", "--fp", fp,
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_amb.returncode, 0, msg=p_amb.stderr)
+        rec_amb = json.loads(p_amb.stdout)
+        self.assertEqual(rec_amb["pending_results"][0]["outcome"], "ambiguous_live_sessions")
+        self.assertEqual(
+            set(rec_amb["pending_results"][0]["matched_session_keys"]),
+            {"pi:exact-match-1", "pi:exact-match-2"},
+        )
+        self.assertTrue(lock_file.is_file(), msg="Ambiguous live sessions must keep lock!")
+        self.assertEqual(
+            json.loads(state_path.read_text(encoding="utf-8"))["triggered"][fp]["status"],
+            "pending",
+        )
+
+    def test_adv_r2_4_missing_ledger_preserves_active_detached_hold_lock_fail_closed(self) -> None:
+        ws = self.make_workspace(card_id="TR2D")
+        state_path = self.state_dir / "adv_r2_4_missing_state.json"
+        lock_dir = self.state_dir / "adv_r2_4_missing_locks"
+
+        out = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws), "--card", "TR2D",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        fp = out["fp"]
+        lock_file = Path(out["lock_file"])
+        self.assertTrue(lock_file.is_file())
+        self.assertTrue(state_path.is_file())
+
+        # Delete the ledger file completely while the detached_hold lock is still within hold_ttl_sec!
+        state_path.unlink()
+        self.assertFalse(state_path.exists())
+
+        p_rec = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_rec.returncode, 0, msg=p_rec.stderr)
+        rec_out = json.loads(p_rec.stdout)
+        self.assertTrue(rec_out.get("ledger_missing_indeterminate"))
+        self.assertEqual(rec_out["reclaimed_orphan_locks"], [])
+        self.assertTrue(lock_file.is_file(), msg="Active detached_hold lock MUST survive missing-ledger reconcile!")
+        kept_reasons = {x["file"]: x.get("reason") for x in rec_out["active_locks_kept"]}
+        self.assertEqual(kept_reasons.get(lock_file.name), "INDETERMINATE_LEDGER_STATE")
+
+        # Also verify a corrupt/unparseable review_*.lock is preserved fail-closed when ledger is missing
+        corrupt_lock = lock_dir / "review_corruptmeta123456.lock"
+        corrupt_lock.write_text("{not-json", encoding="utf-8")
+        p_rec2 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_rec2.returncode, 0, msg=p_rec2.stderr)
+        self.assertTrue(corrupt_lock.is_file(), msg="Unparseable lock with missing ledger must be kept fail-closed!")
+
+        # Once hold_expires_at has genuinely expired, --reconcile MAY reclaim the expired detached lock
+        meta = json.loads(lock_file.read_text(encoding="utf-8"))
+        meta["started_at"] = (datetime.now(timezone.utc) - timedelta(seconds=800)).isoformat()
+        meta["hold_expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=200)).isoformat()
+        lock_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        p_rec3 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile", "--fp", fp,
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_rec3.returncode, 0, msg=p_rec3.stderr)
+        rec3 = json.loads(p_rec3.stdout)
+        self.assertIn(lock_file.name, [x["file"] for x in rec3["reclaimed_orphan_locks"]])
+        self.assertFalse(lock_file.exists())
+
 
 class TestDispatchExecutor(MirasimToolsTestBase):
     def _dry_run(self, ws: Path, card_id: str, extra: list[str] | None = None) -> subprocess.CompletedProcess:

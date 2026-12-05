@@ -849,82 +849,108 @@ def strip_fenced_code_blocks(text: str) -> str:
 
 
 def extract_progress_section_fields(text: str) -> tuple[str, str]:
-    """Strictly extract `- 状态：` and `- 执行方：` ONLY from `## 进度回写` (skipping fenced code blocks)."""
+    """Strictly extract `- 状态：` and `- 执行方：` ONLY from the unique `## 进度回写` section.
+
+    Hard-blocks on:
+      - Fenced code block spoofing (all fenced blocks skipped first)
+      - Missing or duplicate/nested `进度回写` headings anywhere in the card (count != 1)
+      - Cross-line continuation (`- 状态：\\n🟡待复核` or `- 执行方：\\n...` — strictly single-line `[ \\t]*`)
+      - Missing, duplicate, or empty `- 状态：` / `- 执行方：` inside the section
+    """
     lines = text.splitlines()
     in_fence = False
     fence_char = ""
     fence_len = 0
 
-    sections: list[list[str]] = []
-    current_lines: list[str] | None = None
-    current_level = 0
+    # Pass 1: collect all non-fenced lines and find EVERY `进度回写` heading (levels 2..6)
+    non_fenced: list[str] = []
+    progress_headings: list[tuple[int, int, str]] = []  # (idx_in_non_fenced, level, title)
 
     for line in lines:
         if not in_fence:
-            m_open = re.match(r"^\s*(`{3,}|~{3,})", line)
+            m_open = re.match(r"^[ \t]*(`{3,}|~{3,})", line)
             if m_open:
                 in_fence = True
                 fence_char = m_open.group(1)[0]
                 fence_len = len(m_open.group(1))
                 continue
         else:
-            m_close = re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", line)
+            m_close = re.match(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
             if m_close:
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
             continue
 
-        m_head = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        idx = len(non_fenced)
+        non_fenced.append(line)
+        m_head = re.match(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", line)
         if m_head:
             level = len(m_head.group(1))
             title = m_head.group(2).strip()
-            if current_lines is not None and level <= current_level:
-                sections.append(current_lines)
-                current_lines = None
-                current_level = 0
-            if level in (2, 3) and re.match(r"^进度回写(?:\s|$|[（(：:])", title):
-                current_lines = []
-                current_level = level
-                continue
+            if level >= 2 and re.match(r"^进度回写(?:\b|[ \t]|$|[（(：:])", title):
+                progress_headings.append((idx, level, title))
 
-        if current_lines is not None:
-            current_lines.append(line)
-
-    if current_lines is not None:
-        sections.append(current_lines)
-
-    if len(sections) == 0:
+    if len(progress_headings) == 0:
         raise SystemExit("[BLOCKED] 任务卡缺少「## 进度回写」章节，拒绝触发复核。")
-    if len(sections) > 1:
+    if len(progress_headings) > 1:
         raise SystemExit(
-            f"[BLOCKED] 任务卡存在 {len(sections)} 个「## 进度回写」章节，存在歧义，拒绝触发复核。"
+            f"[BLOCKED] 任务卡存在 {len(progress_headings)} 个「进度回写」标题（含重复或嵌套同名标题），存在二义性，拒绝触发复核。"
         )
 
-    body = "\n".join(sections[0])
-    body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+    sec_start_idx, sec_level, _sec_title = progress_headings[0]
+    if sec_level not in (2, 3):
+        raise SystemExit(
+            f"[BLOCKED] 「进度回写」标题层级非法（level={sec_level}，仅允许 ## 或 ###），拒绝触发复核。"
+        )
 
-    status_matches = re.findall(r"^-\s*状态[：:]\s*([^\r\n]*)", body, flags=re.MULTILINE)
+    # Pass 2: slice lines strictly between this unique heading and the next heading with level <= sec_level
+    section_lines: list[str] = []
+    for line in non_fenced[sec_start_idx + 1:]:
+        m_head = re.match(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", line)
+        if m_head and len(m_head.group(1)) <= sec_level:
+            break
+        section_lines.append(line)
+
+    # Strip HTML comments while preserving exact line boundaries (never joins adjacent lines)
+    body = re.sub(
+        r"<!--.*?-->",
+        lambda m: "\n" * m.group(0).count("\n"),
+        "\n".join(section_lines),
+        flags=re.DOTALL,
+    )
+
+    # Pass 3: strict single-line scan (NEVER `\s*` across newlines!)
+    status_matches: list[str] = []
+    exec_matches: list[str] = []
+    for raw_line in body.splitlines():
+        m_st = re.match(r"^-[ \t]+状态[：:][ \t]*(.*)$", raw_line)
+        if m_st:
+            status_matches.append(m_st.group(1).strip(" \t"))
+            continue
+        m_ex = re.match(r"^-[ \t]+执行方[：:][ \t]*(.*)$", raw_line)
+        if m_ex:
+            exec_matches.append(m_ex.group(1).strip(" \t"))
+
     if len(status_matches) == 0:
         raise SystemExit("[BLOCKED] 「## 进度回写」章节缺少「- 状态：」行，拒绝触发复核。")
     if len(status_matches) > 1:
         raise SystemExit(
             f"[BLOCKED] 「## 进度回写」章节存在多行「- 状态：」定义（共 {len(status_matches)} 行），拒绝触发复核。"
         )
-    status = status_matches[0].strip()
+    status = status_matches[0]
     if not status:
-        raise SystemExit("[BLOCKED] 「## 进度回写」章节的「- 状态：」为空，拒绝触发复核。")
+        raise SystemExit("[BLOCKED] 「## 进度回写」章节的「- 状态：」为空（禁止跨行补值），拒绝触发复核。")
 
-    exec_matches = re.findall(r"^-\s*执行方[：:]\s*([^\r\n]*)", body, flags=re.MULTILINE)
     if len(exec_matches) == 0:
         raise SystemExit("[BLOCKED] 「## 进度回写」章节缺少「- 执行方：」行，拒绝触发复核。")
     if len(exec_matches) > 1:
         raise SystemExit(
             f"[BLOCKED] 「## 进度回写」章节存在多行「- 执行方：」定义（共 {len(exec_matches)} 行），拒绝触发复核。"
         )
-    exec_line = exec_matches[0].strip()
+    exec_line = exec_matches[0]
     if not exec_line:
-        raise SystemExit("[BLOCKED] 「## 进度回写」章节的「- 执行方：」为空，拒绝触发复核。")
+        raise SystemExit("[BLOCKED] 「## 进度回写」章节的「- 执行方：」为空（禁止跨行补值），拒绝触发复核。")
 
     return status, exec_line
 
@@ -950,6 +976,24 @@ def load_state(state_path: Path, *, strict: bool = False) -> dict[str, Any]:
                             raise SystemExit(
                                 f"[ERROR] 复核账本记录 schema 非法（fp={rec_k!r} 非对象）：{state_path}"
                             )
+                        if "status" in rec_v and not isinstance(rec_v["status"], str):
+                            raise SystemExit(
+                                f"[ERROR] 复核账本记录 schema 非法（fp={rec_k!r} 的 status 非字符串）：{state_path}"
+                            )
+                        if rec_v.get("status") == "pending":
+                            ws_v = rec_v.get("workspace")
+                            if not isinstance(ws_v, str) or not ws_v.strip():
+                                raise SystemExit(
+                                    f"[ERROR] 复核账本 pending 记录 schema 非法（fp={rec_k!r} 缺少有效 workspace）：{state_path}"
+                                )
+                            if "detached_hold" in rec_v and not isinstance(rec_v["detached_hold"], bool):
+                                raise SystemExit(
+                                    f"[ERROR] 复核账本 pending 记录 schema 非法（fp={rec_k!r} 的 detached_hold 非布尔）：{state_path}"
+                                )
+                            if "client_ref" in rec_v and rec_v["client_ref"] is not None and not isinstance(rec_v["client_ref"], str):
+                                raise SystemExit(
+                                    f"[ERROR] 复核账本 pending 记录 schema 非法（fp={rec_k!r} 的 client_ref 非字符串）：{state_path}"
+                                )
                 return data
             if strict:
                 raise SystemExit(f"[ERROR] 复核账本文件顶层非 JSON 对象：{state_path}")
@@ -1521,7 +1565,14 @@ def handle_status(args: argparse.Namespace, state_path: Path, locks_dir: Path) -
     return 0
 
 
-def _match_live_review_session(rec: dict[str, Any], sessions: list[Any]) -> str | None:
+def _match_live_review_session(rec: dict[str, Any], sessions: list[Any]) -> tuple[str | None, list[str]]:
+    """Return `(matched_session_key, ambiguous_session_keys)`.
+
+    Uses strict raw string equality on structured `clientRef` (NEVER `.strip()`),
+    exact `[review_ref:<client_ref>]` / token-bounded match in preview/title only when
+    structured `clientRef` is absent/empty, canonical `workdir` check, and ambiguity
+    detection when >1 distinct live sessions match.
+    """
     client_ref = str(rec.get("client_ref") or "").strip()
     card_id = str(rec.get("card") or rec.get("card_id") or "").strip()
     rec_ws_raw = str(rec.get("workspace") or "").strip()
@@ -1542,8 +1593,20 @@ def _match_live_review_session(rec: dict[str, Any], sessions: list[Any]) -> str 
             return False
         return True
 
+    def _finalize(matches: list[str]) -> tuple[str | None, list[str]]:
+        unique: list[str] = []
+        for k in matches:
+            if k not in unique:
+                unique.append(k)
+        if len(unique) == 1:
+            return unique[0], []
+        if len(unique) > 1:
+            return None, unique
+        return None, []
+
     if client_ref:
-        # Priority 1: exact equality on structured `clientRef` field (with canonical workdir check)
+        # Priority 1: strict RAW equality on structured `clientRef` field (NO `.strip()`!)
+        p1_matches: list[str] = []
         for sess in sessions:
             if not isinstance(sess, dict):
                 continue
@@ -1553,13 +1616,16 @@ def _match_live_review_session(rec: dict[str, Any], sessions: list[Any]) -> str 
             if not _workdir_and_agent_ok(sess):
                 continue
             sess_cref = sess.get("clientRef")
-            if isinstance(sess_cref, str) and sess_cref.strip() == client_ref:
-                return skey.strip()
+            if isinstance(sess_cref, str) and sess_cref == client_ref:
+                p1_matches.append(skey.strip())
+        if p1_matches:
+            return _finalize(p1_matches)
 
-        # Priority 2: exact `[review_ref:<client_ref>]` tag or strict token-boundary match in preview/title
-        # (NEVER match a session that explicitly declares a DIFFERENT structured `clientRef`, and NEVER substring)
+        # Priority 2: exact `[review_ref:<client_ref>]` tag or strict token-boundary match in preview/title.
+        # NEVER match any session that carries a non-empty structured `clientRef` (including whitespace-padded!).
         exact_tag = f"[review_ref:{client_ref}]"
         bounded_re = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(client_ref)}(?![A-Za-z0-9_-])")
+        p2_matches: list[str] = []
         for sess in sessions:
             if not isinstance(sess, dict):
                 continue
@@ -1569,18 +1635,20 @@ def _match_live_review_session(rec: dict[str, Any], sessions: list[Any]) -> str 
             if not _workdir_and_agent_ok(sess):
                 continue
             sess_cref = sess.get("clientRef")
-            if isinstance(sess_cref, str) and sess_cref.strip():
-                # Explicitly belongs to a different clientRef -> never match via preview/title
+            if isinstance(sess_cref, str) and sess_cref != "":
+                # Any non-empty structured clientRef that failed raw equality is a conflict -> skip
                 continue
             for field in ("preview", "title"):
                 val = sess.get(field)
                 if not isinstance(val, str) or not val:
                     continue
                 if exact_tag in val or bounded_re.search(val):
-                    return skey.strip()
-        return None
+                    p2_matches.append(skey.strip())
+                    break
+        return _finalize(p2_matches)
 
     # Priority 3: fallback heuristic ONLY when a legacy pending record has no client_ref
+    p3_matches: list[str] = []
     for sess in sessions:
         if not isinstance(sess, dict):
             continue
@@ -1595,8 +1663,8 @@ def _match_live_review_session(rec: dict[str, Any], sessions: list[Any]) -> str 
             delta = (s_dt - started_dt).total_seconds()
             text_blob = " ".join(str(sess.get(k) or "") for k in ("preview", "title"))
             if -15.0 <= delta <= 300.0 and card_id and card_id.lower() in text_blob.lower():
-                return skey.strip()
-    return None
+                p3_matches.append(skey.strip())
+    return _finalize(p3_matches)
 
 
 def _load_state_strict_for_reconcile(state_path: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -1731,7 +1799,19 @@ def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path
             })
             continue
 
-        matched_key = _match_live_review_session(rec, sess_data)
+        matched_key, ambiguous_keys = _match_live_review_session(rec, sess_data)
+        if ambiguous_keys:
+            results.append({
+                "fp": fp,
+                "outcome": "ambiguous_live_sessions",
+                "matched_session_keys": ambiguous_keys,
+                "reason": (
+                    f"multiple distinct live sessions ({len(ambiguous_keys)}) matched client_ref; "
+                    "kept pending & lock"
+                ),
+            })
+            continue
+
         reconciled_at = utc_now_iso()
         if matched_key:
             def _apply_reconcile_ok(cur_state: dict[str, Any]) -> tuple[bool, bool]:
@@ -1777,6 +1857,7 @@ def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path
                 })
 
     # Part 2: Orphan-lock recovery for review_*.lock only (strict ledger reload -> fail-closed!)
+    ledger_missing = not state_path.is_file()
     latest_state, latest_err = _load_state_strict_for_reconcile(state_path)
     if latest_state is None:
         err_msg = latest_err or f"复核账本损坏或不可读：{state_path}"
@@ -1789,12 +1870,17 @@ def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path
         print(err_msg, file=sys.stderr)
         return 1
     latest_triggered = latest_state["triggered"]
+    ledger_missing_indeterminate = False
+
     if locks_dir.is_dir():
         for lf in sorted(locks_dir.glob("review_*.lock")):
+            meta: dict[str, Any] = {}
+            meta_parse_ok = False
             try:
-                meta = json.loads(lf.read_text(encoding="utf-8"))
-                if not isinstance(meta, dict):
-                    meta = {}
+                raw_meta = json.loads(lf.read_text(encoding="utf-8"))
+                if isinstance(raw_meta, dict):
+                    meta = raw_meta
+                    meta_parse_ok = True
             except Exception:
                 meta = {}
 
@@ -1818,6 +1904,72 @@ def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path
             age_sec = (now - l_started).total_seconds()
             alive = is_pid_alive(l_pid)
             is_terminal_rec = isinstance(rec, dict) and rec.get("status", "success") in ("success", "failure", "voided")
+
+            # Fail-closed guard: unparseable lock file when ledger is missing -> never blind-delete unless --force-reconcile
+            if (not meta_parse_ok) and ledger_missing and not args.force_reconcile:
+                ledger_missing_indeterminate = True
+                orphan_skipped_active.append({
+                    "file": lf.name,
+                    "fp": l_fp,
+                    "pid": l_pid,
+                    "age_seconds": round(age_sec, 1),
+                    "corrupt_lock_meta": True,
+                    "ledger_missing_indeterminate": True,
+                    "reason": "INDETERMINATE_LEDGER_STATE",
+                })
+                continue
+
+            # Fail-closed guard: active detached_hold lock within hold_ttl_sec MUST NEVER be deleted
+            # as a dead_pid_orphan when no terminal ledger proof exists (including missing ledger!).
+            l_detached = (meta.get("detached_hold") is True) or (meta.get("mode") == "mcp-lock")
+            if l_detached and not is_terminal_rec:
+                raw_ttl = meta.get("hold_ttl_sec")
+                eff_hold_ttl = (
+                    int(raw_ttl)
+                    if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool) and raw_ttl >= 0
+                    else DEFAULT_HOLD_TTL_SEC
+                )
+                hold_exp_dt = parse_iso(meta.get("hold_expires_at"))
+                hold_expired = (age_sec > eff_hold_ttl) or (hold_exp_dt is not None and now > hold_exp_dt)
+                if not hold_expired and not args.force_reconcile:
+                    kept_item: dict[str, Any] = {
+                        "file": lf.name,
+                        "fp": l_fp,
+                        "pid": l_pid,
+                        "detached_hold": True,
+                        "hold_ttl_sec": eff_hold_ttl,
+                        "age_seconds": round(age_sec, 1),
+                        "reason": (
+                            "INDETERMINATE_LEDGER_STATE"
+                            if ledger_missing
+                            else "detached_hold_active_kept"
+                        ),
+                    }
+                    if ledger_missing:
+                        ledger_missing_indeterminate = True
+                        kept_item["ledger_missing_indeterminate"] = True
+                    orphan_skipped_active.append(kept_item)
+                    continue
+
+                # Detached hold has expired (or --force-reconcile): reclaim only when expired or forced
+                try:
+                    lf.unlink()
+                    orphan_reclaimed.append({
+                        "file": lf.name,
+                        "fp": l_fp,
+                        "pid": l_pid,
+                        "pid_alive": alive,
+                        "detached_hold": True,
+                        "age_seconds": round(age_sec, 1),
+                        "reason": (
+                            "detached_hold_expired_orphan"
+                            if hold_expired
+                            else "force_reconcile_detached_orphan"
+                        ),
+                    })
+                except OSError:
+                    pass
+                continue
 
             if is_terminal_rec or (not alive) or (age_sec > lease_sec) or args.force_reconcile:
                 try:
@@ -1844,13 +1996,16 @@ def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path
                     "age_seconds": round(age_sec, 1),
                 })
 
-    print(json.dumps({
+    reconcile_out: dict[str, Any] = {
         "ok": True,
         "action": "RECONCILED",
         "pending_results": results,
         "reclaimed_orphan_locks": orphan_reclaimed,
         "active_locks_kept": orphan_skipped_active,
-    }, ensure_ascii=False, indent=2))
+    }
+    if ledger_missing_indeterminate:
+        reconcile_out["ledger_missing_indeterminate"] = True
+    print(json.dumps(reconcile_out, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2050,10 +2205,10 @@ def main(argv: list[str] | None = None) -> int:
     exec_fams_label = "+".join(sorted(effective_exec_fams))
 
     un_fenced = strip_fenced_code_blocks(text)
-    m_prod = re.search(r"^>\s*产物类型[：:]\s*([^\r\n]+)", un_fenced, flags=re.MULTILINE)
+    m_prod = re.search(r"^>[ \t]*产物类型[：:][ \t]*([^\r\n]+)", un_fenced, flags=re.MULTILINE)
     product_type = m_prod.group(1).strip() if m_prod else ""
 
-    m_override = re.search(r"^>\s*指定复核助手[：:]\s*([^\r\n]+)", un_fenced, flags=re.MULTILINE)
+    m_override = re.search(r"^>[ \t]*指定复核助手[：:][ \t]*([^\r\n]+)", un_fenced, flags=re.MULTILINE)
     card_override = m_override.group(1).strip() if m_override else None
 
     # Gate 3: review prompt must exist
