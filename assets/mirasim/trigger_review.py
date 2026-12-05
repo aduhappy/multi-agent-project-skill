@@ -1,13 +1,28 @@
 #!/usr/bin/env python3
 """Cross-workspace automatic independent review dispatcher for Mirasim.
 
-Dual-track delivery (Mode A channel thread primary + Mode B new-window prompt fallback):
+Tri-track delivery (Mode A channel thread primary + Mode B new-window prompt fallback + Mode C MCP-lock):
   - Default `--mode auto`: posts in an isolated Mirasim chat thread (Mode A) to keep the
     workspace sidebar clean; if the host returns `chatOpen refused: unavailable`, seamlessly
     falls back to opening a cold-read review window via `ui-cli prompt` (Mode B) using the
     assistant's `prompt_fallback` (`agent`/`model`/`effort`) from `~/.mirasim/review-assistants.json`.
   - `--mode chat`: strictly uses Mode A (no fallback).
   - `--mode prompt`: directly uses Mode B (`ui-cli prompt`).
+  - `--mode mcp-lock` (Mode C): validates all 6 safety gates, acquires `O_EXCL` lock
+    `review_<fp>.lock` with `detached_hold=True` (`hold_ttl_sec`, default 600 s), writes
+    `status="pending"` via ledger transaction lock, and returns a locked `mcp_payload`
+    (`action="call", atom="prompt"`) so the controller can invoke Mirasim MCP directly,
+    monitor progress, and finalize via `--commit` / `--fail`.
+
+Operational & recovery commands (all atomic via `<state_path>.lock`):
+  - `--commit --fp <FP> --session-key <KEY>`: transitions `pending` -> `success` and releases lock.
+  - `--fail --fp <FP> --error "<REASON>"`: transitions `pending` -> `failure` and releases lock.
+  - `--status [--card <CARD>] [--fp <FP>]`: inspects ledger records and active `review_*.lock` files.
+  - `--reconcile [--force-reconcile] [--lease-sec <N>]`: protects active `detached_hold` within
+    `hold_ttl_sec`; reconciles expired/dead `pending` against `ui-cli sessions --cwd <ws> --full`
+    by `client_ref` (backfill `success` if live, `failure (reconciled_no_session)` if absent,
+    keep `pending` if host unreachable) and reclaims orphan `review_*.lock` files.
+  - `--void <FP> --reason "<说明>"`: transitions record to `voided`, preserves `history`, removes lock.
 
 Safety gates enforced before delivery:
   1. Card status in `## 进度回写` must be `🟡待复核`.
@@ -21,7 +36,7 @@ Safety gates enforced before delivery:
   5. Atomic `O_EXCL` lock (`review_<fp>.lock`) + ledger-level `O_EXCL` transaction lock
      (`<state_path>.lock`: re-read -> merge single record -> `tmp + fsync + os.replace` ->
      unlock) prevents concurrent duplicate triggers AND prevents multi-card lost updates
-     while allowing re-triggers after rework or failure.
+     while allowing re-triggers after rework, failure, or `--void`.
 
 Pure Python standard library; cross-platform (Windows / macOS / Linux); zero personal
 hardcoding (all assistant mappings live in `~/.mirasim/review-assistants.json`).
@@ -39,7 +54,7 @@ import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -99,6 +114,8 @@ DEFAULT_PROSE_KEYWORDS: tuple[str, ...] = (
 )
 
 PROMPT_TEXT_MAX_CHARS = 3500
+DEFAULT_HOLD_TTL_SEC = 600
+DEFAULT_LEASE_SEC = 120
 LEDGER_LOCK_TIMEOUT_SEC = 15.0
 LEDGER_LOCK_STALE_SEC = 30.0
 NON_REVIEW_STATUS_MARKERS: tuple[str, ...] = (
@@ -864,6 +881,36 @@ def parse_json_output(stdout: str) -> dict[str, Any] | None:
         return {"raw": out_text}
 
 
+def parse_json_any(stdout: str) -> Any:
+    text = stdout.strip()
+    if not text:
+        return None
+    idx_obj = text.find("{")
+    idx_arr = text.find("[")
+    starts = [i for i in (idx_obj, idx_arr) if i >= 0]
+    if not starts:
+        return None
+    start = min(starts)
+    try:
+        return json.loads(text[start:])
+    except Exception:
+        return None
+
+
+def run_mirasim_json(mirasim_cmd: list[str], port: int, subargs: list[str]) -> tuple[int, Any, str, str]:
+    cmd = [*mirasim_cmd, "ui-cli", "--port", str(port), *subargs]
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    parsed = parse_json_any(proc.stdout)
+    return proc.returncode, parsed, proc.stdout.strip(), proc.stderr.strip()
+
+
 def extract_seq(post_json: dict[str, Any] | None) -> int | None:
     if not isinstance(post_json, dict):
         return None
@@ -916,17 +963,28 @@ def acquire_excl_lock(lock_path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def release_lock_safely(lock_path: Path, expected_pid: int) -> None:
+def remove_lock_if_matches(
+    lock_path: Path,
+    expected_fp: str | None = None,
+    expected_pid: int | None = None,
+) -> bool:
+    if not lock_path.exists():
+        return False
     try:
-        if not lock_path.exists():
-            return
-        try:
-            meta = json.loads(lock_path.read_text(encoding="utf-8"))
-            if isinstance(meta, dict) and meta.get("pid") not in (None, expected_pid):
-                return
-        except Exception:
-            pass
-        _unlink_with_retry(lock_path)
+        meta = json.loads(lock_path.read_text(encoding="utf-8"))
+    except Exception:
+        meta = {}
+    if isinstance(meta, dict):
+        if expected_fp is not None and meta.get("fp") not in (None, expected_fp):
+            return False
+        if expected_pid is not None and meta.get("pid") not in (None, expected_pid):
+            return False
+    return _unlink_with_retry(lock_path)
+
+
+def release_lock_safely(lock_path: Path, expected_pid: int, expected_fp: str | None = None) -> None:
+    try:
+        remove_lock_if_matches(lock_path, expected_fp=expected_fp, expected_pid=expected_pid)
     except OSError:
         pass
 
@@ -955,6 +1013,80 @@ def build_prompt_mode_text(
         + "卡面「独立复核提示词」篇幅较长，请先冷读交付物，再读取上述任务卡绝对路径中的"
         "「## 📋 独立复核…提示词」全文严格逐项核验。"
     )
+
+
+def build_mcp_review_prompt(
+    ws: Path,
+    card_path: Path,
+    rel_card: str,
+    card_id: str,
+    exec_fams_label: str,
+    chosen: dict[str, Any],
+    review_prompt: str,
+    client_ref: str,
+) -> str:
+    return (
+        f"[review_ref:{client_ref}]\n"
+        f"任务卡路径：{card_path}\n"
+        f"工作区：{ws}（相对路径：{rel_card}）\n"
+        f"请作为【{card_id}】跨家族独立复核方（执行方家族：{exec_fams_label} → "
+        f"复核方：{chosen['name']}/{chosen['family']}），严格按工作区 AGENTS.md、"
+        f"协作规矩及以下卡面「独立复核提示词」执行零历史上下文的只读独立复核。\n\n"
+        f"{review_prompt}"
+    )
+
+
+def build_mcp_prompt_args(
+    ws: Path,
+    chosen: dict[str, Any],
+    client_ref: str,
+    prompt_text: str,
+    quiet_opt: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    fb = chosen.get("prompt_fallback") or {}
+    fb_agent = fb.get("agent")
+    fb_model = fb.get("model")
+    fb_effort = fb.get("effort")
+    fb_route = fb.get("route")
+    fb_assistant = fb.get("assistant")
+    has_use_assistant_key = "use_assistant" in fb
+    fb_use_assistant = bool(fb.get("use_assistant", False))
+
+    if not fb_agent and not fb_assistant:
+        raise SystemExit(
+            f"[BLOCKED] 复核助手 {chosen['id']} 缺少 prompt_fallback.agent 或 assistant 配置，"
+            "无法构建 --mode mcp-lock 的 MCP 派审载荷。"
+        )
+
+    mcp_args: dict[str, Any] = {
+        "sessionKey": None,
+        "clientRef": client_ref,
+        "workdir": str(ws),
+    }
+    if fb_agent:
+        mcp_args["agent"] = str(fb_agent)
+    if fb_model:
+        mcp_args["model"] = str(fb_model)
+    if fb_effort:
+        mcp_args["effort"] = str(fb_effort)
+    if fb_route:
+        mcp_args["route"] = str(fb_route)
+    if fb_assistant and (fb_use_assistant or not fb_agent or not has_use_assistant_key):
+        mcp_args["assistant"] = str(fb_assistant)
+    if quiet_opt == "true":
+        mcp_args["quiet"] = True
+    elif quiet_opt == "false":
+        mcp_args["quiet"] = False
+    mcp_args["prompt"] = prompt_text
+
+    target_meta = {
+        "agent": str(fb_agent) if fb_agent else None,
+        "model": str(fb_model) if fb_model else None,
+        "effort": str(fb_effort) if fb_effort else None,
+        "route": str(fb_route) if fb_route else None,
+        "assistant": mcp_args.get("assistant"),
+    }
+    return mcp_args, target_meta
 
 
 def dispatch_via_chat(
@@ -1123,33 +1255,538 @@ def dispatch_via_prompt(
     }
 
 
+def resolve_ops_port(args: argparse.Namespace) -> int:
+    if args.port is not None:
+        return int(args.port)
+    cfg_candidate: Path | None = None
+    if args.config:
+        cfg_candidate = Path(args.config).expanduser()
+    elif os.environ.get("MIRASIM_REVIEW_CONFIG"):
+        cfg_candidate = Path(os.environ["MIRASIM_REVIEW_CONFIG"]).expanduser()
+    elif DEFAULT_CONFIG_PATH.is_file():
+        cfg_candidate = DEFAULT_CONFIG_PATH
+    if cfg_candidate and cfg_candidate.is_file():
+        try:
+            raw = json.loads(cfg_candidate.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("default_port"):
+                return int(raw["default_port"])
+        except Exception:
+            pass
+    return 4970
+
+
+def handle_commit(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> int:
+    if not args.fp or not args.session_key or not args.session_key.strip():
+        raise SystemExit("[ERROR] --commit 需要 --fp 与非空 --session-key 参数。")
+    fp = args.fp.strip()
+    clean_skey = args.session_key.strip()
+
+    def _commit_tx(cur_state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        triggered = cur_state.setdefault("triggered", {})
+        rec = triggered.get(fp)
+        if not isinstance(rec, dict):
+            raise SystemExit(f"[ERROR] 复核账本中未找到 fp={fp}。")
+        cur_status = rec.get("status", "success")
+        if cur_status != "pending":
+            raise SystemExit(
+                f"[BLOCKED] 复核记录 fp={fp} 当前状态为 {cur_status!r}，仅 pending 可 --commit。"
+            )
+        committed_at = utc_now_iso()
+        rec["status"] = "success"
+        rec["delivery_mode"] = rec.get("delivery_mode") or rec.get("mode") or "mcp-lock"
+        rec["sessionKey"] = clean_skey
+        rec["committed_at"] = committed_at
+        rec["ts"] = committed_at
+        return True, dict(rec)
+
+    rec = update_ledger_atomic(state_path, _commit_tx)
+    lock_removed = remove_lock_if_matches(locks_dir / f"review_{fp}.lock", expected_fp=fp)
+
+    print(json.dumps({
+        "ok": True,
+        "action": "COMMITTED",
+        "fp": fp,
+        "sessionKey": rec["sessionKey"],
+        "committed_at": rec["committed_at"],
+        "lock_removed": lock_removed,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def handle_fail(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> int:
+    if not args.fp:
+        raise SystemExit("[ERROR] --fail 需要 --fp 参数。")
+    fp = args.fp.strip()
+    err_msg = (args.error or "marked failed by caller").strip()
+
+    def _fail_tx(cur_state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        triggered = cur_state.setdefault("triggered", {})
+        rec = triggered.get(fp)
+        if not isinstance(rec, dict):
+            raise SystemExit(f"[ERROR] 复核账本中未找到 fp={fp}。")
+        cur_status = rec.get("status", "success")
+        if cur_status != "pending":
+            raise SystemExit(
+                f"[BLOCKED] 复核记录 fp={fp} 当前状态为 {cur_status!r}，仅 pending 可 --fail。"
+            )
+        failed_at = utc_now_iso()
+        rec["status"] = "failure"
+        rec["delivery_mode"] = rec.get("delivery_mode") or rec.get("mode") or "mcp-lock"
+        rec["error"] = err_msg
+        rec["error_msg"] = err_msg
+        rec["failed_at"] = failed_at
+        return True, dict(rec)
+
+    rec = update_ledger_atomic(state_path, _fail_tx)
+    lock_removed = remove_lock_if_matches(locks_dir / f"review_{fp}.lock", expected_fp=fp)
+
+    print(json.dumps({
+        "ok": True,
+        "action": "MARKED_FAILURE",
+        "fp": fp,
+        "error": rec["error"],
+        "failed_at": rec["failed_at"],
+        "lock_removed": lock_removed,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def handle_status(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> int:
+    state = load_state(state_path)
+    triggered = state.get("triggered", {})
+    filtered: dict[str, Any] = {}
+    status_counts: dict[str, int] = {"pending": 0, "success": 0, "failure": 0, "voided": 0}
+
+    for fp, rec in triggered.items():
+        if not isinstance(rec, dict):
+            continue
+        if args.fp and fp != args.fp:
+            continue
+        rec_card = str(rec.get("card") or rec.get("card_id") or "")
+        if args.card and rec_card.lower() != args.card.lower():
+            continue
+        filtered[fp] = rec
+        eff_st = str(rec.get("status", "success"))
+        status_counts[eff_st] = status_counts.get(eff_st, 0) + 1
+
+    locks: list[dict[str, Any]] = []
+    if locks_dir.is_dir():
+        for lf in sorted(locks_dir.glob("review_*.lock")):
+            try:
+                meta = json.loads(lf.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {"raw": lf.read_text(encoding="utf-8", errors="replace")}
+            l_fp = meta.get("fp") if isinstance(meta, dict) else None
+            l_card = str(meta.get("card") or "") if isinstance(meta, dict) else ""
+            if args.fp and l_fp and l_fp != args.fp:
+                continue
+            if args.card and l_card and l_card.lower() != args.card.lower():
+                continue
+            locks.append({
+                "file": lf.name,
+                "path": str(lf),
+                "pid_alive": is_pid_alive(meta.get("pid")) if isinstance(meta, dict) else False,
+                "detached_hold": bool(meta.get("detached_hold")) if isinstance(meta, dict) else False,
+                "meta": meta,
+            })
+
+    print(json.dumps({
+        "ok": True,
+        "action": "STATUS",
+        "state_path": str(state_path),
+        "locks_dir": str(locks_dir),
+        "count": len(filtered),
+        "status_counts": status_counts,
+        "records": filtered,
+        "active_locks": locks,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _match_live_review_session(rec: dict[str, Any], sessions: list[Any]) -> str | None:
+    client_ref = str(rec.get("client_ref") or "").strip()
+    card_id = str(rec.get("card") or rec.get("card_id") or "").strip()
+    ws_norm = os.path.normcase(os.path.normpath(str(rec.get("workspace") or "")))
+    agent = str(rec.get("agent") or "").lower()
+    started_dt = parse_iso(rec.get("started_at")) or parse_iso(rec.get("ts"))
+
+    for sess in sessions:
+        if not isinstance(sess, dict):
+            continue
+        skey = sess.get("sessionKey")
+        if not isinstance(skey, str) or not skey.strip():
+            continue
+        haystack = " ".join(
+            str(sess.get(k) or "") for k in ("clientRef", "preview", "title")
+        )
+        # 1. Exact client_ref match (dedicated clientRef field, preview, or title)
+        if client_ref:
+            if client_ref in haystack:
+                return skey.strip()
+            continue
+
+        # 2. Fallback heuristic only when legacy pending record has no client_ref
+        s_ws = os.path.normcase(os.path.normpath(str(sess.get("workdir") or "")))
+        s_agent = str(sess.get("agent") or "").lower()
+        if s_ws == ws_norm and (not agent or s_agent == agent):
+            created_ms = sess.get("createdAt")
+            if isinstance(created_ms, (int, float)) and started_dt is not None:
+                s_dt = datetime.fromtimestamp(created_ms / 1000.0, tz=timezone.utc)
+                delta = (s_dt - started_dt).total_seconds()
+                if -15.0 <= delta <= 300.0 and card_id and card_id.lower() in haystack.lower():
+                    return skey.strip()
+    return None
+
+
+def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> int:
+    state_snap = load_state(state_path)
+    triggered_snap = state_snap.get("triggered", {})
+    now = utc_now()
+    lease_sec = max(0, int(args.lease_sec))
+    port = resolve_ops_port(args)
+
+    results: list[dict[str, Any]] = []
+    orphan_reclaimed: list[dict[str, Any]] = []
+    orphan_skipped_active: list[dict[str, Any]] = []
+
+    # Part 1: Reconcile pending review ledger records
+    mirasim_cmd: list[str] | None = None
+    for fp, rec in list(triggered_snap.items()):
+        if not isinstance(rec, dict) or rec.get("status", "success") != "pending":
+            continue
+        if args.fp and fp != args.fp:
+            continue
+
+        lock_path = locks_dir / f"review_{fp}.lock"
+        lock_pid = rec.get("pid")
+        lmeta: dict[str, Any] = {}
+        if lock_path.is_file():
+            try:
+                raw_m = json.loads(lock_path.read_text(encoding="utf-8"))
+                if isinstance(raw_m, dict):
+                    lmeta = raw_m
+                    lock_pid = lmeta.get("pid", lock_pid)
+            except Exception:
+                pass
+
+        started_candidates = [
+            dt
+            for dt in (
+                parse_iso(rec.get("started_at")),
+                parse_iso(rec.get("ts")),
+                parse_iso(lmeta.get("started_at")),
+            )
+            if dt is not None
+        ]
+        started_dt = min(started_candidates) if started_candidates else None
+
+        is_detached_hold = (
+            bool(rec.get("detached_hold"))
+            or rec.get("mode") == "mcp-lock"
+            or rec.get("requested_mode") == "mcp-lock"
+            or bool(lmeta.get("detached_hold"))
+            or lmeta.get("mode") == "mcp-lock"
+        )
+
+        if is_detached_hold:
+            ttl_candidates = [
+                int(v)
+                for v in (rec.get("hold_ttl_sec"), lmeta.get("hold_ttl_sec"))
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+            ]
+            eff_hold_ttl = min(ttl_candidates) if ttl_candidates else DEFAULT_HOLD_TTL_SEC
+            exp_candidates = [
+                dt
+                for dt in (
+                    parse_iso(rec.get("hold_expires_at")),
+                    parse_iso(lmeta.get("hold_expires_at")),
+                )
+                if dt is not None
+            ]
+            hold_exp_dt = min(exp_candidates) if exp_candidates else None
+            age_sec = (now - started_dt).total_seconds() if started_dt else float(eff_hold_ttl + 1)
+            hold_expired = (age_sec > eff_hold_ttl) or (hold_exp_dt is not None and now > hold_exp_dt)
+            if not hold_expired and not args.force_reconcile:
+                results.append({
+                    "fp": fp,
+                    "outcome": "detached_hold_active_skipped",
+                    "detached_hold": True,
+                    "hold_ttl_sec": eff_hold_ttl,
+                    "age_seconds": round(age_sec, 1),
+                })
+                continue
+        else:
+            alive = is_pid_alive(lock_pid)
+            age_sec = (now - started_dt).total_seconds() if started_dt else float(lease_sec + 1)
+            expired = age_sec > lease_sec
+            if alive and not expired and not args.force_reconcile:
+                results.append({
+                    "fp": fp,
+                    "outcome": "still_active_skipped",
+                    "pid": lock_pid,
+                    "age_seconds": round(age_sec, 1),
+                })
+                continue
+
+        if mirasim_cmd is None:
+            try:
+                mirasim_cmd = resolve_mirasim_cmd(args.mirasim_cmd)
+            except SystemExit as exc:
+                results.append({
+                    "fp": fp,
+                    "outcome": "host_unreachable_kept_pending",
+                    "reason": str(exc),
+                })
+                continue
+
+        rc, sess_data, out, err = run_mirasim_json(
+            mirasim_cmd,
+            port,
+            ["sessions", "--cwd", str(rec.get("workspace") or ""), "--full"],
+        )
+        if rc != 0 or not isinstance(sess_data, list):
+            results.append({
+                "fp": fp,
+                "outcome": "host_unreachable_kept_pending",
+                "returncode": rc,
+                "reason": err or out or "invalid sessions JSON",
+            })
+            continue
+
+        matched_key = _match_live_review_session(rec, sess_data)
+        reconciled_at = utc_now_iso()
+        if matched_key:
+            def _apply_reconcile_ok(cur_state: dict[str, Any]) -> tuple[bool, bool]:
+                cur = cur_state.setdefault("triggered", {}).get(fp)
+                if not isinstance(cur, dict) or cur.get("status", "success") != "pending":
+                    return False, False
+                cur["status"] = "success"
+                cur["delivery_mode"] = cur.get("delivery_mode") or cur.get("mode") or "mcp-lock"
+                cur["sessionKey"] = matched_key
+                cur["reconciled_at"] = reconciled_at
+                cur["reconcile_outcome"] = "matched_live_session"
+                cur["ts"] = reconciled_at
+                return True, True
+
+            applied = update_ledger_atomic(state_path, _apply_reconcile_ok)
+            if applied:
+                remove_lock_if_matches(lock_path, expected_fp=fp)
+                results.append({
+                    "fp": fp,
+                    "outcome": "reconciled_success",
+                    "sessionKey": matched_key,
+                })
+        else:
+            def _apply_reconcile_fail(cur_state: dict[str, Any]) -> tuple[bool, bool]:
+                cur = cur_state.setdefault("triggered", {}).get(fp)
+                if not isinstance(cur, dict) or cur.get("status", "success") != "pending":
+                    return False, False
+                cur["status"] = "failure"
+                cur["error_code"] = "reconciled_no_session"
+                cur["error"] = "reconciled_no_session"
+                cur["error_msg"] = "reconciled against live sessions: no matching session created"
+                cur["reconciled_at"] = reconciled_at
+                cur["reconcile_outcome"] = "no_live_session"
+                return True, True
+
+            applied = update_ledger_atomic(state_path, _apply_reconcile_fail)
+            if applied:
+                remove_lock_if_matches(lock_path, expected_fp=fp)
+                results.append({
+                    "fp": fp,
+                    "outcome": "reconciled_failure",
+                    "error_code": "reconciled_no_session",
+                })
+
+    # Part 2: Orphan-lock recovery for review_*.lock only
+    latest_triggered = load_state(state_path).get("triggered", {})
+    if locks_dir.is_dir():
+        for lf in sorted(locks_dir.glob("review_*.lock")):
+            try:
+                meta = json.loads(lf.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    meta = {}
+            except Exception:
+                meta = {}
+
+            l_fp = meta.get("fp")
+            if not l_fp and lf.stem.startswith("review_"):
+                l_fp = lf.stem[len("review_"):]
+            if args.fp and l_fp and l_fp != args.fp:
+                continue
+
+            rec = latest_triggered.get(l_fp) if l_fp else None
+            if isinstance(rec, dict) and rec.get("status", "success") == "pending":
+                continue
+
+            l_pid = meta.get("pid")
+            l_started = parse_iso(meta.get("started_at"))
+            if l_started is None:
+                try:
+                    l_started = datetime.fromtimestamp(lf.stat().st_mtime, tz=timezone.utc)
+                except OSError:
+                    l_started = now
+            age_sec = (now - l_started).total_seconds()
+            alive = is_pid_alive(l_pid)
+            is_terminal_rec = isinstance(rec, dict) and rec.get("status", "success") in ("success", "failure", "voided")
+
+            if is_terminal_rec or (not alive) or (age_sec > lease_sec) or args.force_reconcile:
+                try:
+                    lf.unlink()
+                    orphan_reclaimed.append({
+                        "file": lf.name,
+                        "fp": l_fp,
+                        "pid": l_pid,
+                        "pid_alive": alive,
+                        "age_seconds": round(age_sec, 1),
+                        "reason": (
+                            f"terminal_ledger({rec.get('status', 'success')})"
+                            if is_terminal_rec
+                            else ("dead_pid_orphan" if not alive else "lease_expired_orphan")
+                        ),
+                    })
+                except OSError:
+                    pass
+            else:
+                orphan_skipped_active.append({
+                    "file": lf.name,
+                    "fp": l_fp,
+                    "pid": l_pid,
+                    "age_seconds": round(age_sec, 1),
+                })
+
+    print(json.dumps({
+        "ok": True,
+        "action": "RECONCILED",
+        "pending_results": results,
+        "reclaimed_orphan_locks": orphan_reclaimed,
+        "active_locks_kept": orphan_skipped_active,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def handle_void(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> int:
+    fp = args.void.strip()
+    reason = (args.reason or "").strip()
+    if not reason:
+        raise SystemExit("[ERROR] --void 必须提供非空 --reason 说明作废原因。")
+
+    def _void_tx(cur_state: dict[str, Any]) -> tuple[bool, tuple[bool, dict[str, Any]]]:
+        triggered = cur_state.setdefault("triggered", {})
+        rec = triggered.get(fp)
+        if not isinstance(rec, dict):
+            raise SystemExit(f"[ERROR] 复核账本中未找到 fp={fp}。")
+        if rec.get("status") == "voided":
+            return False, (True, dict(rec))
+
+        history = list(rec.get("history", []))
+        prev_snap = {k: v for k, v in rec.items() if k != "history"}
+        if "status" not in prev_snap:
+            prev_snap["status"] = "success"
+        history.append(prev_snap)
+
+        rec["history"] = history
+        rec["status"] = "voided"
+        rec["voided_at"] = utc_now_iso()
+        rec["void_reason"] = reason
+        return True, (False, dict(rec))
+
+    already_voided, rec = update_ledger_atomic(state_path, _void_tx)
+    if already_voided:
+        print(json.dumps({
+            "ok": True,
+            "action": "ALREADY_VOIDED",
+            "fp": fp,
+            "record": rec,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    removed_locks: list[str] = []
+    lock_path = locks_dir / f"review_{fp}.lock"
+    if remove_lock_if_matches(lock_path, expected_fp=fp):
+        removed_locks.append(lock_path.name)
+
+    print(json.dumps({
+        "ok": True,
+        "action": "VOIDED",
+        "fp": fp,
+        "void_reason": reason,
+        "removed_locks": removed_locks,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Trigger cross-family Mirasim review assistant (dual-track: chat thread primary + prompt fallback)."
+        description=(
+            "Trigger cross-family Mirasim review assistant "
+            "(tri-track: chat thread primary + prompt fallback + mcp-lock controller handoff)."
+        )
     )
-    ap.add_argument("--workspace", required=True, help="Target workspace root directory.")
-    ap.add_argument("--card", required=True, help="Task card ID, e.g. T3, T27.")
+    ap.add_argument("--workspace", default=None, help="Target workspace root directory.")
+    ap.add_argument("--card", default=None, help="Task card ID, e.g. T3, T27.")
     ap.add_argument("--reviewer", default=None, help="Override reviewer id/name/alias from config.")
     ap.add_argument("--room", default=None, help="Mirasim chat room for Mode A (default from config or 'general').")
     ap.add_argument("--port", type=int, default=None, help="Mirasim local server port (default from config or 4970).")
-    ap.add_argument("--mode", choices=("auto", "chat", "prompt"), default="auto",
-                    help="Delivery track: auto (chat primary, fallback to prompt on chatOpen unavailable), chat, or prompt.")
+    ap.add_argument(
+        "--mode",
+        choices=("auto", "chat", "prompt", "mcp-lock"),
+        default="auto",
+        help=(
+            "Delivery track: auto (chat primary, fallback to prompt on chatOpen unavailable), "
+            "chat, prompt, or mcp-lock (lock + pending + return MCP prompt payload)."
+        ),
+    )
     ap.add_argument("--timeout", type=int, default=15000, help="Handshake timeout in ms for Mode B prompt (default: 15000).")
-    ap.add_argument("--quiet", choices=("default", "true", "false"), default="default",
-                    help="Optional --quiet override for Mode B prompt.")
+    ap.add_argument(
+        "--quiet",
+        choices=("default", "true", "false"),
+        default="default",
+        help="Optional --quiet override for Mode B prompt or Mode C mcp-lock.",
+    )
     ap.add_argument("--flat", action="store_true", help="Mode A: post in room main flow instead of an isolated thread.")
     ap.add_argument("--skip-check", action="store_true", help="Skip running workspace/parent check_handoff.py.")
     ap.add_argument("--force", action="store_true", help="Ignore deduplication ledger and re-trigger.")
     ap.add_argument("--dry-run", action="store_true", help="Validate all gates and print payload without dispatching.")
+    ap.add_argument(
+        "--hold-ttl",
+        type=int,
+        default=DEFAULT_HOLD_TTL_SEC,
+        help="Detached hold grace TTL in seconds for --mode mcp-lock before --reconcile may reclaim (default: 600).",
+    )
+    ap.add_argument(
+        "--lease-sec",
+        "--lock-ttl",
+        dest="lease_sec",
+        type=int,
+        default=DEFAULT_LEASE_SEC,
+        help="Non-detached pending/orphan lock lease TTL in seconds for --reconcile (default: 120).",
+    )
+
+    # Operational & recovery actions
+    ap.add_argument("--commit", action="store_true", help="Finalize mcp-lock pending review record to success.")
+    ap.add_argument("--fail", action="store_true", help="Finalize mcp-lock pending review record to failure.")
+    ap.add_argument("--fp", default=None, help="Review fingerprint (used by --commit/--fail/--status/--reconcile).")
+    ap.add_argument("--session-key", default=None, help="SessionKey returned by MCP prompt (for --commit).")
+    ap.add_argument("--error", default=None, help="Failure reason (for --fail).")
+    ap.add_argument("--status", action="store_true", help="Show review ledger records and active review locks.")
+    ap.add_argument("--reconcile", action="store_true", help="Reconcile pending review records and reclaim orphan locks.")
+    ap.add_argument("--force-reconcile", action="store_true", help="Force reconcile even if detached_hold/PID appears active.")
+    ap.add_argument("--void", default=None, metavar="FP", help="Manually void a review ledger record (requires --reason).")
+    ap.add_argument("--reason", default=None, help="Reason for --void.")
+
+    # Config & isolation overrides
     ap.add_argument("--config", default=None, help="Path to external review-assistants.json.")
     ap.add_argument("--state-path", default=None, help="Path to idempotency state ledger JSON.")
-    ap.add_argument("--locks-dir", default=None, help="Directory for atomic O_EXCL lock files.")
+    ap.add_argument(
+        "--locks-dir",
+        "--lock-dir",
+        dest="locks_dir",
+        default=None,
+        help="Directory for atomic O_EXCL lock files.",
+    )
     ap.add_argument("--mirasim-cmd", default=None, help="Override Mirasim CLI executable (for custom install or tests).")
     args = ap.parse_args(argv)
-
-    cfg = load_config(args.config)
-    port = args.port if args.port is not None else cfg["default_port"]
-    room = args.room if args.room is not None else cfg["default_room"]
 
     state_path = Path(args.state_path).expanduser() if args.state_path else DEFAULT_STATE_PATH
     if args.locks_dir:
@@ -1158,6 +1795,36 @@ def main(argv: list[str] | None = None) -> int:
         locks_dir = state_path.parent / "locks"
     else:
         locks_dir = Path.home() / ".mirasim" / "locks"
+
+    ops_actions = [
+        bool(args.commit),
+        bool(args.fail),
+        bool(args.status),
+        bool(args.reconcile),
+        bool(args.void),
+    ]
+    if sum(ops_actions) > 1 or (args.dry_run and sum(ops_actions) >= 1):
+        raise SystemExit(
+            "[ERROR] 操作模式互斥：--dry-run / --commit / --fail / --status / --reconcile / --void 不可混用。"
+        )
+
+    if args.status:
+        return handle_status(args, state_path, locks_dir)
+    if args.reconcile:
+        return handle_reconcile(args, state_path, locks_dir)
+    if args.void:
+        return handle_void(args, state_path, locks_dir)
+    if args.commit:
+        return handle_commit(args, state_path, locks_dir)
+    if args.fail:
+        return handle_fail(args, state_path, locks_dir)
+
+    if not args.workspace or not args.card:
+        raise SystemExit("[ERROR] 触发复核需要 --workspace 与 --card 参数。")
+
+    cfg = load_config(args.config)
+    port = args.port if args.port is not None else cfg["default_port"]
+    room = args.room if args.room is not None else cfg["default_room"]
 
     ws = Path(args.workspace).resolve()
     if not ws.is_dir():
@@ -1239,17 +1906,33 @@ def main(argv: list[str] | None = None) -> int:
     fp = hashlib.sha256(f"{card_path}|{exec_line}|{chosen['id']}".encode("utf-8")).hexdigest()[:16]
     state = load_state(state_path)
     prev = state.get("triggered", {}).get(fp)
-    if isinstance(prev, dict) and prev.get("status", "success") in ("success", "pending") and not args.force:
-        print(json.dumps({
-            "ok": True,
-            "action": "ALREADY_TRIGGERED",
-            "fingerprint": fp,
-            "previous": prev,
-        }, ensure_ascii=False, indent=2))
-        return 0
+    if isinstance(prev, dict) and not args.force:
+        prev_status = prev.get("status", "success")
+        if prev_status == "pending":
+            print(json.dumps({
+                "ok": False,
+                "action": "ALREADY_PENDING",
+                "fp": fp,
+                "fingerprint": fp,
+                "previous": prev,
+            }, ensure_ascii=False, indent=2))
+            return 1
+        if prev_status == "success":
+            print(json.dumps({
+                "ok": True,
+                "action": "ALREADY_TRIGGERED",
+                "fp": fp,
+                "fingerprint": fp,
+                "previous": prev,
+            }, ensure_ascii=False, indent=2))
+            return 0
 
     rel_card = card_path.relative_to(ws).as_posix()
     use_thread = not args.flat
+    is_mcp_lock = args.mode == "mcp-lock"
+    hold_ttl_sec = max(0, int(args.hold_ttl))
+    client_ref = f"review-{args.card}-{fp[:8]}-{secrets.token_hex(4)}"
+
     root_message = (
         f"【跨家族独立复核】{ws.name} / {args.card}（{card_path.stem}）\n"
         f"工作区：{ws}\n"
@@ -1265,9 +1948,19 @@ def main(argv: list[str] | None = None) -> int:
         ws, card_path, rel_card, args.card, exec_fams_label, chosen, review_prompt
     )
 
+    mcp_args: dict[str, Any] | None = None
+    mcp_target_meta: dict[str, Any] = {}
+    if is_mcp_lock:
+        mcp_prompt_text = build_mcp_review_prompt(
+            ws, card_path, rel_card, args.card, exec_fams_label, chosen, review_prompt, client_ref
+        )
+        mcp_args, mcp_target_meta = build_mcp_prompt_args(
+            ws, chosen, client_ref, mcp_prompt_text, args.quiet
+        )
+
     summary: dict[str, Any] = {
         "ok": True,
-        "mode": "dry-run" if args.dry_run else "dispatch",
+        "mode": "dry-run" if args.dry_run else ("mcp-lock" if is_mcp_lock else "dispatch"),
         "requested_delivery_mode": args.mode,
         "thread_isolated": use_thread,
         "workspace": str(ws),
@@ -1283,6 +1976,7 @@ def main(argv: list[str] | None = None) -> int:
         "check_handoff": check_status,
         "check_handoff_source": check_source,
         "check_handoff_script": str(check_script) if check_script else None,
+        "fp": fp,
         "fingerprint": fp,
         "room": room,
         "config_path": cfg["config_path"],
@@ -1296,57 +1990,145 @@ def main(argv: list[str] | None = None) -> int:
         if args.mode in ("auto", "prompt"):
             summary["prompt_fallback_preview"] = prompt_message
             summary["prompt_fallback_target"] = chosen.get("prompt_fallback") or {}
+        if is_mcp_lock and mcp_args is not None:
+            summary["detached_hold"] = True
+            summary["hold_ttl_sec"] = hold_ttl_sec
+            summary["client_ref_preview"] = client_ref
+            summary["prompt_fallback_target"] = mcp_target_meta
+            summary["mcp_payload_preview"] = {
+                "action": "call",
+                "atom": "prompt",
+                "args": mcp_args,
+            }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
 
-    mirasim_cmd = resolve_mirasim_cmd(args.mirasim_cmd)
+    mirasim_cmd = None if is_mcp_lock else resolve_mirasim_cmd(args.mirasim_cmd)
     lock_path = locks_dir / f"review_{fp}.lock"
     pid = os.getpid()
-    acquire_excl_lock(
-        lock_path,
-        {
-            "kind": "review",
-            "fp": fp,
-            "pid": pid,
-            "workspace": str(ws),
-            "card": args.card,
-            "reviewer": chosen["id"],
-            "mode": args.mode,
-            "started_at": utc_now_iso(),
-        },
+    started_dt = utc_now()
+    started_at = started_dt.isoformat()
+    hold_expires_at = (
+        (started_dt + timedelta(seconds=hold_ttl_sec)).isoformat() if is_mcp_lock else None
     )
 
+    lock_payload: dict[str, Any] = {
+        "kind": "review",
+        "fp": fp,
+        "pid": pid,
+        "workspace": str(ws),
+        "card": args.card,
+        "card_path": str(card_path),
+        "reviewer": chosen["id"],
+        "reviewer_id": chosen["id"],
+        "reviewer_family": chosen["family"],
+        "mode": args.mode,
+        "detached_hold": is_mcp_lock,
+        "client_ref": client_ref,
+        "started_at": started_at,
+    }
+    if is_mcp_lock:
+        lock_payload["hold_ttl_sec"] = hold_ttl_sec
+        lock_payload["hold_expires_at"] = hold_expires_at
+
+    acquire_excl_lock(lock_path, lock_payload)
+
+    keep_lock_for_mcp = False
     try:
         pending_record: dict[str, Any] = {
-            "ts": utc_now_iso(),
+            "ts": started_at,
+            "started_at": started_at,
             "status": "pending",
             "workspace": str(ws),
             "card": args.card,
+            "card_path": str(card_path),
             "reviewer": chosen["id"],
+            "reviewer_id": chosen["id"],
+            "reviewer_name": chosen["name"],
+            "reviewer_family": chosen["family"],
             "executor_families": sorted(effective_exec_fams),
             "requested_mode": args.mode,
+            "mode": args.mode,
+            "detached_hold": is_mcp_lock,
+            "client_ref": client_ref,
             "pid": pid,
+            "sessionKey": None,
         }
+        if is_mcp_lock:
+            pending_record["hold_ttl_sec"] = hold_ttl_sec
+            pending_record["hold_expires_at"] = hold_expires_at
+            pending_record["agent"] = mcp_target_meta.get("agent")
+            pending_record["model"] = mcp_target_meta.get("model")
+            pending_record["effort"] = mcp_target_meta.get("effort")
+            pending_record["route"] = mcp_target_meta.get("route")
+            pending_record["assistant"] = mcp_target_meta.get("assistant")
 
-        def _claim_pending(cur_state: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
-            prev_rec = cur_state.get("triggered", {}).get(fp)
-            if (
-                isinstance(prev_rec, dict)
-                and prev_rec.get("status", "success") in ("success", "pending")
-                and not args.force
-            ):
-                return False, prev_rec
-            cur_state.setdefault("triggered", {})[fp] = dict(pending_record)
-            return True, None
+        def _claim_pending(cur_state: dict[str, Any]) -> tuple[bool, tuple[str | None, dict[str, Any] | None]]:
+            triggered = cur_state.setdefault("triggered", {})
+            prev_rec = triggered.get(fp)
+            if isinstance(prev_rec, dict) and not args.force:
+                prev_st = prev_rec.get("status", "success")
+                if prev_st == "pending":
+                    return False, ("ALREADY_PENDING", prev_rec)
+                if prev_st == "success":
+                    return False, ("ALREADY_TRIGGERED", prev_rec)
 
-        existing_prev = update_ledger_atomic(state_path, _claim_pending)
-        if existing_prev is not None:
+            history = list(prev_rec.get("history", [])) if isinstance(prev_rec, dict) else []
+            if isinstance(prev_rec, dict):
+                snap = {k: v for k, v in prev_rec.items() if k != "history"}
+                if "status" not in snap:
+                    snap["status"] = "success"
+                history.append(snap)
+
+            rec_copy = dict(pending_record)
+            if history:
+                rec_copy["history"] = history
+            triggered[fp] = rec_copy
+            return True, (None, None)
+
+        early_action, existing_prev = update_ledger_atomic(state_path, _claim_pending)
+        if early_action == "ALREADY_PENDING":
             print(json.dumps({
-                "ok": True,
-                "action": "ALREADY_TRIGGERED",
+                "ok": False,
+                "action": "ALREADY_PENDING",
+                "fp": fp,
                 "fingerprint": fp,
                 "previous": existing_prev,
             }, ensure_ascii=False, indent=2))
+            return 1
+        if early_action == "ALREADY_TRIGGERED":
+            print(json.dumps({
+                "ok": True,
+                "action": "ALREADY_TRIGGERED",
+                "fp": fp,
+                "fingerprint": fp,
+                "previous": existing_prev,
+            }, ensure_ascii=False, indent=2))
+            return 0
+
+        if is_mcp_lock and mcp_args is not None:
+            keep_lock_for_mcp = True
+            mcp_out = dict(summary)
+            mcp_out.update({
+                "ok": True,
+                "action": "LOCKED_FOR_MCP",
+                "delivery_mode": "mcp-lock",
+                "fp": fp,
+                "fingerprint": fp,
+                "client_ref": client_ref,
+                "lock_file": str(lock_path),
+                "detached_hold": True,
+                "hold_ttl_sec": hold_ttl_sec,
+                "hold_expires_at": hold_expires_at,
+                "mcp_payload": {
+                    "action": "call",
+                    "atom": "prompt",
+                    "args": mcp_args,
+                },
+                "commit_hint": f"trigger_review.py --commit --fp {fp} --session-key <KEY>",
+                "fail_hint": f"trigger_review.py --fail --fp {fp} --error \"<REASON>\"",
+            })
+            print(json.dumps(mcp_out, ensure_ascii=False, indent=2))
             return 0
 
         def _persist_failure(delivery_mode: str, err_detail: Any, fb_from: str | None = None) -> None:
@@ -1369,6 +2151,7 @@ def main(argv: list[str] | None = None) -> int:
 
             update_ledger_atomic(state_path, _apply_fail)
 
+        assert mirasim_cmd is not None
         actual_mode = args.mode
         fallback_from = None
         delivery_info: dict[str, Any] = {}
@@ -1410,7 +2193,10 @@ def main(argv: list[str] | None = None) -> int:
             "status": "success",
             "workspace": str(ws),
             "card": args.card,
+            "card_path": str(card_path),
             "reviewer": chosen["id"],
+            "reviewer_id": chosen["id"],
+            "reviewer_family": chosen["family"],
             "executor_families": sorted(effective_exec_fams),
             "delivery_mode": actual_mode,
         }
@@ -1426,7 +2212,11 @@ def main(argv: list[str] | None = None) -> int:
             record["fallback_target"] = delivery_info.get("fallback_target")
 
         def _commit_success(cur_state: dict[str, Any]) -> tuple[bool, None]:
-            cur_state.setdefault("triggered", {})[fp] = record
+            triggered = cur_state.setdefault("triggered", {})
+            existing = triggered.get(fp)
+            if isinstance(existing, dict) and existing.get("history"):
+                record["history"] = existing["history"]
+            triggered[fp] = record
             return True, None
 
         update_ledger_atomic(state_path, _commit_success)
@@ -1438,7 +2228,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     finally:
-        release_lock_safely(lock_path, pid)
+        if not keep_lock_for_mcp:
+            release_lock_safely(lock_path, pid, expected_fp=fp)
 
 
 if __name__ == "__main__":

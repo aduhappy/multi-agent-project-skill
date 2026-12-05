@@ -9,6 +9,9 @@
 - **通用协作规矩微增与条件激活路由（`assets/协作规矩.md` + `SKILL.md`）**：
   - `assets/协作规矩.md` 净增 3 行（保持 100% 软件无关）：§一增“受控开窗派发”原则（工具支持代拉新窗须经用户显式确认、守 `⬜可派` 门控并锁模型/家族），§三/§四增“多模型/子代理并行执行留痕”（`+` 列全家族、可选脱敏 `成员快照`、内部子代理质检绝不替代冷读独立复核），同步刷新 `v0.5.3` 首行版本与正文 SHA-256。
   - `SKILL.md` 末尾参考区新增 1 行条件激活路由指针（非对应宿主工具直接跳过，零依赖零激活）；`upgrade.py` 移除硬编码宿主路径改用通用目录扫描且绝不复制子目录；全套六个核心脚本版本号统一为 `0.5.3`。
+- **Mirasim 条件激活扩展包增强（`assets/mirasim/trigger_review.py` + `references/mirasim.md` + `assets/mirasim/README.md`，核心版本号与通用脚本零改动）**：
+  - `trigger_review.py` 新增模式 C（`--mode mcp-lock`）：通过全部 6 道门控与防连发检查后，以 `O_EXCL` 原子抢占 `review_<fp>.lock`（标记 `detached_hold=True` 与宽限 `hold_ttl_sec` 默认 600 s）、经 `update_ledger_atomic()` 原子写账本 `status="pending"`，并输出含 `client_ref` 与 `[review_ref:<client_ref>]` 完整零上下文独立复核提示词的 `mcp_payload`，实现「主控全程可监控＋复核完工自动唤醒主控」闭环，100% 向下兼容 `--mode auto|chat|prompt` 与历史无 `status` 账本记录。
+  - 配套新增原子运维子命令：`--commit`（`pending -> success` 并释锁）、`--fail`（`pending -> failure` 并释锁）、`--status`（查询各态记录与活跃 `review_*.lock`）、`--reconcile`（宽限期内保护 `detached_hold` 不被误杀、超 TTL 或僵死锁查 `ui-cli sessions` 按 `client_ref` 三路对账＋回收孤儿 `review_*.lock`、宿主不可达保持 `pending` 绝不盲清）、`--void`（置 `voided` 保留 `history` 审计轨迹并清锁允许重派），同步支持 `--lock-dir` / `--locks-dir` 与 `--lease-sec`。
 
 ## 0.5.2 — 2026-11-19
 

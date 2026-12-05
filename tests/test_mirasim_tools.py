@@ -785,6 +785,632 @@ class TestTriggerReview(MirasimToolsTestBase):
             self.assertEqual(triggered[fp]["card"], cid)
         self.assertFalse(stale_lock.exists(), msg="Ledger write lock should be released")
 
+    def test_mcp_lock_gates_block_without_lock_or_ledger(self) -> None:
+        state_path = self.state_dir / "mcp_gates_state.json"
+        lock_dir = self.state_dir / "mcp_gates_locks"
+
+        # 1. Non-yellow status blocked
+        ws_non_yellow = self.make_workspace(
+            card_id="TM1",
+            card_text=make_card_text(card_id="TM1", status="⏳执行中"),
+        )
+        p1 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws_non_yellow), "--card", "TM1",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p1.returncode, 0)
+        self.assertIn("BLOCKED", p1.stderr)
+
+        # 2. Same-family collision blocked
+        ws_same_fam = self.make_workspace(
+            card_id="TM2",
+            card_text=make_card_text(
+                card_id="TM2",
+                exec_line="已完成（工具：CLI｜模型：Gemini+SWE-2｜家族：【Google+Cognition】｜日期：2026-12-05）",
+                override_reviewer="@CodeReviewer",
+            ),
+        )
+        p2 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws_same_fam), "--card", "TM2",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p2.returncode, 0)
+        self.assertIn("家族互斥拦阻", p2.stderr)
+
+        # 3. UNKNOWN family hard block
+        ws_unk = self.make_workspace(
+            card_id="TM3",
+            card_text=make_card_text(
+                card_id="TM3",
+                exec_line="已完成（工具：CLI｜模型：未知｜家族：【UNKNOWN】｜日期：2026-12-05）",
+            ),
+        )
+        p3 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws_unk), "--card", "TM3",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p3.returncode, 0)
+        self.assertIn("UNKNOWN", p3.stderr)
+
+        # 4. Swarm snapshot unreported family blocked
+        ws_snap = self.make_workspace(
+            card_id="TM4",
+            card_text=make_card_text(
+                card_id="TM4",
+                exec_line=(
+                    "已完成（工具：Antigravity /swarm｜模型：Gemini｜家族：【Google】"
+                    "｜Swarm快照：runs/snap.json｜日期：2026-12-05）"
+                ),
+            ),
+        )
+        (ws_snap / "runs").mkdir(parents=True, exist_ok=True)
+        (ws_snap / "runs" / "snap.json").write_text(
+            json.dumps({
+                "coordinator_model": "gemini-4-neon-high",
+                "members": [{"name": "w1", "model": "claude-opus-5-5-high", "family": "Anthropic"}],
+            }),
+            encoding="utf-8",
+        )
+        p4 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws_snap), "--card", "TM4",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p4.returncode, 0)
+        self.assertIn("漏报家族", p4.stderr)
+
+        # 5. Missing review prompt blocked
+        ws_noprompt = self.make_workspace(
+            card_id="TM5",
+            card_text=make_card_text(card_id="TM5", include_review_prompt=False),
+        )
+        p5 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws_noprompt), "--card", "TM5",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p5.returncode, 0)
+        self.assertIn("独立复核", p5.stderr)
+
+        # None of the blocked calls may create a ledger or lock
+        self.assertFalse(state_path.exists())
+        self.assertFalse(lock_dir.exists())
+
+    def test_mcp_lock_payload_duplicate_block_commit_fail_and_status(self) -> None:
+        long_prompt_body = "逐项核验要求：" + ("核验交付物数值与口径一致性；" * 260)
+        card_text = make_card_text(card_id="TM10").replace(
+            "请作为【TM10】独立复核方核验产物并输出 PASS 或 NEEDS_FIX。",
+            long_prompt_body,
+        )
+        ws = self.make_workspace(card_id="TM10", card_text=card_text)
+        state_path = self.state_dir / "mcp_review_state.json"
+        lock_dir = self.state_dir / "mcp_review_locks"
+
+        # 0. Dry-run preview creates no lock and no ledger
+        p_dry = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TM10",
+                "--mode", "mcp-lock",
+                "--dry-run",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_dry.returncode, 0, msg=p_dry.stderr)
+        dry_out = json.loads(p_dry.stdout)
+        self.assertIn("mcp_payload_preview", dry_out)
+        self.assertFalse(state_path.exists())
+        self.assertFalse(lock_dir.exists())
+
+        # 1. Real mcp-lock acquires O_EXCL lock, writes pending, and outputs standard MCP payload
+        p_lock = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TM10",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_lock.returncode, 0, msg=p_lock.stderr + p_lock.stdout)
+        out = json.loads(p_lock.stdout)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["action"], "LOCKED_FOR_MCP")
+        fp = out["fp"]
+        client_ref = out["client_ref"]
+        self.assertTrue(client_ref.startswith(f"review-TM10-{fp[:8]}-"))
+        self.assertTrue(out["detached_hold"])
+        self.assertEqual(out["hold_ttl_sec"], 600)
+        self.assertIn("commit_hint", out)
+        self.assertIn("fail_hint", out)
+
+        lock_file = Path(out["lock_file"])
+        self.assertTrue(lock_file.is_file())
+        self.assertEqual(lock_file.parent.resolve(), lock_dir.resolve())
+        lock_meta = json.loads(lock_file.read_text(encoding="utf-8"))
+        self.assertTrue(lock_meta["detached_hold"])
+        self.assertEqual(lock_meta["hold_ttl_sec"], 600)
+        self.assertEqual(lock_meta["client_ref"], client_ref)
+        self.assertEqual(lock_meta["fp"], fp)
+        self.assertIn("hold_expires_at", lock_meta)
+        self.assertIn("pid", lock_meta)
+
+        payload = out["mcp_payload"]
+        self.assertEqual(payload["action"], "call")
+        self.assertEqual(payload["atom"], "prompt")
+        p_args = payload["args"]
+        self.assertIsNone(p_args["sessionKey"])
+        self.assertEqual(p_args["clientRef"], client_ref)
+        self.assertEqual(Path(p_args["workdir"]).resolve(), ws.resolve())
+        self.assertEqual(p_args["agent"], "pi")
+        self.assertEqual(p_args["model"], "pi-native:devin/swe-2.1")
+        self.assertEqual(p_args["effort"], "max")
+        self.assertIn(f"[review_ref:{client_ref}]", p_args["prompt"])
+        # Full card review prompt must NOT be truncated in mcp-lock mode
+        self.assertIn(long_prompt_body, p_args["prompt"])
+
+        # Ledger pending record contains all required fields
+        ledger = json.loads(state_path.read_text(encoding="utf-8"))
+        rec = ledger["triggered"][fp]
+        self.assertEqual(rec["status"], "pending")
+        self.assertTrue(rec["detached_hold"])
+        self.assertEqual(rec["hold_ttl_sec"], 600)
+        self.assertIn("hold_expires_at", rec)
+        self.assertEqual(rec["client_ref"], client_ref)
+        self.assertEqual(rec["mode"], "mcp-lock")
+        self.assertEqual(rec["reviewer_id"], "reviewer-code")
+        self.assertEqual(rec["reviewer_family"], "Cognition")
+        self.assertEqual(Path(rec["workspace"]).resolve(), ws.resolve())
+        self.assertTrue(Path(rec["card_path"]).is_file())
+
+        # 2. Duplicate mcp-lock blocked (both without --force -> ALREADY_PENDING and with --force -> O_EXCL lock)
+        p_dup = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TM10",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p_dup.returncode, 0)
+        dup_out = json.loads(p_dup.stdout)
+        self.assertFalse(dup_out["ok"])
+        self.assertEqual(dup_out["action"], "ALREADY_PENDING")
+
+        p_dup_force = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TM10",
+                "--mode", "mcp-lock",
+                "--force",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p_dup_force.returncode, 0)
+        self.assertIn("原子锁已存在", p_dup_force.stderr)
+
+        # 3. --status shows pending record and active lock (without needing --config!)
+        p_st = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--status", "--card", "TM10",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_st.returncode, 0, msg=p_st.stderr)
+        st_out = json.loads(p_st.stdout)
+        self.assertEqual(st_out["count"], 1)
+        self.assertEqual(st_out["status_counts"]["pending"], 1)
+        self.assertEqual(len(st_out["active_locks"]), 1)
+        self.assertTrue(st_out["active_locks"][0]["detached_hold"])
+
+        # 4. --fail transitions pending -> failure and releases lock, allowing clean retry
+        p_fail = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--fail", "--fp", fp, "--error", "mcp transport reset",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_fail.returncode, 0, msg=p_fail.stderr)
+        fail_out = json.loads(p_fail.stdout)
+        self.assertEqual(fail_out["action"], "MARKED_FAILURE")
+        self.assertTrue(fail_out["lock_removed"])
+        self.assertFalse(lock_file.exists())
+
+        # Retry without --force succeeds and preserves failure in history
+        p_lock2 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TM10",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_lock2.returncode, 0, msg=p_lock2.stderr)
+        self.assertTrue(lock_file.is_file())
+
+        # 5. --commit transitions pending -> success, records sessionKey/committed_at, releases lock
+        p_commit = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--commit", "--fp", fp, "--session-key", "pi:cold-review-tm10",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_commit.returncode, 0, msg=p_commit.stderr)
+        com_out = json.loads(p_commit.stdout)
+        self.assertEqual(com_out["action"], "COMMITTED")
+        self.assertEqual(com_out["sessionKey"], "pi:cold-review-tm10")
+        self.assertTrue(com_out["lock_removed"])
+        self.assertFalse(lock_file.exists())
+
+        ledger_after = json.loads(state_path.read_text(encoding="utf-8"))
+        rec_after = ledger_after["triggered"][fp]
+        self.assertEqual(rec_after["status"], "success")
+        self.assertEqual(rec_after["sessionKey"], "pi:cold-review-tm10")
+        self.assertIn("committed_at", rec_after)
+        self.assertGreaterEqual(len(rec_after.get("history", [])), 1)
+
+        # Second --commit or --fail on already-success record must be rejected
+        p_com_again = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--commit", "--fp", fp, "--session-key", "pi:dup",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p_com_again.returncode, 0)
+        self.assertIn("BLOCKED", p_com_again.stderr)
+
+    def test_mcp_lock_reconcile_detached_hold_three_ways_and_orphan_lock(self) -> None:
+        ws1 = self.make_workspace(card_id="TM20")
+        ws2 = self.make_workspace(card_id="TM21")
+        state_path = self.state_dir / "mcp_rec_state.json"
+        lock_dir = self.state_dir / "mcp_rec_locks"
+        self.set_behavior({"sessions": []})
+
+        # Acquire mcp-lock for TM20 and TM21
+        out1 = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws1), "--card", "TM20",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        out2 = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws2), "--card", "TM21",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        fp1, ref1, lf1 = out1["fp"], out1["client_ref"], Path(out1["lock_file"])
+        fp2, ref2, lf2 = out2["fp"], out2["client_ref"], Path(out2["lock_file"])
+
+        # 1. Immediate --reconcile within hold_ttl_sec: MUST protect both pending & locks!
+        p_early = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_early.returncode, 0, msg=p_early.stderr)
+        rec_early = json.loads(p_early.stdout)
+        outcomes_early = {x["fp"]: x["outcome"] for x in rec_early["pending_results"]}
+        self.assertEqual(outcomes_early[fp1], "detached_hold_active_skipped")
+        self.assertEqual(outcomes_early[fp2], "detached_hold_active_skipped")
+        self.assertTrue(lf1.is_file())
+        self.assertTrue(lf2.is_file())
+
+        # Expire both detached holds in ledger
+        ledger = json.loads(state_path.read_text(encoding="utf-8"))
+        old_start = (datetime.now(timezone.utc) - timedelta(seconds=800)).isoformat()
+        old_exp = (datetime.now(timezone.utc) - timedelta(seconds=200)).isoformat()
+        for fp in (fp1, fp2):
+            ledger["triggered"][fp]["started_at"] = old_start
+            ledger["triggered"][fp]["ts"] = old_start
+            ledger["triggered"][fp]["hold_expires_at"] = old_exp
+        state_path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # 2. Host unreachable after TTL -> MUST keep pending & keep locks (never blind clear!)
+        self.set_behavior({"sessions_fail": True})
+        p_off = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile", "--fp", fp1,
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_off.returncode, 0, msg=p_off.stderr)
+        rec_off = json.loads(p_off.stdout)
+        self.assertEqual(rec_off["pending_results"][0]["outcome"], "host_unreachable_kept_pending")
+        self.assertTrue(lf1.is_file())
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["triggered"][fp1]["status"], "pending")
+
+        # 3. After TTL + matching live session (matched strictly by client_ref) -> backfill success & remove lock
+        #    Include a decoy executor session in the same workspace without ref1 to ensure no false match on fp2!
+        self.set_behavior({
+            "sessions": [
+                {
+                    "sessionKey": "antigravity:unrelated-exec-session",
+                    "agent": "antigravity",
+                    "workdir": str(ws2),
+                    "preview": "[dispatch_ref:dispatch-TM21-decoy] TM21",
+                },
+                {
+                    "sessionKey": "pi:recovered-review-tm20",
+                    "agent": "pi",
+                    "workdir": str(ws1),
+                    "preview": f"[review_ref:{ref1}] TM20 independent review",
+                },
+            ]
+        })
+        # Also plant an orphan review_*.lock AND a foreign dispatch_*.lock (must NOT be touched!)
+        orphan_review_lock = lock_dir / "review_deadbeef12345678.lock"
+        orphan_review_lock.write_text(
+            json.dumps({"kind": "review", "fp": "deadbeef12345678", "pid": 999999, "started_at": old_start}),
+            encoding="utf-8",
+        )
+        foreign_dispatch_lock = lock_dir / "dispatch_foreign12345678.lock"
+        foreign_dispatch_lock.write_text(
+            json.dumps({"kind": "dispatch", "fp": "foreign12345678", "pid": 999999, "started_at": old_start}),
+            encoding="utf-8",
+        )
+
+        p_rec = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile", "--lease-sec", "60",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_rec.returncode, 0, msg=p_rec.stderr)
+        rec_out = json.loads(p_rec.stdout)
+        by_fp = {x["fp"]: x for x in rec_out["pending_results"]}
+
+        # fp1 matched live session -> success + lock removed
+        self.assertEqual(by_fp[fp1]["outcome"], "reconciled_success")
+        self.assertEqual(by_fp[fp1]["sessionKey"], "pi:recovered-review-tm20")
+        self.assertFalse(lf1.exists())
+
+        # fp2 confirmed absent (decoy session ignored) -> failure (reconciled_no_session) + lock removed
+        self.assertEqual(by_fp[fp2]["outcome"], "reconciled_failure")
+        self.assertEqual(by_fp[fp2]["error_code"], "reconciled_no_session")
+        self.assertFalse(lf2.exists())
+
+        # Orphan review lock reclaimed, foreign dispatch lock untouched!
+        reclaimed = [x["file"] for x in rec_out["reclaimed_orphan_locks"]]
+        self.assertIn("review_deadbeef12345678.lock", reclaimed)
+        self.assertFalse(orphan_review_lock.exists())
+        self.assertTrue(foreign_dispatch_lock.is_file())
+
+        final_ledger = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(final_ledger["triggered"][fp1]["status"], "success")
+        self.assertEqual(final_ledger["triggered"][fp1]["sessionKey"], "pi:recovered-review-tm20")
+        self.assertEqual(final_ledger["triggered"][fp2]["status"], "failure")
+        self.assertEqual(final_ledger["triggered"][fp2]["error_code"], "reconciled_no_session")
+
+    def test_mcp_lock_void_redispatch_and_legacy_ledger_compat(self) -> None:
+        ws = self.make_workspace(card_id="TM30")
+        state_path = self.state_dir / "mcp_void_state.json"
+        lock_dir = self.state_dir / "mcp_void_locks"
+
+        # 1. Seed a legacy ledger entry WITHOUT a `status` key -> must still block duplicate trigger
+        dry = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws), "--card", "TM30",
+                    "--mode", "mcp-lock", "--dry-run",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        fp = dry["fp"]
+        state_path.write_text(
+            json.dumps({
+                "triggered": {
+                    fp: {
+                        "ts": "2026-12-01T00:00:00+00:00",
+                        "workspace": str(ws),
+                        "card": "TM30",
+                        "reviewer": "reviewer-code",
+                        "room": "general",
+                    }
+                }
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        p_legacy_dup = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TM30",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_legacy_dup.returncode, 0, msg=p_legacy_dup.stderr)
+        self.assertEqual(json.loads(p_legacy_dup.stdout)["action"], "ALREADY_TRIGGERED")
+
+        # 2. --void requires non-empty --reason
+        p_void_noreason = self.run_script(
+            TRIGGER_SCRIPT,
+            ["--void", fp, "--state-path", str(state_path), "--lock-dir", str(lock_dir)],
+        )
+        self.assertNotEqual(p_void_noreason.returncode, 0)
+
+        # 3. Valid --void preserves history and allows clean re-trigger without --force
+        p_void = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--void", fp, "--reason", "re-review after card clarification",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_void.returncode, 0, msg=p_void.stderr)
+        self.assertEqual(json.loads(p_void.stdout)["action"], "VOIDED")
+
+        p_relock = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TM30",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_relock.returncode, 0, msg=p_relock.stderr)
+        relock_out = json.loads(p_relock.stdout)
+        self.assertEqual(relock_out["action"], "LOCKED_FOR_MCP")
+        self.assertTrue(Path(relock_out["lock_file"]).is_file())
+
+        # Voiding a pending mcp-lock record also removes its active lock file
+        p_void2 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--void", fp, "--reason", "cancel pending mcp-lock",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_void2.returncode, 0, msg=p_void2.stderr)
+        void2_out = json.loads(p_void2.stdout)
+        self.assertEqual(void2_out["action"], "VOIDED")
+        self.assertIn(f"review_{fp}.lock", void2_out["removed_locks"])
+        self.assertFalse(Path(relock_out["lock_file"]).exists())
+
+        ledger_hist = json.loads(state_path.read_text(encoding="utf-8"))["triggered"][fp]
+        self.assertEqual(ledger_hist["status"], "voided")
+        self.assertGreaterEqual(len(ledger_hist.get("history", [])), 3)
+
+    def test_concurrent_multicard_mcp_lock_no_lost_records_and_same_card_race(self) -> None:
+        state_path = self.state_dir / "concurrent_mcp_review_state.json"
+        lock_dir = self.state_dir / "concurrent_mcp_review_locks"
+        card_ids = ["TM41", "TM42", "TM43", "TM44"]
+        workspaces = {cid: self.make_workspace(card_id=cid) for cid in card_ids}
+
+        def fire_card(cid: str) -> subprocess.CompletedProcess:
+            return self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(workspaces[cid]),
+                    "--card", cid,
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(fire_card, card_ids))
+
+        fps = []
+        for cid, proc in zip(card_ids, results):
+            self.assertEqual(proc.returncode, 0, msg=f"{cid} failed: {proc.stderr}\n{proc.stdout}")
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["action"], "LOCKED_FOR_MCP")
+            self.assertTrue(Path(data["lock_file"]).is_file())
+            fps.append(data["fp"])
+
+        ledger = json.loads(state_path.read_text(encoding="utf-8"))
+        triggered = ledger.get("triggered", {})
+        self.assertEqual(len(triggered), len(card_ids), msg=f"Lost mcp-lock records: {triggered}")
+        for cid, fp in zip(card_ids, fps):
+            self.assertIn(fp, triggered)
+            self.assertEqual(triggered[fp]["status"], "pending")
+            self.assertTrue(triggered[fp]["detached_hold"])
+            self.assertEqual(triggered[fp]["card"], cid)
+        self.assertFalse(Path(f"{state_path}.lock").exists())
+
+        # Same-card concurrent mcp-lock race: exactly 1 winner!
+        ws_race = self.make_workspace(card_id="TM45")
+
+        def fire_race(_idx: int) -> subprocess.CompletedProcess:
+            return self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws_race),
+                    "--card", "TM45",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            race_results = list(pool.map(fire_race, range(6)))
+
+        winners = [r for r in race_results if r.returncode == 0 and '"LOCKED_FOR_MCP"' in r.stdout]
+        self.assertEqual(len(winners), 1, msg=f"Expected exactly 1 mcp-lock winner, got {len(winners)}")
+
 
 class TestDispatchExecutor(MirasimToolsTestBase):
     def _dry_run(self, ws: Path, card_id: str, extra: list[str] | None = None) -> subprocess.CompletedProcess:

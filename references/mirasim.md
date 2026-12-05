@@ -16,7 +16,7 @@
 | 能力模块 | 脚本位置（用户本机） | 核心职责 |
 |:--|:--|:--|
 | **确认后原子开窗派发执行方** | `~/.mirasim/tools/dispatch_executor.py` | 两阶段确认（`--dry-run` 128-bit `nonce`/30 min + 全字段 `contract_sha256`/`contract_hmac` 绑定 → `--confirm-nonce` 核销）、双 `O_EXCL` 锁（卡级锁＋幂等锁）、账本级 `O_EXCL` 事务锁（`<ledger>.lock`）、`--mode cli\|mcp-lock`（脱管持锁 `detached_hold=True` + `hold_ttl_sec` 宽限保护）、`--reconcile` 崩溃与 orphan-lock 回收、`--void` |
-| **双轨跨家族自动派审** | `~/.mirasim/tools/trigger_review.py` | 严格 `🟡待复核` 闸门、多线父目录 `../scripts/check_handoff.py` 核验、多家族集合互斥（支持裸斜杠 `Google/Anthropic` 等多分隔符）、`UNKNOWN` 硬阻断、`/swarm` 快照超集核验、账本级 `O_EXCL` 事务锁（`<state_path>.lock`）；**模式 A（频道隔离线程）为主 ＋ 模式 B（新窗 `prompt`）遇 `chatOpen refused: unavailable` 自动降级** |
+| **三轨跨家族自动派审** | `~/.mirasim/tools/trigger_review.py` | 严格 `🟡待复核` 闸门、多线父目录 `../scripts/check_handoff.py` 核验、多家族集合互斥（支持裸斜杠 `Google/Anthropic` 等多分隔符）、`UNKNOWN` 硬阻断、`/swarm` 快照超集核验、账本级 `O_EXCL` 事务锁（`<state_path>.lock`）；支持 **模式 A（频道隔离线程）**、**模式 B（新窗 `prompt` 兜底）** 与 **模式 C（`--mode mcp-lock` 主控 MCP 托管可监控复核，含 `detached_hold` 宽限＋`--commit`/`--fail`/`--status`/`--reconcile`/`--void` 全套运维子命令）** |
 | **外置私人助手映射** | `~/.mirasim/review-assistants.json` | 存放每位用户各自的复核助手名称、`uid`、家族与降级 `agent/model/effort`（**严禁提交进公开仓库**；仓库仅提供脱敏模板 `review-assistants.example.json`） |
 
 > ⚠️ **本地状态目录安全提示（必须遵守）**  
@@ -83,7 +83,7 @@
 
 ---
 
-## 3. 双轨自动跨家族独立复核（`trigger_review.py`）
+## 3. 三轨自动跨家族独立复核（`trigger_review.py`）
 
 执行方收工改卡面状态为 `🟡待复核` 并通过 `check_handoff.py --role executor --card <CARD>` 后，调用：
 
@@ -91,17 +91,49 @@
 python ~/.mirasim/tools/trigger_review.py --workspace "<WORKSPACE_ABS_PATH>" --card <CARD>
 ```
 
-### 3.1 六道硬门控
+### 3.1 六道硬门控与三轨投递
 
 1. **状态门控**：卡面 `## 进度回写` 必须严格为 `🟡待复核`（同时满足 `🟡` 与 `待复核` 且禁止混入 `已收口`/`执行中` 等误导状态）。
 2. **多家族集合互斥＋`UNKNOWN` 硬阻断**：`detect_families()` 不短路收集执行方行全部参与家族（完整支持 `家族：【Google+Anthropic】` 与裸斜杠 `家族：Google/Anthropic` 等常见写法）；为空或含 `UNKNOWN` 一律硬阻断。
 3. **快照超集核验**：执行方行含 `/swarm` 或显式登记 `Swarm快照` / `成员快照` 时，强制解析快照 JSON，派生机器证据家族集合 `evidence_fams`，强校验 `declared_exec_fams >= evidence_fams`（未识别模型计 `UNKNOWN` 阻断；任何漏报家族阻断）。
 4. **独立复核提示词门控**：卡面必须存在 `## 📋 独立复核…提示词` 段落。
 5. **多线父目录自检**：优先运行 `<ws>/scripts/check_handoff.py`；缺失且 `<ws.parent>/scripts/check_handoff.py` 与 `<ws.parent>/AGENTS.md` 同时存在时，以 `cwd=<ws>` 运行父目录检查器（彻底消除多线子工作区旁路）。
-6. **原子防连发＋双轨投递（`--mode auto|chat|prompt`，默认 `auto`）**：
+6. **原子防连发＋三轨投递（`--mode auto|chat|prompt|mcp-lock`，默认 `auto`）**：
    - 先抢占 `O_EXCL` 原子锁 `review_<fp>.lock`，所有复核账本写入均经账本级 `O_EXCL` 事务锁（`<state_path>.lock`：重读最新磁盘 JSON → 仅合并本条 → `os.replace` → 释锁），彻底杜绝多卡并发写丢记录；
-   - **模式 A（主轨）**：在频道新建独立隔离线程（根消息不含 `@`，回复消息 `--thread <seq> --mention <uid>`），保持侧栏干净；
-   - **模式 B（自动兜底）**：当 `--mode auto` 遭遇 `chatOpen refused: unavailable`（如单人界面频道不可用）或显式指定 `--mode prompt` 时，读取 `~/.mirasim/review-assistants.json` 中该复核助手的 `prompt_fallback`（`agent`/`model`/`effort`），调用 `ui-cli prompt --timeout 15000` 直开零上下文冷读复核新窗口并记账。
+   - **模式 A（频道隔离线程，主轨）**：在频道新建独立隔离线程（根消息不含 `@`，回复消息 `--thread <seq> --mention <uid>`），保持侧栏干净；
+   - **模式 B（新窗 `prompt`，自动兜底）**：当 `--mode auto` 遭遇 `chatOpen refused: unavailable`（如单人界面频道不可用）或显式指定 `--mode prompt` 时，读取 `~/.mirasim/review-assistants.json` 中该复核助手的 `prompt_fallback`（`agent`/`model`/`effort`），调用 `ui-cli prompt --timeout 15000` 直开零上下文冷读复核新窗口并记账；
+   - **模式 C（主控 MCP 托管可监控复核，`--mode mcp-lock`）**：与 `dispatch_executor.py --mode mcp-lock` 完全对仗，实现「主控全程可监控＋复核完工自动唤醒主控」的零上下文冷读闭环（细则见 §3.2）。
+
+### 3.2 模式 C：主控 MCP 托管可监控复核（`--mode mcp-lock`）与运维命令
+
+当主控会话已挂载 Mirasim MCP 工具并希望直接跟踪复核窗口进度、完工自动接收通知时，使用三步闭环协议：
+
+1. **门控占锁并生成 MCP 载荷**：
+   ```bash
+   python ~/.mirasim/tools/trigger_review.py \
+     --workspace "<WORKSPACE_ABS_PATH>" \
+     --card <CARD> \
+     --mode mcp-lock
+   ```
+   - 严格跑完全部 6 道门控与去重防连发检查；
+   - 生成唯一 `client_ref`（`review-<CARD>-<fp[:8]>-<token>`），以 `O_EXCL` 原子抢占 `review_<fp>.lock`（写入 `detached_hold=True`、`hold_ttl_sec` 默认 `600`、`hold_expires_at`、`client_ref`、`fp`、`pid`），并经 `update_ledger_atomic()` 原子落账 `status="pending"`；
+   - 向 stdout 输出标准 JSON（含 `action="LOCKED_FOR_MCP"`、`fp`、`client_ref`、`lock_file`、`detached_hold`、`hold_ttl_sec`、`mcp_payload` 与 `commit_hint`/`fail_hint`）；其中 `mcp_payload.args` 从复核助手的 `prompt_fallback`（`agent`/`model`/`effort`/`route`/`assistant`）构建，`sessionKey=null` 强制全新冷读会话，`prompt` 携带 `[review_ref:<client_ref>]` 与完整卡面独立复核提示词。
+
+2. **主控调用 MCP `atom="prompt"` 并落账释锁**：
+   主控原样使用 `mcp_payload` 调用 Mirasim MCP `atom="prompt"`，拿到 `sessionKey` 后立刻落账并释放锁：
+   ```bash
+   python ~/.mirasim/tools/trigger_review.py --commit --fp <FP> --session-key <SESSION_KEY>
+   # 若 MCP 调用失败则落账失败并释放锁（随后可重试）：
+   python ~/.mirasim/tools/trigger_review.py --fail --fp <FP> --error "<REASON>"
+   ```
+
+3. **状态查询、崩溃对账与作废重派（全部经账本事务锁原子操作，支持 `--state-path` / `--lock-dir` 隔离）**：
+   - **查询账本与活跃复核锁**：`python ~/.mirasim/tools/trigger_review.py --status [--card <CARD>] [--fp <FP>]`
+   - **崩溃对账与孤儿锁回收**：`python ~/.mirasim/tools/trigger_review.py --reconcile [--force-reconcile] [--lease-sec 120]`
+     - `detached_hold=True` 且未超 `hold_ttl_sec`（默认 600 s）的 `pending` 记录：受保护不被误杀，返回 `detached_hold_active_skipped` 并保留锁；
+     - 超 TTL 或非 `detached_hold` 僵死锁：只读查询 `ui-cli sessions --cwd <ws> --full` 按 `client_ref` 精确匹配；查到活跃会话 → 回填 `sessionKey` 置 `success` 并清锁；确认无会话 → 置 `failure (reconciled_no_session)` 并清锁；宿主不可达 → **保持 `pending` 绝不盲清**；
+     - 自动回收无对应 `pending` 记录的孤儿 `review_*.lock`（绝不误碰 `dispatch_*.lock` / `card_*.lock`）。
+   - **手工作废重派**：`python ~/.mirasim/tools/trigger_review.py --void <FP> --reason "<说明>"`（原子置 `voided`、完整保留 `history` 审计轨迹并清锁，随后可直接重新触发复核）。
 
 ---
 
