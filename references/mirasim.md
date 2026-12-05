@@ -93,13 +93,14 @@ python ~/.mirasim/tools/trigger_review.py --workspace "<WORKSPACE_ABS_PATH>" --c
 
 ### 3.1 六道硬门控与三轨投递
 
-1. **状态门控**：卡面 `## 进度回写` 必须严格为 `🟡待复核`（同时满足 `🟡` 与 `待复核` 且禁止混入 `已收口`/`执行中` 等误导状态）。
+1. **状态门控（章节限定）**：先跳过围栏代码块，严格截取 `## 进度回写`（或 `### 进度回写`）到下一同级标题之间的正文，仅在该章节内解析唯一的顶格 `- 状态：` 与 `- 执行方：`（章节缺失/重复、多行冲突或空值一律硬阻断，严防节外或代码块伪造行绕过）；状态必须严格为 `🟡待复核`（同时满足 `🟡` 与 `待复核` 且禁止混入 `已收口`/`执行中` 等误导状态）。
 2. **多家族集合互斥＋`UNKNOWN` 硬阻断**：`detect_families()` 不短路收集执行方行全部参与家族（完整支持 `家族：【Google+Anthropic】` 与裸斜杠 `家族：Google/Anthropic` 等常见写法）；为空或含 `UNKNOWN` 一律硬阻断。
 3. **快照超集核验**：执行方行含 `/swarm` 或显式登记 `Swarm快照` / `成员快照` 时，强制解析快照 JSON，派生机器证据家族集合 `evidence_fams`，强校验 `declared_exec_fams >= evidence_fams`（未识别模型计 `UNKNOWN` 阻断；任何漏报家族阻断）。
 4. **独立复核提示词门控**：卡面必须存在 `## 📋 独立复核…提示词` 段落。
 5. **多线父目录自检**：优先运行 `<ws>/scripts/check_handoff.py`；缺失且 `<ws.parent>/scripts/check_handoff.py` 与 `<ws.parent>/AGENTS.md` 同时存在时，以 `cwd=<ws>` 运行父目录检查器（彻底消除多线子工作区旁路）。
 6. **原子防连发＋三轨投递（`--mode auto|chat|prompt|mcp-lock`，默认 `auto`）**：
-   - 先抢占 `O_EXCL` 原子锁 `review_<fp>.lock`，所有复核账本写入均经账本级 `O_EXCL` 事务锁（`<state_path>.lock`：重读最新磁盘 JSON → 仅合并本条 → `os.replace` → 释锁），彻底杜绝多卡并发写丢记录；
+   - 先在账本事务锁内校验去重，再抢占 `O_EXCL` 原子锁 `review_<fp>.lock`，所有复核账本写入均经账本级 `O_EXCL` 事务锁（`<state_path>.lock`：重读最新磁盘 JSON → 仅合并本条 → `os.replace` → 释锁），彻底杜绝多卡并发写丢记录；
+   - **状态语义与 `--force` 边界（安全增强）**：已有 `status="success"`（含历史无 `status` 键旧账本）默认返回 `ok=true, action="ALREADY_TRIGGERED"`（`rc=0`），可加 `--force` 强制重派；`failure`/`voided` 终态无需 `--force` 即可重派；**凡处于 `status="pending"` 的活跃记录，无论锁文件是否丢失、无论是否传 `--force`，一律无条件硬阻断返回 `ok=false, action="ALREADY_PENDING"`（`rc=1`）**，绝不覆写原 `client_ref` 或 `started_at`（须先经 `--commit`/`--fail`/`--reconcile`/`--void` 结案）；
    - **模式 A（频道隔离线程，主轨）**：在频道新建独立隔离线程（根消息不含 `@`，回复消息 `--thread <seq> --mention <uid>`），保持侧栏干净；
    - **模式 B（新窗 `prompt`，自动兜底）**：当 `--mode auto` 遭遇 `chatOpen refused: unavailable`（如单人界面频道不可用）或显式指定 `--mode prompt` 时，读取 `~/.mirasim/review-assistants.json` 中该复核助手的 `prompt_fallback`（`agent`/`model`/`effort`），调用 `ui-cli prompt --timeout 15000` 直开零上下文冷读复核新窗口并记账；
    - **模式 C（主控 MCP 托管可监控复核，`--mode mcp-lock`）**：与 `dispatch_executor.py --mode mcp-lock` 完全对仗，实现「主控全程可监控＋复核完工自动唤醒主控」的零上下文冷读闭环（细则见 §3.2）。
@@ -130,10 +131,11 @@ python ~/.mirasim/tools/trigger_review.py --workspace "<WORKSPACE_ABS_PATH>" --c
 3. **状态查询、崩溃对账与作废重派（全部经账本事务锁原子操作，支持 `--state-path` / `--lock-dir` 隔离）**：
    - **查询账本与活跃复核锁**：`python ~/.mirasim/tools/trigger_review.py --status [--card <CARD>] [--fp <FP>]`
    - **崩溃对账与孤儿锁回收**：`python ~/.mirasim/tools/trigger_review.py --reconcile [--force-reconcile] [--lease-sec 120]`
+     - **损坏账本 fail-closed**：对账与孤儿锁扫描均以 `strict=True` 读取账本；若账本文件存在但 JSON 损坏、schema 非法或不可读，立即输出 `ok=false` 并以非零退出码中止，**严禁删除任何 `review_*.lock`**；
      - `detached_hold=True` 且未超 `hold_ttl_sec`（默认 600 s）的 `pending` 记录：受保护不被误杀，返回 `detached_hold_active_skipped` 并保留锁；
-     - 超 TTL 或非 `detached_hold` 僵死锁：只读查询 `ui-cli sessions --cwd <ws> --full` 按 `client_ref` 精确匹配；查到活跃会话 → 回填 `sessionKey` 置 `success` 并清锁；确认无会话 → 置 `failure (reconciled_no_session)` 并清锁；宿主不可达 → **保持 `pending` 绝不盲清**；
-     - 自动回收无对应 `pending` 记录的孤儿 `review_*.lock`（绝不误碰 `dispatch_*.lock` / `card_*.lock`）。
-   - **手工作废重派**：`python ~/.mirasim/tools/trigger_review.py --void <FP> --reason "<说明>"`（原子置 `voided`、完整保留 `history` 审计轨迹并清锁，随后可直接重新触发复核）。
+     - 超 TTL 或非 `detached_hold` 僵死锁：只读查询 `ui-cli sessions --cwd <ws> --full`，按严格优先级精确匹配（校验 `workdir` 规范路径一致：① 结构化字段 `clientRef == client_ref` 精确相等；② `preview`/`title` 含完整边界标签 `[review_ref:<client_ref>]` 或严格词边界 token，绝不做裸子串包含匹配，且跳过已声明其他 `clientRef` 的会话）；查到活跃会话 → 回填 `sessionKey` 置 `success` 并清锁；确认无会话 → 置 `failure (reconciled_no_session)` 并清锁；宿主不可达 → **保持 `pending` 绝不盲清**；
+     - 仅在账本不存在或完整合法加载且确认无对应 `pending` 记录时，回收孤儿 `review_*.lock`（绝不误碰 `dispatch_*.lock` / `card_*.lock`）。
+   - **手工作废重派**：`python ~/.mirasim/tools/trigger_review.py --void <FP> --reason "<说明>"`（原子置 `voided`、完整保留 `history` 审计轨迹并清锁，允许重新触发；若记录已是 `voided`，幂等返回 `ALREADY_VOIDED` 并仍执行一次 best-effort 清锁与回报 `lock_removed`）。
 
 ---
 

@@ -34,9 +34,9 @@
 
 ```bash
 # 运行离线单元测试（纯临时目录 + mock CLI，不发真帖、不开真窗、不动真实账本）
-python -m pytest tests/test_mirasim_tools.py -v
-# 或无需 pytest 直接用标准库 unittest：
-python -m unittest tests/test_mirasim_tools.py -v
+python -B -m pytest -p no:cacheprovider tests/test_mirasim_tools.py -v
+# 或无需 pytest 直接运行标准库 unittest（推荐直接文件路径，避免某些环境中 site-packages `tests` 包遮蔽）：
+python -B tests/test_mirasim_tools.py -v
 
 # 干跑验证复核派发（仅校验门控，不投递；可加 --mode mcp-lock 预览 MCP 载荷）
 python ~/.mirasim/tools/trigger_review.py --workspace "<WS>" --card T1 --dry-run

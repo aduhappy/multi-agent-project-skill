@@ -10,8 +10,9 @@
   - `assets/协作规矩.md` 净增 3 行（保持 100% 软件无关）：§一增“受控开窗派发”原则（工具支持代拉新窗须经用户显式确认、守 `⬜可派` 门控并锁模型/家族），§三/§四增“多模型/子代理并行执行留痕”（`+` 列全家族、可选脱敏 `成员快照`、内部子代理质检绝不替代冷读独立复核），同步刷新 `v0.5.3` 首行版本与正文 SHA-256。
   - `SKILL.md` 末尾参考区新增 1 行条件激活路由指针（非对应宿主工具直接跳过，零依赖零激活）；`upgrade.py` 移除硬编码宿主路径改用通用目录扫描且绝不复制子目录；全套六个核心脚本版本号统一为 `0.5.3`。
 - **Mirasim 条件激活扩展包增强（`assets/mirasim/trigger_review.py` + `references/mirasim.md` + `assets/mirasim/README.md`，核心版本号与通用脚本零改动）**：
-  - `trigger_review.py` 新增模式 C（`--mode mcp-lock`）：通过全部 6 道门控与防连发检查后，以 `O_EXCL` 原子抢占 `review_<fp>.lock`（标记 `detached_hold=True` 与宽限 `hold_ttl_sec` 默认 600 s）、经 `update_ledger_atomic()` 原子写账本 `status="pending"`，并输出含 `client_ref` 与 `[review_ref:<client_ref>]` 完整零上下文独立复核提示词的 `mcp_payload`，实现「主控全程可监控＋复核完工自动唤醒主控」闭环，100% 向下兼容 `--mode auto|chat|prompt` 与历史无 `status` 账本记录。
-  - 配套新增原子运维子命令：`--commit`（`pending -> success` 并释锁）、`--fail`（`pending -> failure` 并释锁）、`--status`（查询各态记录与活跃 `review_*.lock`）、`--reconcile`（宽限期内保护 `detached_hold` 不被误杀、超 TTL 或僵死锁查 `ui-cli sessions` 按 `client_ref` 三路对账＋回收孤儿 `review_*.lock`、宿主不可达保持 `pending` 绝不盲清）、`--void`（置 `voided` 保留 `history` 审计轨迹并清锁允许重派），同步支持 `--lock-dir` / `--locks-dir` 与 `--lease-sec`。
+  - `trigger_review.py` 新增模式 C（`--mode mcp-lock`）：先跳过围栏代码块并严格限定在 `## 进度回写` 章节内解析唯一 `- 状态：` 与 `- 执行方：`（节外伪造行、多行冲突或空值一律硬阻断），通过全部 6 道门控后，以 `O_EXCL` 原子抢占 `review_<fp>.lock`（标记 `detached_hold=True` 与宽限 `hold_ttl_sec` 默认 600 s）、经 `update_ledger_atomic()` 原子写账本 `status="pending"`，并输出含 `client_ref` 与 `[review_ref:<client_ref>]` 完整零上下文独立复核提示词的 `mcp_payload`，实现「主控全程可监控＋复核完工自动唤醒主控」闭环。
+  - **行为与安全边界说明**：已有终态 `success`（含历史无 `status` 键旧账本）维持 `ALREADY_TRIGGERED`（`rc=0`）并支持 `--force` 覆盖，100% 兼容 `--mode auto|chat|prompt` 正常流程；安全增强为对活跃 `status="pending"` 记录无论是否携带 `--force` 或锁文件是否缺失，一律在账本事务内硬阻断返回 `ok=false, action="ALREADY_PENDING"`（`rc=1`），绝不覆盖原 `client_ref` 或 `started_at`。
+  - 配套新增原子运维子命令：`--commit`（`pending -> success` 并释锁）、`--fail`（`pending -> failure` 并释锁）、`--status`（查询各态记录与活跃 `review_*.lock`）、`--reconcile`（损坏/非法账本严格 `strict=True` fail-closed 绝不删任何锁；宽限期内保护 `detached_hold`；超 TTL 或僵死锁查 `ui-cli sessions` 按 `workdir`＋`clientRef == client_ref` 或 `[review_ref:<client_ref>]` 精确边界匹配三路对账，宿主不可达保持 `pending` 绝不盲清；合法加载后回收孤儿 `review_*.lock`）、`--void`（置 `voided` 保留 `history` 并清锁，幂等 `ALREADY_VOIDED` 亦执行 best-effort 清锁并汇报 `lock_removed`），同步支持 `--lock-dir` / `--locks-dir` 与 `--lease-sec`。
 
 ## 0.5.2 — 2026-11-19
 

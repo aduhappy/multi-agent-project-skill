@@ -824,6 +824,111 @@ def choose_reviewer(
     )
 
 
+def strip_fenced_code_blocks(text: str) -> str:
+    """Return text with all Markdown fenced code blocks (``` or ~~~) removed."""
+    out: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines():
+        if not in_fence:
+            m_open = re.match(r"^\s*(`{3,}|~{3,})", line)
+            if m_open:
+                in_fence = True
+                fence_char = m_open.group(1)[0]
+                fence_len = len(m_open.group(1))
+                continue
+            out.append(line)
+        else:
+            m_close = re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", line)
+            if m_close:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+    return "\n".join(out)
+
+
+def extract_progress_section_fields(text: str) -> tuple[str, str]:
+    """Strictly extract `- 状态：` and `- 执行方：` ONLY from `## 进度回写` (skipping fenced code blocks)."""
+    lines = text.splitlines()
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    sections: list[list[str]] = []
+    current_lines: list[str] | None = None
+    current_level = 0
+
+    for line in lines:
+        if not in_fence:
+            m_open = re.match(r"^\s*(`{3,}|~{3,})", line)
+            if m_open:
+                in_fence = True
+                fence_char = m_open.group(1)[0]
+                fence_len = len(m_open.group(1))
+                continue
+        else:
+            m_close = re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", line)
+            if m_close:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+
+        m_head = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        if m_head:
+            level = len(m_head.group(1))
+            title = m_head.group(2).strip()
+            if current_lines is not None and level <= current_level:
+                sections.append(current_lines)
+                current_lines = None
+                current_level = 0
+            if level in (2, 3) and re.match(r"^进度回写(?:\s|$|[（(：:])", title):
+                current_lines = []
+                current_level = level
+                continue
+
+        if current_lines is not None:
+            current_lines.append(line)
+
+    if current_lines is not None:
+        sections.append(current_lines)
+
+    if len(sections) == 0:
+        raise SystemExit("[BLOCKED] 任务卡缺少「## 进度回写」章节，拒绝触发复核。")
+    if len(sections) > 1:
+        raise SystemExit(
+            f"[BLOCKED] 任务卡存在 {len(sections)} 个「## 进度回写」章节，存在歧义，拒绝触发复核。"
+        )
+
+    body = "\n".join(sections[0])
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+
+    status_matches = re.findall(r"^-\s*状态[：:]\s*([^\r\n]*)", body, flags=re.MULTILINE)
+    if len(status_matches) == 0:
+        raise SystemExit("[BLOCKED] 「## 进度回写」章节缺少「- 状态：」行，拒绝触发复核。")
+    if len(status_matches) > 1:
+        raise SystemExit(
+            f"[BLOCKED] 「## 进度回写」章节存在多行「- 状态：」定义（共 {len(status_matches)} 行），拒绝触发复核。"
+        )
+    status = status_matches[0].strip()
+    if not status:
+        raise SystemExit("[BLOCKED] 「## 进度回写」章节的「- 状态：」为空，拒绝触发复核。")
+
+    exec_matches = re.findall(r"^-\s*执行方[：:]\s*([^\r\n]*)", body, flags=re.MULTILINE)
+    if len(exec_matches) == 0:
+        raise SystemExit("[BLOCKED] 「## 进度回写」章节缺少「- 执行方：」行，拒绝触发复核。")
+    if len(exec_matches) > 1:
+        raise SystemExit(
+            f"[BLOCKED] 「## 进度回写」章节存在多行「- 执行方：」定义（共 {len(exec_matches)} 行），拒绝触发复核。"
+        )
+    exec_line = exec_matches[0].strip()
+    if not exec_line:
+        raise SystemExit("[BLOCKED] 「## 进度回写」章节的「- 执行方：」为空，拒绝触发复核。")
+
+    return status, exec_line
+
+
 def load_state(state_path: Path, *, strict: bool = False) -> dict[str, Any]:
     if not state_path.is_file():
         return {"triggered": {}}
@@ -832,12 +937,25 @@ def load_state(state_path: Path, *, strict: bool = False) -> dict[str, Any]:
         try:
             data = json.loads(state_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                if not isinstance(data.get("triggered"), dict):
+                triggered = data.get("triggered")
+                if not isinstance(triggered, dict):
+                    if strict:
+                        raise SystemExit(
+                            f"[ERROR] 复核账本 schema 非法（缺少 dict 类型的 triggered 字段）：{state_path}"
+                        )
                     data["triggered"] = {}
+                elif strict:
+                    for rec_k, rec_v in triggered.items():
+                        if not isinstance(rec_v, dict):
+                            raise SystemExit(
+                                f"[ERROR] 复核账本记录 schema 非法（fp={rec_k!r} 非对象）：{state_path}"
+                            )
                 return data
             if strict:
                 raise SystemExit(f"[ERROR] 复核账本文件顶层非 JSON 对象：{state_path}")
             return {"triggered": {}}
+        except SystemExit:
+            raise
         except PermissionError as exc:
             last_err = exc
             time.sleep(0.01 * (attempt + 1))
@@ -1406,41 +1524,101 @@ def handle_status(args: argparse.Namespace, state_path: Path, locks_dir: Path) -
 def _match_live_review_session(rec: dict[str, Any], sessions: list[Any]) -> str | None:
     client_ref = str(rec.get("client_ref") or "").strip()
     card_id = str(rec.get("card") or rec.get("card_id") or "").strip()
-    ws_norm = os.path.normcase(os.path.normpath(str(rec.get("workspace") or "")))
-    agent = str(rec.get("agent") or "").lower()
+    rec_ws_raw = str(rec.get("workspace") or "").strip()
+    ws_norm = os.path.normcase(os.path.normpath(rec_ws_raw)) if rec_ws_raw else ""
+    rec_agent = str(rec.get("agent") or "").strip().lower()
     started_dt = parse_iso(rec.get("started_at")) or parse_iso(rec.get("ts"))
 
+    def _workdir_and_agent_ok(sess: dict[str, Any]) -> bool:
+        if ws_norm:
+            s_ws_raw = str(sess.get("workdir") or "").strip()
+            if not s_ws_raw:
+                return False
+            s_ws_norm = os.path.normcase(os.path.normpath(s_ws_raw))
+            if s_ws_norm != ws_norm:
+                return False
+        s_agent = str(sess.get("agent") or "").strip().lower()
+        if rec_agent and s_agent and s_agent != rec_agent:
+            return False
+        return True
+
+    if client_ref:
+        # Priority 1: exact equality on structured `clientRef` field (with canonical workdir check)
+        for sess in sessions:
+            if not isinstance(sess, dict):
+                continue
+            skey = sess.get("sessionKey")
+            if not isinstance(skey, str) or not skey.strip():
+                continue
+            if not _workdir_and_agent_ok(sess):
+                continue
+            sess_cref = sess.get("clientRef")
+            if isinstance(sess_cref, str) and sess_cref.strip() == client_ref:
+                return skey.strip()
+
+        # Priority 2: exact `[review_ref:<client_ref>]` tag or strict token-boundary match in preview/title
+        # (NEVER match a session that explicitly declares a DIFFERENT structured `clientRef`, and NEVER substring)
+        exact_tag = f"[review_ref:{client_ref}]"
+        bounded_re = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(client_ref)}(?![A-Za-z0-9_-])")
+        for sess in sessions:
+            if not isinstance(sess, dict):
+                continue
+            skey = sess.get("sessionKey")
+            if not isinstance(skey, str) or not skey.strip():
+                continue
+            if not _workdir_and_agent_ok(sess):
+                continue
+            sess_cref = sess.get("clientRef")
+            if isinstance(sess_cref, str) and sess_cref.strip():
+                # Explicitly belongs to a different clientRef -> never match via preview/title
+                continue
+            for field in ("preview", "title"):
+                val = sess.get(field)
+                if not isinstance(val, str) or not val:
+                    continue
+                if exact_tag in val or bounded_re.search(val):
+                    return skey.strip()
+        return None
+
+    # Priority 3: fallback heuristic ONLY when a legacy pending record has no client_ref
     for sess in sessions:
         if not isinstance(sess, dict):
             continue
         skey = sess.get("sessionKey")
         if not isinstance(skey, str) or not skey.strip():
             continue
-        haystack = " ".join(
-            str(sess.get(k) or "") for k in ("clientRef", "preview", "title")
-        )
-        # 1. Exact client_ref match (dedicated clientRef field, preview, or title)
-        if client_ref:
-            if client_ref in haystack:
-                return skey.strip()
+        if not _workdir_and_agent_ok(sess):
             continue
-
-        # 2. Fallback heuristic only when legacy pending record has no client_ref
-        s_ws = os.path.normcase(os.path.normpath(str(sess.get("workdir") or "")))
-        s_agent = str(sess.get("agent") or "").lower()
-        if s_ws == ws_norm and (not agent or s_agent == agent):
-            created_ms = sess.get("createdAt")
-            if isinstance(created_ms, (int, float)) and started_dt is not None:
-                s_dt = datetime.fromtimestamp(created_ms / 1000.0, tz=timezone.utc)
-                delta = (s_dt - started_dt).total_seconds()
-                if -15.0 <= delta <= 300.0 and card_id and card_id.lower() in haystack.lower():
-                    return skey.strip()
+        created_ms = sess.get("createdAt")
+        if isinstance(created_ms, (int, float)) and started_dt is not None:
+            s_dt = datetime.fromtimestamp(created_ms / 1000.0, tz=timezone.utc)
+            delta = (s_dt - started_dt).total_seconds()
+            text_blob = " ".join(str(sess.get(k) or "") for k in ("preview", "title"))
+            if -15.0 <= delta <= 300.0 and card_id and card_id.lower() in text_blob.lower():
+                return skey.strip()
     return None
 
 
+def _load_state_strict_for_reconcile(state_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        return load_state(state_path, strict=True), None
+    except SystemExit as exc:
+        return None, str(exc)
+
+
 def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> int:
-    state_snap = load_state(state_path)
-    triggered_snap = state_snap.get("triggered", {})
+    state_snap, load_err = _load_state_strict_for_reconcile(state_path)
+    if state_snap is None:
+        err_msg = load_err or f"复核账本损坏或不可读：{state_path}"
+        print(json.dumps({
+            "ok": False,
+            "action": "RECONCILE_ABORTED_CORRUPT_LEDGER",
+            "state_path": str(state_path),
+            "error": err_msg,
+        }, ensure_ascii=False, indent=2))
+        print(err_msg, file=sys.stderr)
+        return 1
+    triggered_snap = state_snap["triggered"]
     now = utc_now()
     lease_sec = max(0, int(args.lease_sec))
     port = resolve_ops_port(args)
@@ -1598,8 +1776,19 @@ def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path
                     "error_code": "reconciled_no_session",
                 })
 
-    # Part 2: Orphan-lock recovery for review_*.lock only
-    latest_triggered = load_state(state_path).get("triggered", {})
+    # Part 2: Orphan-lock recovery for review_*.lock only (strict ledger reload -> fail-closed!)
+    latest_state, latest_err = _load_state_strict_for_reconcile(state_path)
+    if latest_state is None:
+        err_msg = latest_err or f"复核账本损坏或不可读：{state_path}"
+        print(json.dumps({
+            "ok": False,
+            "action": "RECONCILE_ABORTED_CORRUPT_LEDGER",
+            "state_path": str(state_path),
+            "error": err_msg,
+        }, ensure_ascii=False, indent=2))
+        print(err_msg, file=sys.stderr)
+        return 1
+    latest_triggered = latest_state["triggered"]
     if locks_dir.is_dir():
         for lf in sorted(locks_dir.glob("review_*.lock")):
             try:
@@ -1692,25 +1881,29 @@ def handle_void(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> 
         return True, (False, dict(rec))
 
     already_voided, rec = update_ledger_atomic(state_path, _void_tx)
-    if already_voided:
-        print(json.dumps({
-            "ok": True,
-            "action": "ALREADY_VOIDED",
-            "fp": fp,
-            "record": rec,
-        }, ensure_ascii=False, indent=2))
-        return 0
 
     removed_locks: list[str] = []
     lock_path = locks_dir / f"review_{fp}.lock"
     if remove_lock_if_matches(lock_path, expected_fp=fp):
         removed_locks.append(lock_path.name)
 
+    if already_voided:
+        print(json.dumps({
+            "ok": True,
+            "action": "ALREADY_VOIDED",
+            "fp": fp,
+            "lock_removed": bool(removed_locks),
+            "removed_locks": removed_locks,
+            "record": rec,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
     print(json.dumps({
         "ok": True,
         "action": "VOIDED",
         "fp": fp,
         "void_reason": reason,
+        "lock_removed": bool(removed_locks),
         "removed_locks": removed_locks,
     }, ensure_ascii=False, indent=2))
     return 0
@@ -1833,14 +2026,10 @@ def main(argv: list[str] | None = None) -> int:
     card_path = find_card(ws, args.card)
     text = card_path.read_text(encoding="utf-8", errors="replace")
 
-    # Gate 1: card status must strictly be 🟡待复核
-    m_status = re.search(r"^-\s*状态[：:]\s*([^\r\n]+)", text, flags=re.MULTILINE)
-    status = m_status.group(1).strip() if m_status else ""
+    # Gate 1: strictly parse `## 进度回写` (skipping fenced code blocks); status must strictly be 🟡待复核
+    status, exec_line = extract_progress_section_fields(text)
     if not is_pending_review_status(status):
-        raise SystemExit(f"[BLOCKED] 任务卡当前状态为 {status!r}，不是「🟡待复核」，拒绝触发复核。")
-
-    m_exec = re.search(r"^-\s*执行方[：:]\s*([^\r\n]+)", text, flags=re.MULTILINE)
-    exec_line = m_exec.group(1).strip() if m_exec else ""
+        raise SystemExit(f"[BLOCKED] 任务卡「## 进度回写」当前状态为 {status!r}，不是「🟡待复核」，拒绝触发复核。")
 
     # Gate 2: multi-family extraction + snapshot superset + UNKNOWN hard block
     declared_exec_fams = detect_families(exec_line, cfg["custom_families"])
@@ -1860,10 +2049,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     exec_fams_label = "+".join(sorted(effective_exec_fams))
 
-    m_prod = re.search(r"^>\s*产物类型[：:]\s*([^\r\n]+)", text, flags=re.MULTILINE)
+    un_fenced = strip_fenced_code_blocks(text)
+    m_prod = re.search(r"^>\s*产物类型[：:]\s*([^\r\n]+)", un_fenced, flags=re.MULTILINE)
     product_type = m_prod.group(1).strip() if m_prod else ""
 
-    m_override = re.search(r"^>\s*指定复核助手[：:]\s*([^\r\n]+)", text, flags=re.MULTILINE)
+    m_override = re.search(r"^>\s*指定复核助手[：:]\s*([^\r\n]+)", un_fenced, flags=re.MULTILINE)
     card_override = m_override.group(1).strip() if m_override else None
 
     # Gate 3: review prompt must exist
@@ -1902,11 +2092,11 @@ def main(argv: list[str] | None = None) -> int:
     elif check_script is None and not args.skip_check:
         check_status = "not_found"
 
-    # Gate 6: idempotency ledger check
+    # Gate 6: idempotency ledger check (`pending` is UNCONDITIONALLY blocked even with --force!)
     fp = hashlib.sha256(f"{card_path}|{exec_line}|{chosen['id']}".encode("utf-8")).hexdigest()[:16]
-    state = load_state(state_path)
+    state = load_state(state_path, strict=True)
     prev = state.get("triggered", {}).get(fp)
-    if isinstance(prev, dict) and not args.force:
+    if isinstance(prev, dict):
         prev_status = prev.get("status", "success")
         if prev_status == "pending":
             print(json.dumps({
@@ -1917,7 +2107,7 @@ def main(argv: list[str] | None = None) -> int:
                 "previous": prev,
             }, ensure_ascii=False, indent=2))
             return 1
-        if prev_status == "success":
+        if prev_status == "success" and not args.force:
             print(json.dumps({
                 "ok": True,
                 "action": "ALREADY_TRIGGERED",
@@ -2066,11 +2256,12 @@ def main(argv: list[str] | None = None) -> int:
         def _claim_pending(cur_state: dict[str, Any]) -> tuple[bool, tuple[str | None, dict[str, Any] | None]]:
             triggered = cur_state.setdefault("triggered", {})
             prev_rec = triggered.get(fp)
-            if isinstance(prev_rec, dict) and not args.force:
+            if isinstance(prev_rec, dict):
                 prev_st = prev_rec.get("status", "success")
+                # `pending` is unconditionally blocked even with --force (must resolve via --commit/--fail/--reconcile/--void)
                 if prev_st == "pending":
                     return False, ("ALREADY_PENDING", prev_rec)
-                if prev_st == "success":
+                if prev_st == "success" and not args.force:
                     return False, ("ALREADY_TRIGGERED", prev_rec)
 
             history = list(prev_rec.get("history", [])) if isinstance(prev_rec, dict) else []

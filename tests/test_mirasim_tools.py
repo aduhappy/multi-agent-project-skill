@@ -40,6 +40,12 @@ MOCK_CLI_CODE = textwrap.dedent(
     import time
     from pathlib import Path
 
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
     behavior_file = Path(os.environ["MOCK_BEHAVIOR_FILE"])
     log_file = Path(os.environ["MOCK_LOG_FILE"])
     behavior = json.loads(behavior_file.read_text(encoding="utf-8"))
@@ -48,12 +54,12 @@ MOCK_CLI_CODE = textwrap.dedent(
     stdin_data = ""
     if "-" in args and not sys.stdin.isatty():
         try:
-            stdin_data = sys.stdin.read()
+            stdin_data = sys.stdin.buffer.read().decode("utf-8", "replace")
         except Exception:
             stdin_data = ""
 
     # Log invocation atomically via append
-    with open(log_file, "a", encoding="utf-8") as fh:
+    with open(log_file, "a", encoding="utf-8", newline="\\n") as fh:
         fh.write(json.dumps({"args": args, "stdin": stdin_data}, ensure_ascii=False) + "\\n")
 
     # Strip leading `ui-cli --port N`
@@ -994,7 +1000,7 @@ class TestTriggerReview(MirasimToolsTestBase):
         self.assertEqual(Path(rec["workspace"]).resolve(), ws.resolve())
         self.assertTrue(Path(rec["card_path"]).is_file())
 
-        # 2. Duplicate mcp-lock blocked (both without --force -> ALREADY_PENDING and with --force -> O_EXCL lock)
+        # 2. Duplicate mcp-lock blocked unconditionally (both without and with --force -> ALREADY_PENDING, rc=1)
         p_dup = self.run_script(
             TRIGGER_SCRIPT,
             [
@@ -1022,7 +1028,9 @@ class TestTriggerReview(MirasimToolsTestBase):
             ],
         )
         self.assertNotEqual(p_dup_force.returncode, 0)
-        self.assertIn("原子锁已存在", p_dup_force.stderr)
+        dup_force_out = json.loads(p_dup_force.stdout)
+        self.assertFalse(dup_force_out["ok"])
+        self.assertEqual(dup_force_out["action"], "ALREADY_PENDING")
 
         # 3. --status shows pending record and active lock (without needing --config!)
         p_st = self.run_script(
@@ -1410,6 +1418,413 @@ class TestTriggerReview(MirasimToolsTestBase):
 
         winners = [r for r in race_results if r.returncode == 0 and '"LOCKED_FOR_MCP"' in r.stdout]
         self.assertEqual(len(winners), 1, msg=f"Expected exactly 1 mcp-lock winner, got {len(winners)}")
+
+    def test_adv_1_progress_section_scoped_blocks_spoofed_status_outside_or_fenced(self) -> None:
+        state_path = self.state_dir / "adv1_state.json"
+        lock_dir = self.state_dir / "adv1_locks"
+
+        # Case A: closed card with spoofed `- 状态：🟡待复核` inside earlier fenced code block & another section
+        spoofed_card = textwrap.dedent(
+            """\
+            # 任务卡 TADV1：伪造状态对抗测试
+
+            > 产物类型：分析建模
+
+            ## 背景说明
+
+            示例格式（非进度回写章节）：
+            - 状态：🟡待复核
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+
+            ```markdown
+            ## 进度回写
+            - 状态：🟡待复核
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+            ```
+
+            ## 进度回写
+
+            - 状态：✅已收口
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+            - 复核方：已通过
+
+            ## 📋 独立复核提示词
+
+            ```text
+            请核验产物。
+            ```
+            """
+        )
+        ws1 = self.make_workspace(card_id="TADV1", card_text=spoofed_card)
+        p1 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws1), "--card", "TADV1",
+                "--mode", "mcp-lock", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p1.returncode, 0, msg="Spoofed status outside ## 进度回写 MUST be blocked")
+        self.assertIn("BLOCKED", p1.stderr)
+
+        # Case B: duplicate conflicting `- 状态：` lines inside ## 进度回写 -> blocked
+        dup_status_card = make_card_text(card_id="TADV2").replace(
+            "- 状态：🟡待复核",
+            "- 状态：🟡待复核\n- 状态：✅已收口",
+        )
+        ws2 = self.make_workspace(card_id="TADV2", card_text=dup_status_card)
+        p2 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws2), "--card", "TADV2",
+                "--mode", "mcp-lock", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p2.returncode, 0, msg="Conflicting duplicate status lines MUST be blocked")
+        self.assertIn("多行", p2.stderr)
+
+        # Case C: missing ## 进度回写 heading altogether -> blocked
+        no_section_card = make_card_text(card_id="TADV3").replace("## 进度回写", "## 其他说明")
+        ws3 = self.make_workspace(card_id="TADV3", card_text=no_section_card)
+        p3 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws3), "--card", "TADV3",
+                "--mode", "mcp-lock", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p3.returncode, 0, msg="Missing ## 进度回写 MUST be blocked")
+        self.assertIn("缺少「## 进度回写」", p3.stderr)
+
+        self.assertFalse(state_path.exists())
+        self.assertFalse(lock_dir.exists())
+
+    def test_adv_2_pending_never_overwritten_by_force_even_without_lock(self) -> None:
+        ws = self.make_workspace(card_id="TADV4")
+        state_path = self.state_dir / "adv2_state.json"
+        lock_dir = self.state_dir / "adv2_locks"
+
+        p1 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TADV4",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p1.returncode, 0, msg=p1.stderr)
+        out1 = json.loads(p1.stdout)
+        fp = out1["fp"]
+        orig_ref = out1["client_ref"]
+        lock_file = Path(out1["lock_file"])
+        orig_ledger = json.loads(state_path.read_text(encoding="utf-8"))["triggered"][fp]
+        orig_started = orig_ledger["started_at"]
+
+        # Simulate lost/deleted lock file while ledger is still `pending`, then attack with --force
+        lock_file.unlink()
+        self.assertFalse(lock_file.exists())
+
+        p_force = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TADV4",
+                "--mode", "mcp-lock",
+                "--force",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_force.returncode, 1, msg=f"Expected rc=1 ALREADY_PENDING, got {p_force.returncode}: {p_force.stdout} {p_force.stderr}")
+        force_out = json.loads(p_force.stdout)
+        self.assertFalse(force_out["ok"])
+        self.assertEqual(force_out["action"], "ALREADY_PENDING")
+        # Must NOT recreate lock or mutate original client_ref / started_at
+        self.assertFalse(lock_file.exists())
+        after_ledger = json.loads(state_path.read_text(encoding="utf-8"))["triggered"][fp]
+        self.assertEqual(after_ledger["client_ref"], orig_ref)
+        self.assertEqual(after_ledger["started_at"], orig_started)
+        self.assertEqual(after_ledger["status"], "pending")
+
+        # Also verify O_EXCL lock still hard-blocks when a lock exists without a pending ledger record
+        ws_excl = self.make_workspace(card_id="TADV4b")
+        dry_b = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws_excl), "--card", "TADV4b",
+                    "--mode", "mcp-lock", "--dry-run",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        pre_lock = lock_dir / f"review_{dry_b['fp']}.lock"
+        pre_lock.write_text(json.dumps({"fp": dry_b["fp"], "pid": os.getpid()}), encoding="utf-8")
+        p_excl = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws_excl), "--card", "TADV4b",
+                "--mode", "mcp-lock",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p_excl.returncode, 0)
+        self.assertIn("原子锁已存在", p_excl.stderr)
+
+    def test_adv_3_reconcile_exact_client_ref_rejects_substring_and_wrong_workdir(self) -> None:
+        ws = self.make_workspace(card_id="TADV5")
+        other_ws = self.make_workspace(card_id="TADV5_OTHER")
+        state_path = self.state_dir / "adv3_state.json"
+        lock_dir = self.state_dir / "adv3_locks"
+
+        out = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws), "--card", "TADV5",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        fp = out["fp"]
+        ref = out["client_ref"]
+
+        # 1. Substring clientRef ("x"+ref+"y"), substring preview tag, and wrong-workdir exact clientRef MUST ALL BE REJECTED!
+        self.set_behavior({
+            "sessions": [
+                {
+                    "sessionKey": "pi:bad-substring-cref",
+                    "agent": "pi",
+                    "workdir": str(ws),
+                    "clientRef": f"x{ref}y",
+                    "preview": f"x{ref}y",
+                },
+                {
+                    "sessionKey": "pi:bad-substring-tag",
+                    "agent": "pi",
+                    "workdir": str(ws),
+                    "preview": f"[review_ref:x{ref}y] TADV5",
+                },
+                {
+                    "sessionKey": "pi:bad-different-cref-quoting-tag",
+                    "agent": "pi",
+                    "workdir": str(ws),
+                    "clientRef": "other-unrelated-ref",
+                    "preview": f"quoting [review_ref:{ref}] in another session",
+                },
+                {
+                    "sessionKey": "pi:bad-wrong-workdir",
+                    "agent": "pi",
+                    "workdir": str(other_ws),
+                    "clientRef": ref,
+                    "preview": f"[review_ref:{ref}] TADV5",
+                },
+            ]
+        })
+        p_rec_no = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile", "--force-reconcile", "--fp", fp,
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_rec_no.returncode, 0, msg=p_rec_no.stderr)
+        rec_no = json.loads(p_rec_no.stdout)
+        self.assertEqual(rec_no["pending_results"][0]["outcome"], "reconciled_failure")
+
+        # 2. Re-acquire and verify exact structured clientRef + matching workdir succeeds!
+        out2 = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws), "--card", "TADV5",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        ref2 = out2["client_ref"]
+        self.set_behavior({
+            "sessions": [
+                {
+                    "sessionKey": "pi:exact-cref-match",
+                    "agent": "pi",
+                    "workdir": str(ws),
+                    "clientRef": ref2,
+                    "preview": "exact structured clientRef",
+                },
+            ]
+        })
+        p_rec_ok = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile", "--force-reconcile", "--fp", fp,
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_rec_ok.returncode, 0, msg=p_rec_ok.stderr)
+        rec_ok = json.loads(p_rec_ok.stdout)
+        self.assertEqual(rec_ok["pending_results"][0]["outcome"], "reconciled_success")
+        self.assertEqual(rec_ok["pending_results"][0]["sessionKey"], "pi:exact-cref-match")
+
+    def test_adv_4_reconcile_corrupt_ledger_fails_closed_preserves_locks(self) -> None:
+        ws = self.make_workspace(card_id="TADV6")
+        state_path = self.state_dir / "adv4_corrupt_state.json"
+        lock_dir = self.state_dir / "adv4_corrupt_locks"
+
+        out = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws), "--card", "TADV6",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        lock_file = Path(out["lock_file"])
+        self.assertTrue(lock_file.is_file())
+
+        # Corrupt ledger JSON -> --reconcile MUST fail-closed (rc!=0, ok=False) and NEVER delete lock!
+        state_path.write_text("{corrupt-json-not-closed", encoding="utf-8")
+        p_corrupt = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertNotEqual(p_corrupt.returncode, 0)
+        corrupt_out = json.loads(p_corrupt.stdout)
+        self.assertFalse(corrupt_out["ok"])
+        self.assertTrue(lock_file.is_file(), msg="Corrupt ledger reconcile MUST NOT delete review lock!")
+
+        # Invalid schema (triggered is list instead of dict) -> also fail-closed and preserve lock!
+        state_path.write_text(json.dumps({"triggered": []}), encoding="utf-8")
+        p_schema = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertNotEqual(p_schema.returncode, 0)
+        schema_out = json.loads(p_schema.stdout)
+        self.assertFalse(schema_out["ok"])
+        self.assertTrue(lock_file.is_file(), msg="Invalid schema reconcile MUST NOT delete review lock!")
+
+    def test_adv_5_void_idempotent_clears_leftover_lock(self) -> None:
+        ws = self.make_workspace(card_id="TADV7")
+        state_path = self.state_dir / "adv5_void_state.json"
+        lock_dir = self.state_dir / "adv5_void_locks"
+
+        out = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws), "--card", "TADV7",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        fp = out["fp"]
+        lock_file = Path(out["lock_file"])
+
+        p_v1 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--void", fp, "--reason", "first void",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_v1.returncode, 0, msg=p_v1.stderr)
+        self.assertFalse(lock_file.exists())
+
+        # Simulate crash window leaving a leftover lock file for an already-voided fp
+        lock_file.write_text(
+            json.dumps({"kind": "review", "fp": fp, "pid": 999999, "detached_hold": True}),
+            encoding="utf-8",
+        )
+        self.assertTrue(lock_file.is_file())
+
+        p_v2 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--void", fp, "--reason", "idempotent void cleanup",
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_v2.returncode, 0, msg=p_v2.stderr)
+        v2_out = json.loads(p_v2.stdout)
+        self.assertTrue(v2_out["ok"])
+        self.assertEqual(v2_out["action"], "ALREADY_VOIDED")
+        self.assertTrue(v2_out["lock_removed"])
+        self.assertIn(lock_file.name, v2_out["removed_locks"])
+        self.assertFalse(lock_file.exists())
+
+    def test_adv_6_mock_cli_utf8_stdin_without_pythonutf8_env(self) -> None:
+        ws = self.make_workspace(card_id="TADV8")
+        state_path = self.state_dir / "adv6_utf8_state.json"
+        env = os.environ.copy()
+        env.pop("PYTHONUTF8", None)
+        env.pop("PYTHONIOENCODING", None)
+        env["MOCK_BEHAVIOR_FILE"] = str(self.behavior_file)
+        env["MOCK_LOG_FILE"] = str(self.log_file)
+
+        p = subprocess.run(
+            [
+                sys.executable, str(TRIGGER_SCRIPT),
+                "--workspace", str(ws), "--card", "TADV8",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        self.assertEqual(p.returncode, 0, msg=f"UTF-8 stdin failed without PYTHONUTF8: {p.stderr}\n{p.stdout}")
+        res = json.loads(p.stdout)
+        self.assertEqual(res["delivery_mode"], "chat")
+        calls = self.read_mock_calls()
+        self.assertTrue(any("跨家族独立复核" in c.get("stdin", "") for c in calls))
 
 
 class TestDispatchExecutor(MirasimToolsTestBase):
