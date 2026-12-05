@@ -4462,6 +4462,7 @@ def main(argv: list[str] | None = None) -> int:
     test_053_multifamily_parsing_and_a017_precision()
     test_053_member_snapshot_superset_and_upgrade_isolation()
     test_053_r2_a017_hard_block_and_negation_matrix()
+    test_053_r3_a017_clause_polarity_adversarial()
 
     check(not (ASSETS_DIR / "__pycache__").exists(), "assets/__pycache__ must not exist at end of test suite")
     print("All skill self-tests passed.")
@@ -4940,6 +4941,148 @@ def test_053_r2_a017_hard_block_and_negation_matrix() -> None:
         )
         rc, out = run(line)
         check(rc == 1 and "[A017] ❌" in out and "UNKNOWN" in out, f"hard UNKNOWN alongside historical empty family must fail rc==1:\n{out}")
+
+
+def test_053_r3_a017_clause_polarity_adversarial() -> None:
+    """0.5.3 r3: Clause-level polarity for A017 closing inserted-adverb negations, prohibition operators, positive predicates, and slash/mixed clauses."""
+    # 1. Extended Cartesian matrix with prohibition operators + arbitrary inserted adverbs -> 0 false positives
+    neg_ops = (
+        "无需", "无须", "无需要", "不需", "不需要", "不须", "不必", "不用", "不要求", "不强制",
+        "免于", "免除", "免去", "免", "非", "非强制", "非必须",
+        "严禁", "禁止", "不得", "不要", "切勿", "请勿", "勿", "别",
+        "建议", "可选", "推荐",
+    )
+    adverbs = ("", "另行", "再次", "再", "也", "亦", "额外", "先", "必须", "须", "须进行", "开展")
+    targets = ("跨家族", "跨模型家族", "异家族", "不同模型家族", "跨家族复核", "跨模型家族独立复核", "独立复核")
+    for op in neg_ops:
+        for adv in adverbs:
+            for tgt in targets:
+                phrase = f"格式整理（{op}{adv}{tgt}）"
+                card_txt = f"# T1 极性矩阵\n> 依赖：无\n> 产物类型：{phrase}\n\n## 进度回写\n- 状态：✅已收口\n"
+                hdr = hl_mod.parse_card_header(card_txt, "T1_极性矩阵")
+                in_scope, need_cross, _ = checker_mod.classify_card_a017(card_txt, hdr)
+                check(
+                    not in_scope and not need_cross,
+                    f"clause polarity must negate {phrase!r}, got ({in_scope}, {need_cross})",
+                )
+
+    # 2. Targeted adversarial negative / slash / enumeration / trailing-neg cases -> (False, False)
+    adv_neg_cases = (
+        "格式整理（无需另行跨家族复核）",
+        "格式整理（无需再次另行安排跨模型家族独立复核）",
+        "格式整理（严禁跨家族复核）",
+        "格式整理（禁止跨家族复核）",
+        "格式整理（不得跨家族复核）",
+        "格式整理（勿跨家族复核）",
+        "格式整理（别跨家族复核）",
+        "格式整理（建议必须独立复核）",
+        "格式整理（建议须进行独立复核）",
+        "格式整理（无需跨家族/独立复核）",
+        "格式整理（无需独立复核、跨家族复核）",
+        "格式整理（严禁跨家族、异家族复核）",
+        "格式整理（无需【跨家族】复核）",
+        "格式整理（跨家族复核（可选））",
+        "格式整理（跨家族复核：无需）",
+    )
+    for phrase in adv_neg_cases:
+        card_txt = f"# T1 对抗负向\n> 依赖：无\n> 产物类型：{phrase}\n\n## 进度回写\n- 状态：✅已收口\n"
+        hdr = hl_mod.parse_card_header(card_txt, "T1_对抗负向")
+        got = checker_mod.classify_card_a017(card_txt, hdr)[:2]
+        check(got == (False, False), f"adversarial negated case must be (False, False): {phrase!r} -> {got}")
+
+    # 3. Positive explicit independent review with natural mandatory predicates + slash & non-negation homographs
+    adv_pos_cases = (
+        ("自定义报告（须进行独立复核）", True, False),
+        ("自定义报告（须开展独立复核）", True, False),
+        ("自定义报告（须实施独立复核）", True, False),
+        ("自定义报告（须做独立复核）", True, False),
+        ("自定义报告（须经独立复核）", True, False),
+        ("自定义报告（须要独立复核）", True, False),
+        ("自定义报告（必须进行独立复核）", True, False),
+        ("自定义报告（需要独立复核）", True, False),
+        ("自定义报告（需要开展独立复核）", True, False),
+        ("自定义报告（必须跨家族/独立复核）", True, True),
+        ("自定义报告（须进行跨家族/独立复核）", True, True),
+        ("自定义报告（须/必须独立复核）", True, False),
+        ("自定义报告（为避免口径偏差须进行独立复核）", True, False),
+        ("自定义报告（特别要求必须开展独立复核）", True, False),
+        ("自定义报告（识别异常后须跨家族复核）", True, True),
+        ("自定义报告（非常关键必须跨家族复核）", True, True),
+    )
+    for phrase, exp_scope, exp_cross in adv_pos_cases:
+        card_txt = f"# T1 对抗正向\n> 依赖：无\n> 产物类型：{phrase}\n\n## 进度回写\n- 状态：✅已收口\n"
+        hdr = hl_mod.parse_card_header(card_txt, "T1_对抗正向")
+        got = checker_mod.classify_card_a017(card_txt, hdr)[:2]
+        check(got == (exp_scope, exp_cross), f"adversarial positive case mismatch for {phrase!r}: got {got}, expected {(exp_scope, exp_cross)}")
+
+    # 4. Positive + negative coexisting in the same sentence/line
+    coexist_cases = (
+        ("格式整理（无需另行跨家族复核，须进行独立复核）", True, False),
+        ("格式整理（严禁跨家族复核；须开展独立复核）", True, False),
+        ("格式整理（不得跨家族复核，但须要独立复核）", True, False),
+        ("格式整理（无需跨家族但须进行独立复核）", True, False),
+        ("自定义报告（必须独立复核且无需跨家族）", True, False),
+        ("自定义报告（须进行独立复核，禁止跨家族复核）", True, False),
+        ("自定义报告（非头条数字、须跨模型家族独立复核）", True, True),
+        ("自定义报告（无需跨家族、须独立复核）", True, False),
+    )
+    for phrase, exp_scope, exp_cross in coexist_cases:
+        card_txt = f"# T1 正负共存\n> 依赖：无\n> 产物类型：{phrase}\n\n## 进度回写\n- 状态：✅已收口\n"
+        hdr = hl_mod.parse_card_header(card_txt, "T1_正负共存")
+        got = checker_mod.classify_card_a017(card_txt, hdr)[:2]
+        check(got == (exp_scope, exp_cross), f"coexisting polarity mismatch for {phrase!r}: got {got}, expected {(exp_scope, exp_cross)}")
+
+    # 5. End-to-end subprocess checks
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+
+        # 5a. Same-family executor & reviewer on negated/prohibited cards -> rc==0, A017 PASS
+        for phrase in (
+            "格式整理（无需另行跨家族复核）",
+            "格式整理（严禁跨家族复核）",
+            "格式整理（禁止跨家族复核）",
+            "格式整理（不得跨家族复核）",
+        ):
+            write(
+                c1,
+                f"# T1 同家族对抗\n> 依赖：无\n> 产物类型：{phrase}\n\n"
+                "## 进度回写\n- 状态：✅已收口\n"
+                "- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n",
+            )
+            rc, out = run(line)
+            check(rc == 0 and "[A017] ✅" in out, f"end-to-end same-family {phrase!r} must pass rc==0:\n{out}")
+
+        # 5b. Positive independent review predicates: empty reviewer -> WARN (rc==0); UNKNOWN reviewer -> FAIL (rc==1)
+        for phrase in (
+            "自定义报告（须进行独立复核）",
+            "自定义报告（须开展独立复核）",
+            "自定义报告（须要独立复核）",
+        ):
+            write(
+                c1,
+                f"# T1 正向空复核\n> 依赖：无\n> 产物类型：{phrase}\n\n"
+                "## 进度回写\n- 状态：✅已收口\n"
+                "- 执行方：家族：【Google】\n- 复核方：家族：【】\n",
+            )
+            rc_w, out_w = run(line)
+            check(
+                rc_w == 0 and "[A017] ⚠️" in out_w and "复核方家族为空" in out_w,
+                f"end-to-end empty reviewer on {phrase!r} must warn A017 (rc==0):\n{out_w}",
+            )
+
+            write(
+                c1,
+                f"# T1 正向未知复核\n> 依赖：无\n> 产物类型：{phrase}\n\n"
+                "## 进度回写\n- 状态：✅已收口\n"
+                "- 执行方：家族：【Google】\n- 复核方：家族：【UNKNOWN】\n",
+            )
+            rc_f, out_f = run(line)
+            check(
+                rc_f == 1 and "[A017] ❌" in out_f and "UNKNOWN" in out_f,
+                f"end-to-end UNKNOWN reviewer on {phrase!r} must hard-block A017 (rc==1):\n{out_f}",
+            )
 
 
 if __name__ == "__main__":

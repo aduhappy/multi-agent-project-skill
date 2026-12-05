@@ -88,53 +88,104 @@ SKIP_REVIEW_DIRS = {"决策记录", "原始资料", "_作废", "归档"}
 
 A017_INDEP_ENUM: frozenset[str] = frozenset({"分析建模", "参数选定"})
 A017_CROSS_ENUM: frozenset[str] = frozenset({"头条数字", "论文结论"})
-_A017_NEG_OR_ADV_PREFIX = (
+_A017_INLINE_ADV_PAREN_RE = re.compile(
+    r"[（(][ \t\u3000]*(可选|建议|推荐|非强制性?|非必须|视情况)[ \t\u3000]*[）)]"
+)
+_A017_TARGET_BRACKET_RE = re.compile(
+    r"[【\[「『“\"‘']((?:跨模型家族|跨家族|异家族|不同模型家族|独立[ \t\u3000]*复核))[】\]」』”\"’']"
+)
+_A017_CLAUSE_SPLIT_RE = re.compile(
+    r"[，,。；;！!？?\n（）()【】\[\]｜|]+|(?<!非)(?:但是|但|然而|不过|而是)|且(?=(?:须|必须|须要|需要))"
+)
+_A017_NEG_OPERATOR_RE = re.compile(
     r"(?:"
     r"无须|无需|无需要"
-    r"|不需要|不需|不须|不必|不用|不要求|不强制|不做|不走|不进行|不采用"
+    r"|不需要|不需|不须|不必|不用|不要求|不强制|不做|不走|不进行|不采用|不要|不(?=跨|异|独立)"
     r"|未要求|未强制"
-    r"|免于|免做|免除|免"
+    r"|免于|免做|免除|免去|(?<![避难未不幸任罢])免(?![费疫])"
     r"|可不做|可不|可免"
-    r"|非强制性|非强制|非必须|非"
+    r"|非强制性|非强制|非必须|(?<![是无])非(?![常法但议难凡洲遗])"
+    r"|严禁|禁止|不得|切勿|请勿|勿|(?<![特分识区类级判甄鉴辨告个性国派组差有无离临送道错])别(?![人的处样称名致出])"
     r"|建议|可选|推荐"
     r")"
 )
-_A017_NEG_BRIDGE = (
+_A017_TRAILING_NEG_RE = re.compile(
+    r"^[ \t\u3000]*(?:的)?[ \t\u3000]*(?:独立)?[ \t\u3000]*(?:复核)?[ \t\u3000]*"
     r"(?:"
-    r"(?:再|也|亦|都|均|一概|一律|先|优先|尽量|强制|要求|必须|须|需|应|要|由|以|用|走|做|进行|采用|使用|实行|执行|安排|启动|开展|找|派|请|委派)"
-    r"|[（(](?:可选|建议|推荐|非强制|视情况)[）)]"
-    r"|[ \t\u3000]"
-    r")*"
+    r"[:：][ \t\u3000]*(?:无|否|无需|无须|不需要|不需|不必|不用|不要求|不强制|非必须|非强制性?|可选|建议|推荐|免除|免于|禁止|严禁|不得)"
+    r"|(?:无需|无须|不需要|不需|不必|不用|不要求|不强制|非必须|非强制性?|免除|免于|可选(?!用|择|取))[ \t\u3000]*$"
+    r")"
 )
-_A017_TARGET_UNIT = (
-    r"(?:[“”‘’\"'「」『』【】\[\]]*"
-    r"(?:(?:跨模型家族|跨家族|异家族|不同模型家族)(?:[“”‘’\"'「」『』【】\[\]]*[ \t\u3000]*(?:的)?[ \t\u3000]*独立)?(?:[“”‘’\"'「」『』【】\[\]]*[ \t\u3000]*复核)?"
-    r"|独立[ \t\u3000]*复核)"
-    r"[“”‘’\"'「」『』【】\[\]]*)"
+_A017_CROSS_TARGET_RE = re.compile(r"(?:跨模型家族|跨家族|异家族|不同模型家族)")
+_A017_INDEP_TARGET_RE = re.compile(r"独立[ \t\u3000]*复核")
+_A017_ANY_TARGET_RE = re.compile(r"(?:跨模型家族|跨家族|异家族|不同模型家族|独立[ \t\u3000]*复核)")
+_A017_POS_MODAL_HEAD_RE = re.compile(r"^[ \t\u3000]*(?:须|必须|须要|需要)")
+_A017_POS_INDEP_RE = re.compile(
+    r"(?:须|必须|须要|需要)[ \t\u3000]*(?:[\u4e00-\u9fff/／]{0,4}[ \t\u3000]*)?独立[ \t\u3000]*复核$"
 )
-_A017_NEG_OR_ADV_SPAN_RE = re.compile(
-    rf"{_A017_NEG_OR_ADV_PREFIX}(?:[ \t\u3000]*[:：])?{_A017_NEG_BRIDGE}{_A017_TARGET_UNIT}"
-    rf"(?:[ \t\u3000]*(?:或|及|与|和|/|／|、)[ \t\u3000]*{_A017_NEG_BRIDGE}{_A017_TARGET_UNIT})*"
-)
-_A017_EXPLICIT_CROSS_RE = re.compile(r"(?:跨模型家族|跨家族|异家族|不同模型家族)")
-_A017_EXPLICIT_INDEP_RE = re.compile(r"(?:须|必须)独立复核")
 
 
-def _strip_a017_negated_and_advisory_phrases(text: str) -> str:
-    """Strip negated, exempted, or non-mandatory advisory review clauses before positive A017 matching."""
-    return _A017_NEG_OR_ADV_SPAN_RE.sub(" ", text)
+def _split_a017_clauses(text: str) -> list[str]:
+    """Split declaration text into local clauses while preserving inline advisory modifiers and coordinated negations."""
+    normalized = _A017_TARGET_BRACKET_RE.sub(r"\1", text)
+    normalized = _A017_INLINE_ADV_PAREN_RE.sub(r" \1 ", normalized)
+    clauses: list[str] = []
+    for raw in _A017_CLAUSE_SPLIT_RE.split(normalized):
+        raw = raw.strip()
+        if not raw:
+            continue
+        if "、" not in raw:
+            clauses.append(raw)
+            continue
+        subparts = [p.strip() for p in raw.split("、") if p.strip()]
+        merged: list[str] = []
+        for part in subparts:
+            if (
+                merged
+                and _A017_NEG_OPERATOR_RE.search(merged[-1])
+                and _A017_ANY_TARGET_RE.search(merged[-1])
+                and not _A017_POS_MODAL_HEAD_RE.match(part)
+            ):
+                merged[-1] = f"{merged[-1]}、{part}"
+            else:
+                merged.append(part)
+        clauses.extend(merged)
+    return clauses
+
+
+def _eval_a017_clause_polarity(text: str) -> tuple[bool, bool]:
+    """Evaluate clause-level polarity of explicit A017 cross-family / independent-review declarations."""
+    explicit_cross = False
+    explicit_indep = False
+    for clause in _split_a017_clauses(text):
+        for m in _A017_CROSS_TARGET_RE.finditer(clause):
+            if _A017_NEG_OPERATOR_RE.search(clause[: m.start()]):
+                continue
+            if _A017_TRAILING_NEG_RE.search(clause[m.end() :]):
+                continue
+            explicit_cross = True
+            break
+        for m in _A017_INDEP_TARGET_RE.finditer(clause):
+            if _A017_NEG_OPERATOR_RE.search(clause[: m.start()]):
+                continue
+            if _A017_TRAILING_NEG_RE.search(clause[m.end() :]):
+                continue
+            if _A017_POS_INDEP_RE.search(clause[: m.end()]):
+                explicit_indep = True
+                break
+        if explicit_cross:
+            break
+    return explicit_cross, explicit_indep
 
 
 def classify_card_a017(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool, bool, str]:
     """Classify a closed card for A017: return (in_scope, need_cross_family, label).
     Only inspects card header, post-progress blockquote metadata, and 🔒 rule sections (never prompt sections),
-    strips negated/advisory clauses before positive matching, so legacy ordinary cards and negated/advisory wording
-    suffer zero false positives."""
+    and evaluates clause-level polarity so negated/exempted/prohibited/advisory wording suffers zero false positives
+    while natural mandatory predicates for independent review are reliably detected."""
     art = (hdr.artifact_type or "").strip()
     doc = hl.parse_markdown(text, strip_comments=True)
     decl_parts: list[str] = []
-    if art:
-        decl_parts.append(art)
 
     # 1. Card header blocks before first H2
     for b in doc.blocks:
@@ -165,9 +216,10 @@ def classify_card_a017(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool, bool, s
         if in_locked_sec and b.kind not in ("fenced_code", "indented_code", "html_comment"):
             decl_parts.append(b.visible_text(include_code=True))
 
-    decl_text = _strip_a017_negated_and_advisory_phrases("\n".join(decl_parts))
-    explicit_cross = bool(_A017_EXPLICIT_CROSS_RE.search(decl_text))
-    explicit_indep = bool(_A017_EXPLICIT_INDEP_RE.search(decl_text))
+    joined_decl = "\n".join(decl_parts)
+    if art and art not in joined_decl:
+        joined_decl = f"{art}\n{joined_decl}" if joined_decl else art
+    explicit_cross, explicit_indep = _eval_a017_clause_polarity(joined_decl)
 
     if art in A017_CROSS_ENUM:
         return True, True, art
