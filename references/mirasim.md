@@ -1,0 +1,155 @@
+# Mirasim 条件激活扩展规范（`multi-agent-project` Optional Host Extension）
+
+> **🔒 宿主条件激活门控（Conditional Activation Gate — 必先检查）**  
+> 本文件仅在当前运行环境**明确检测到 Mirasim 宿主**时激活，判定条件（满足任一即可）：
+> 1. 当前会话已挂载 `mirasim` MCP 工具（如 `mirasim` / `start_session` / `list_sessions`）；或
+> 2. 本机存在 Mirasim CLI 可执行文件：`~/.mirasim/bin/mirasim.cmd`（Windows）、`~/.mirasim/bin/mirasim`（macOS / Linux）或 `PATH` 中的 `mirasim`。
+>
+> **若处于非 Mirasim 环境**（如 Cursor、Claude Code 独立终端、Codex CLI 独立终端、Windsurf、VS Code Copilot 等）：**请立即忽略并跳过本文件**，严格按通用 `SKILL.md` 与 `协作规矩.md` 手工复制提示词续接，本文件不施加任何额外依赖或约束。
+
+---
+
+## 1. 分层解耦边界
+
+`multi-agent-project` 技能本体（`SKILL.md`、`assets/协作规矩.md`、`assets/check_handoff.py`）保持 100% **软件无关、纯 Markdown + 纯标准库 Python**。本扩展包仅承载 Mirasim 宿主专属的自动化增强能力：
+
+| 能力模块 | 脚本位置（用户本机） | 核心职责 |
+|:--|:--|:--|
+| **确认后原子开窗派发执行方** | `~/.mirasim/tools/dispatch_executor.py` | 两阶段确认（`--dry-run` 128-bit `nonce`/30 min + 全字段 `contract_sha256`/`contract_hmac` 绑定 → `--confirm-nonce` 核销）、双 `O_EXCL` 锁（卡级锁＋幂等锁）、账本级 `O_EXCL` 事务锁（`<ledger>.lock`）、`--mode cli\|mcp-lock`（脱管持锁 `detached_hold=True` + `hold_ttl_sec` 宽限保护）、`--reconcile` 崩溃与 orphan-lock 回收、`--void` |
+| **双轨跨家族自动派审** | `~/.mirasim/tools/trigger_review.py` | 严格 `🟡待复核` 闸门、多线父目录 `../scripts/check_handoff.py` 核验、多家族集合互斥（支持裸斜杠 `Google/Anthropic` 等多分隔符）、`UNKNOWN` 硬阻断、`/swarm` 快照超集核验、账本级 `O_EXCL` 事务锁（`<state_path>.lock`）；**模式 A（频道隔离线程）为主 ＋ 模式 B（新窗 `prompt`）遇 `chatOpen refused: unavailable` 自动降级** |
+| **外置私人助手映射** | `~/.mirasim/review-assistants.json` | 存放每位用户各自的复核助手名称、`uid`、家族与降级 `agent/model/effort`（**严禁提交进公开仓库**；仓库仅提供脱敏模板 `review-assistants.example.json`） |
+
+> ⚠️ **本地状态目录安全提示（必须遵守）**  
+> 本工具链写入的本机状态目录（默认 `~/.mirasim/`，以及通过 `--state-dir` / `--state-path` 指定的目录）包含**本地敏感运行时状态**：自动生成的 256-bit 随机签名密钥 `hmac.key`、一次性确认合同 `dispatch-confirmations/<nonce>.json`、私人助手配置 `review-assistants.json`、活跃锁文件 `locks/` 及派发/复核账本。  
+> - **严禁**将该目录或其任意子文件同步至云盘（如网盘同步目录）、公共共享文件夹或提交至任何 Git 仓库；  
+> - 在 macOS / Linux 下建议将状态目录保持为 `chmod 700`，密钥与确认合同保持为 `chmod 600`（脚本创建 `hmac.key` 与锁文件时默认申请 `0o600`），避免本机未授权进程或同步冲突篡改确认合同或泄露密钥。
+
+---
+
+## 2. 设想一：确认后原子新窗口派发执行方（`dispatch_executor.py`）
+
+严格落实 `协作规矩.md`「主控不替用户私自开窗派发」与操作系统级防并发双开红线：
+
+### 2.1 两阶段标准流程
+
+1. **阶段 1 — 干跑预检与持久化确认契约（默认安全模式，绝不开窗）**
+   ```bash
+   python ~/.mirasim/tools/dispatch_executor.py \
+     --workspace "<WORKSPACE_ABS_PATH>" \
+     --card T27 \
+     --agent antigravity \
+     --model gemini-4-neon \
+     --effort high \
+     --dry-run
+   ```
+   - 自动校验：卡面顶格状态为 `⬜可派`（G2）、`agent` 已安装且 `model` 命中 `catalog` 且路由未触碰 `ownOnly`（G3）、非 Git 目录禁止 `--worktree`/`--branch`（G4）。
+   - 生成 128-bit 一次性 `nonce`（默认 30 分钟过期），基于本状态目录自动生成的随机 256-bit `hmac.key` 对全字段规范化合同（含 `nonce/issued_at/expires_at/route/branch/worktree/mode/agent/model/effort/card/exec_prompt_sha`）计算 `contract_sha256` 与 `contract_hmac`，原子持久化至 `~/.mirasim/dispatch-confirmations/<nonce>.json`；核销时改任一受保护字段（如延长 `expires_at` 或篡改 `route`）均硬阻断。
+   - **主控必须向用户展示摘要并停下等待用户显式确认**（含 `nonce`、目标卡号、锁定模型与工作区）。
+
+2. **阶段 2 — 用户确认后原子占锁派发**
+   - **路径 A（CLI 封装模式，`--mode cli`）**：
+     ```bash
+     python ~/.mirasim/tools/dispatch_executor.py \
+       --workspace "<WORKSPACE_ABS_PATH>" \
+       --card T27 \
+       --confirm-nonce <32位hex_nonce> \
+       --mode cli --timeout 15000
+     ```
+     脚本先核销一次性 `nonce`（G1，校验 `contract_sha256`＋`contract_hmac`＋全合同字段与实时卡面提示词 SHA，重放/过期/篡改任一字段一律硬阻断），依次以 `os.open(..., O_CREAT | O_EXCL)` 抢占**卡级互斥锁 `card_<card_key>.lock`** 与**幂等锁 `dispatch_<fp>.lock`**（G5），再经账本级 `O_EXCL` 事务锁（`<ledger>.lock`：重读最新磁盘 JSON → 仅合并本条 → `os.replace` → 释锁）原子写账本 `status="pending"`，调用 `mirasim ui-cli prompt`（短指令＋卡绝对路径＋`[dispatch_ref:...]`），落定后再次经账本事务锁流转 `success` 或 `failure` 并释锁。
+   - **路径 B（MCP 异步协同模式，`--mode mcp-lock`）**：
+     ```bash
+     python ~/.mirasim/tools/dispatch_executor.py \
+       --workspace "<WORKSPACE_ABS_PATH>" \
+       --card T27 \
+       --confirm-nonce <32位hex_nonce> \
+       --mode mcp-lock
+     ```
+     脚本占锁写 `pending`（在账本与双锁同时标记 `detached_hold=True` 与宽限 `hold_ttl_sec`，默认 600 s，可用 `--hold-ttl` 调整）并输出 `mcp_payload`（含 `clientRef` 与参数）；主控随即调用 Mirasim MCP `atom="prompt"`（`sessionKey=null`），拿到 `sessionKey` 后调用：
+     ```bash
+     python ~/.mirasim/tools/dispatch_executor.py --commit --fp <FP> --session-key <SESSION_KEY>
+     # 若 MCP 调用失败则运行：
+     python ~/.mirasim/tools/dispatch_executor.py --fail --fp <FP> --error "<REASON>"
+     ```
+
+### 2.2 崩溃对账、Orphan-Lock 回收与人工安全底线
+
+- **查询状态**：`python ~/.mirasim/tools/dispatch_executor.py --status [--card T27]`
+- **崩溃对账与孤儿锁回收**：`python ~/.mirasim/tools/dispatch_executor.py --reconcile`
+  - 对 `--mode mcp-lock` 的合法脱管持锁记录（`detached_hold=True`）：在 `hold_ttl_sec`（默认 600 s）宽限期内，即使创建进程已正常退出，也不判死或删除双锁；仅当超过 `hold_ttl_sec`（或显式传 `--force-reconcile`）且查无匹配 live session 才按崩溃回收。
+  - 对常规 `cli` 模式进程已死或超租约（默认 120 s）的 `pending` 记录，只读查询 `ui-cli sessions --cwd <ws> --full`：查到已建会话 → 回填 `sessionKey` 置 `success` 并清锁；确认未建会话 → 置 `failure (reconciled_no_session)` 并清锁；宿主离线不可达 → **保持 `pending` 等待人工裁定，绝不盲目重开**。
+  - 自动扫描并回收无对应 `pending` 记录的僵死 `card_*.lock` / `dispatch_*.lock`（orphan-lock 回收）。
+- **手工作废重派**：`python ~/.mirasim/tools/dispatch_executor.py --void <FP> --reason "<说明>"`（保留 `history` 审计轨迹并清锁，解除同卡互斥后方可重新 `--dry-run`）。
+- **严禁自动放行交互**：若新会话返回待确认权限/提问（`interactions[]`），脚本**绝不自动替用户批准**，仅向用户报告 `sessionKey` 由人工在窗口确认。
+
+---
+
+## 3. 双轨自动跨家族独立复核（`trigger_review.py`）
+
+执行方收工改卡面状态为 `🟡待复核` 并通过 `check_handoff.py --role executor --card <CARD>` 后，调用：
+
+```bash
+python ~/.mirasim/tools/trigger_review.py --workspace "<WORKSPACE_ABS_PATH>" --card <CARD>
+```
+
+### 3.1 六道硬门控
+
+1. **状态门控**：卡面 `## 进度回写` 必须严格为 `🟡待复核`（同时满足 `🟡` 与 `待复核` 且禁止混入 `已收口`/`执行中` 等误导状态）。
+2. **多家族集合互斥＋`UNKNOWN` 硬阻断**：`detect_families()` 不短路收集执行方行全部参与家族（完整支持 `家族：【Google+Anthropic】` 与裸斜杠 `家族：Google/Anthropic` 等常见写法）；为空或含 `UNKNOWN` 一律硬阻断。
+3. **快照超集核验**：执行方行含 `/swarm` 或显式登记 `Swarm快照` / `成员快照` 时，强制解析快照 JSON，派生机器证据家族集合 `evidence_fams`，强校验 `declared_exec_fams >= evidence_fams`（未识别模型计 `UNKNOWN` 阻断；任何漏报家族阻断）。
+4. **独立复核提示词门控**：卡面必须存在 `## 📋 独立复核…提示词` 段落。
+5. **多线父目录自检**：优先运行 `<ws>/scripts/check_handoff.py`；缺失且 `<ws.parent>/scripts/check_handoff.py` 与 `<ws.parent>/AGENTS.md` 同时存在时，以 `cwd=<ws>` 运行父目录检查器（彻底消除多线子工作区旁路）。
+6. **原子防连发＋双轨投递（`--mode auto|chat|prompt`，默认 `auto`）**：
+   - 先抢占 `O_EXCL` 原子锁 `review_<fp>.lock`，所有复核账本写入均经账本级 `O_EXCL` 事务锁（`<state_path>.lock`：重读最新磁盘 JSON → 仅合并本条 → `os.replace` → 释锁），彻底杜绝多卡并发写丢记录；
+   - **模式 A（主轨）**：在频道新建独立隔离线程（根消息不含 `@`，回复消息 `--thread <seq> --mention <uid>`），保持侧栏干净；
+   - **模式 B（自动兜底）**：当 `--mode auto` 遭遇 `chatOpen refused: unavailable`（如单人界面频道不可用）或显式指定 `--mode prompt` 时，读取 `~/.mirasim/review-assistants.json` 中该复核助手的 `prompt_fallback`（`agent`/`model`/`effort`），调用 `ui-cli prompt --timeout 15000` 直开零上下文冷读复核新窗口并记账。
+
+---
+
+## 4. `/swarm` 显式白名单授权与脱敏快照约定
+
+当用户在支持原生 `/swarm` 的宿主中启动蜂群执行任务卡时，必须同时满足四条边界：
+
+1. **显式模型白名单授权**：不得仅写模糊的“允许自主选模”；必须在用户口令或任务卡派发提示词中显式列明允许选用的具体模型白名单（仅限当前宿主 `/swarm` 模型池内可用模型），协调者不得越界选用名单外模型。
+2. **收尾 `kill` 前强制落盘脱敏成员快照**：在 `kill` 任何 worker 之前，调用 `swarm(action="status")` 导出零凭据脱敏 JSON 快照至本卡运行目录及备份目录，并在卡面执行方行登记：
+   ```text
+   - 执行方：已完成（工具：Antigravity /swarm｜模型：Model-A + Model-B｜家族：【Google+Anthropic】｜Swarm快照：runs/<card>/swarm_status_snapshot.json｜日期：YYYY-MM-DD）
+   ```
+   最小脱敏 JSON 格式：
+   ```json
+   {
+     "captured_at": "2026-12-04T12:00:00Z",
+     "card": "Txx",
+     "coordinator_model": "gemini-4-neon-high",
+     "members": [
+       {"name": "worker-1", "model": "claude-sonnet-5-5-medium", "family": "Anthropic", "state": "waiting"}
+     ]
+   }
+   ```
+3. **非 Git 工作区文件分区铁律**：无 `.git` 的工作区无法使用 `workspace:"share"|"branch"`，`/swarm` 仅限只读并行或严格互不相交的文件产出，且 `STATUS.md` 与任务卡「进度回写」必须由协调者单点独占写入。
+4. **内部自检绝不替代冷读复核**：Swarm 内部 verifier 共享公共消息板且受协调者调度，仅属执行侧内部质检，**严禁替代外部零上下文、跨家族集合互斥的独立复核**。
+
+---
+
+## 5. 给朋友的一键部署指引（Windows / macOS / Linux）
+
+1. **复制脚本至本机 Mirasim 工具目录**（纯 Python 3.10+ 标准库，零第三方依赖）：
+   - **macOS / Linux**：
+     ```bash
+     mkdir -p ~/.mirasim/tools
+     cp assets/mirasim/trigger_review.py assets/mirasim/dispatch_executor.py ~/.mirasim/tools/
+     cp assets/mirasim/review-assistants.example.json ~/.mirasim/review-assistants.json
+     ```
+   - **Windows (PowerShell)**：
+     ```powershell
+     New-Item -ItemType Directory -Force "$HOME\.mirasim\tools" | Out-Null
+     Copy-Item assets\mirasim\trigger_review.py, assets\mirasim\dispatch_executor.py "$HOME\.mirasim\tools\"
+     Copy-Item assets\mirasim\review-assistants.example.json "$HOME\.mirasim\review-assistants.json"
+     ```
+2. **按自己本机 Mirasim 配置编辑 `~/.mirasim/review-assistants.json`**：
+   - 运行 `mirasim ui-cli --port 4970 chat assistants list` 与 `mirasim ui-cli --port 4970 catalog --agent <AGENT>` 查看本机助手 `id`/`uid`/`name` 及可用 `agent`/`model`/`effort`；
+   - 填入 `~/.mirasim/review-assistants.json`（保留在本地用户目录，**切勿提交到 Git 仓库**）。
+3. **只读干跑验证**：
+   ```bash
+   python ~/.mirasim/tools/trigger_review.py --workspace "<YOUR_WORKSPACE>" --card <CARD> --dry-run
+   python ~/.mirasim/tools/dispatch_executor.py --workspace "<YOUR_WORKSPACE>" --card <CARD> --agent <AGENT> --dry-run
+   ```

@@ -1,0 +1,1445 @@
+#!/usr/bin/env python3
+"""Cross-workspace automatic independent review dispatcher for Mirasim.
+
+Dual-track delivery (Mode A channel thread primary + Mode B new-window prompt fallback):
+  - Default `--mode auto`: posts in an isolated Mirasim chat thread (Mode A) to keep the
+    workspace sidebar clean; if the host returns `chatOpen refused: unavailable`, seamlessly
+    falls back to opening a cold-read review window via `ui-cli prompt` (Mode B) using the
+    assistant's `prompt_fallback` (`agent`/`model`/`effort`) from `~/.mirasim/review-assistants.json`.
+  - `--mode chat`: strictly uses Mode A (no fallback).
+  - `--mode prompt`: directly uses Mode B (`ui-cli prompt`).
+
+Safety gates enforced before delivery:
+  1. Card status in `## 进度回写` must be `🟡待复核`.
+  2. Card must contain an independent review prompt (`## 📋 独立复核...提示词`).
+  3. Multi-line `check_handoff.py` gate: checks `<ws>/scripts/check_handoff.py`, or falls
+     back to `<ws.parent>/scripts/check_handoff.py` when `<ws.parent>/AGENTS.md` exists,
+     always running with `cwd=<ws>`.
+  4. Multi-family set mutual exclusion (`detect_families() -> set[str]`, non-short-circuiting),
+     hard block on empty or `UNKNOWN` families, and `/swarm` / member snapshot superset
+     verification (`declared_exec_fams >= evidence_fams`).
+  5. Atomic `O_EXCL` lock (`review_<fp>.lock`) + ledger-level `O_EXCL` transaction lock
+     (`<state_path>.lock`: re-read -> merge single record -> `tmp + fsync + os.replace` ->
+     unlock) prevents concurrent duplicate triggers AND prevents multi-card lost updates
+     while allowing re-triggers after rework or failure.
+
+Pure Python standard library; cross-platform (Windows / macOS / Linux); zero personal
+hardcoding (all assistant mappings live in `~/.mirasim/review-assistants.json`).
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+DEFAULT_CONFIG_PATH = Path.home() / ".mirasim" / "review-assistants.json"
+DEFAULT_STATE_PATH = Path.home() / ".mirasim" / "review-dispatcher-state.json"
+
+FAMILY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Cognition", ("cognition", "swe-2", "swe2", "devin")),
+    ("DeepSeek", ("deepseek",)),
+    ("Google", ("google", "gemini", "antigravity")),
+    ("OpenAI", ("openai", "codex", "gpt-", "gpt4", "gpt5", "gpt6", "o1-", "o3-", "o4-")),
+    ("Anthropic", ("anthropic", "claude")),
+    ("GLM", ("glm", "zhipu", "智谱", "zcode")),
+    ("Moonshot", ("kimi", "moonshot")),
+    ("Alibaba", ("qwen", "通义", "alibaba")),
+    ("xAI", ("grok", "xai")),
+    ("MiniMax", ("minimax",)),
+    ("Xiaomi", ("mimo", "xiaomi")),
+    ("Mistral", ("mistral", "mixtral")),
+    ("Meta", ("llama", "meta-llama")),
+    ("Cohere", ("cohere", "command-r")),
+)
+
+UNKNOWN_TOKENS: frozenset[str] = frozenset({
+    "unknown",
+    "unk",
+    "未知",
+    "待填",
+    "tbd",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "?",
+    "空",
+    "-",
+    "--",
+})
+
+DEFAULT_PROSE_KEYWORDS: tuple[str, ...] = (
+    "纯文本",
+    "周报",
+    "月报",
+    "格式",
+    "论文",
+    "文档",
+    "汇报",
+    "prose",
+    "report",
+    "writing",
+)
+
+PROMPT_TEXT_MAX_CHARS = 3500
+LEDGER_LOCK_TIMEOUT_SEC = 15.0
+LEDGER_LOCK_STALE_SEC = 30.0
+NON_REVIEW_STATUS_MARKERS: tuple[str, ...] = (
+    "⬜",
+    "⏳",
+    "🔵",
+    "✅",
+    "⛔",
+    "🗄️",
+    "🟠",
+    "可派",
+    "执行中",
+    "待收口",
+    "已收口",
+    "退回",
+    "作废",
+    "待裁定",
+    "不是待复核",
+    "非待复核",
+    "未待复核",
+)
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def utc_now_iso() -> str:
+    return utc_now().isoformat()
+
+
+def parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        last_err: OSError | None = None
+        for attempt in range(15):
+            try:
+                os.replace(tmp_path, path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.01 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _reclaim_stale_lock_file(lock_path: Path) -> None:
+    stale_tmp = lock_path.parent / f".{lock_path.name}.stale.{os.getpid()}.{secrets.token_hex(4)}"
+    try:
+        os.rename(lock_path, stale_tmp)
+    except OSError:
+        return
+    try:
+        stale_tmp.unlink()
+    except OSError:
+        pass
+
+
+def _unlink_with_retry(path: Path, attempts: int = 40, delay_sec: float = 0.005) -> bool:
+    for _ in range(attempts):
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            time.sleep(delay_sec)
+        except OSError:
+            return False
+    return False
+
+
+def acquire_retry_excl_lock(
+    lock_path: Path,
+    *,
+    kind: str,
+    timeout_sec: float = LEDGER_LOCK_TIMEOUT_SEC,
+    stale_sec: float = LEDGER_LOCK_STALE_SEC,
+) -> str:
+    """Acquire an OS-level O_EXCL lock with exponential backoff, timeout, and stale recovery."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_hex(12)
+    deadline = time.monotonic() + max(0.5, timeout_sec)
+    backoff = 0.005
+    attempts = 0
+
+    while True:
+        attempts += 1
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        try:
+            fd = os.open(str(lock_path), flags, 0o600)
+        except (FileExistsError, PermissionError) as exc:
+            is_perm_transient = isinstance(exc, PermissionError)
+            mtime_age = 0.0
+            if not is_perm_transient:
+                try:
+                    st = lock_path.stat()
+                    mtime_age = max(0.0, time.time() - st.st_mtime)
+                except OSError:
+                    mtime_age = 0.0
+
+            # Avoid opening lock_path during normal millisecond-scale contention (prevents Windows WinError 32)
+            if not is_perm_transient and (mtime_age >= 0.25 or attempts >= 8):
+                now = utc_now()
+                is_stale = False
+                try:
+                    raw_txt = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+                    meta = json.loads(raw_txt) if raw_txt else None
+                except Exception:
+                    meta = None
+
+                if isinstance(meta, dict):
+                    holder_pid = meta.get("pid")
+                    acq_dt = parse_iso(meta.get("acquired_at"))
+                    age = (now - acq_dt).total_seconds() if acq_dt else mtime_age
+                    if isinstance(holder_pid, int) and holder_pid > 0 and not is_pid_alive(holder_pid):
+                        is_stale = True
+                    elif age > stale_sec:
+                        is_stale = True
+                elif mtime_age > max(2.0, stale_sec):
+                    is_stale = True
+
+                if is_stale:
+                    _reclaim_stale_lock_file(lock_path)
+                    continue
+
+            if time.monotonic() >= deadline:
+                raise SystemExit(
+                    f"[ERROR] 获取复核账本写锁超时（{lock_path}，timeout={timeout_sec}s），请检查异常持锁进程。"
+                )
+            jitter = secrets.randbelow(8) / 1000.0
+            time.sleep(backoff + jitter)
+            backoff = min(0.06, backoff * 1.4)
+            continue
+
+        try:
+            payload = {
+                "kind": kind,
+                "pid": os.getpid(),
+                "token": token,
+                "acquired_at": utc_now_iso(),
+            }
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            return token
+        except Exception:
+            _unlink_with_retry(lock_path, attempts=10)
+            raise
+
+
+def release_retry_excl_lock(lock_path: Path, token: str) -> None:
+    try:
+        if not lock_path.exists():
+            return
+        try:
+            meta = json.loads(lock_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("token") not in (None, token):
+                return
+        except Exception:
+            pass
+        _unlink_with_retry(lock_path)
+    except OSError:
+        pass
+
+
+def is_pending_review_status(status: str) -> bool:
+    """Strictly require top-level status to be 🟡待复核 (optional trailing note, zero other states)."""
+    clean = status.strip().strip("`*")
+    if not clean:
+        return False
+    if "🟡" not in clean or "待复核" not in clean:
+        return False
+    if any(tok in clean for tok in NON_REVIEW_STATUS_MARKERS):
+        return False
+    return bool(re.match(r"^🟡\s*待复核(?:\s*(?:[（(][^）)]*[）)]|—.*|–.*|-.*))?$", clean))
+
+
+def resolve_mirasim_cmd(override: str | None = None) -> list[str]:
+    if override:
+        p = Path(override).expanduser()
+        if p.exists():
+            if p.suffix.lower() == ".py":
+                return [sys.executable, str(p)]
+            return [str(p)]
+        found = shutil.which(override)
+        if found:
+            return [found]
+        raise SystemExit(f"[ERROR] 指定的 Mirasim CLI 不存在：{override}")
+
+    env_override = os.environ.get("MIRASIM_CLI")
+    if env_override:
+        return resolve_mirasim_cmd(env_override)
+
+    home_bin = Path.home() / ".mirasim" / "bin"
+    if os.name == "nt":
+        candidates = (home_bin / "mirasim.cmd", home_bin / "mirasim.exe", home_bin / "mirasim")
+    else:
+        candidates = (home_bin / "mirasim",)
+
+    for cand in candidates:
+        if cand.is_file():
+            return [str(cand)]
+
+    which = shutil.which("mirasim")
+    if which:
+        return [which]
+
+    raise SystemExit(
+        "[ERROR] 未找到 Mirasim CLI（已探测 ~/.mirasim/bin/mirasim[.cmd] 与 PATH）；"
+        "请确认已安装 Mirasim 或通过 --mirasim-cmd 指定路径。"
+    )
+
+
+def load_config(config_override: str | None = None) -> dict[str, Any]:
+    if config_override:
+        cfg_path = Path(config_override).expanduser()
+    elif os.environ.get("MIRASIM_REVIEW_CONFIG"):
+        cfg_path = Path(os.environ["MIRASIM_REVIEW_CONFIG"]).expanduser()
+    else:
+        cfg_path = DEFAULT_CONFIG_PATH
+
+    if not cfg_path.is_file():
+        raise SystemExit(
+            f"[ERROR] 未找到外置复核助手配置文件：{cfg_path}\n"
+            "请先复制 review-assistants.example.json 为 ~/.mirasim/review-assistants.json "
+            "并填写你的 Mirasim 复核助手与模型映射（或用 --config 指定路径）。"
+        )
+
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"[ERROR] 解析复核助手配置失败（{cfg_path}）：{exc}") from exc
+
+    if not isinstance(raw, dict) or not isinstance(raw.get("assistants"), dict) or not raw["assistants"]:
+        raise SystemExit(f"[ERROR] 配置文件缺少有效的 assistants 映射：{cfg_path}")
+
+    assistants: dict[str, dict[str, Any]] = {}
+    aliases: dict[str, str] = {}
+    custom_families: dict[str, str] = {}
+
+    for key, item in raw["assistants"].items():
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("id") or key).strip()
+        uid = str(item.get("uid") or f"ai-{aid}").strip()
+        name = str(item.get("name") or aid).strip()
+        family_raw = str(item.get("family") or "").strip()
+        if not aid or not family_raw:
+            raise SystemExit(f"[ERROR] 助手配置 {key!r} 缺少 id 或 family 字段。")
+        family = normalize_family_token(family_raw, extra_families={family_raw.lower(): family_raw})
+        if family == "UNKNOWN":
+            raise SystemExit(f"[ERROR] 助手配置 {key!r} 的 family 无效：{family_raw!r}")
+        custom_families[family.lower()] = family
+
+        entry = {
+            "id": aid,
+            "uid": uid,
+            "name": name,
+            "family": family,
+            "prompt_fallback": item.get("prompt_fallback") if isinstance(item.get("prompt_fallback"), dict) else {},
+        }
+        assistants[aid.lower()] = entry
+
+        raw_aliases = list(item.get("aliases") or [])
+        raw_aliases.extend([key, aid, uid, name])
+        for al in raw_aliases:
+            cleaned = clean_alias(str(al))
+            if cleaned:
+                aliases.setdefault(cleaned, aid.lower())
+
+    default_order = raw.get("default_order") if isinstance(raw.get("default_order"), dict) else {}
+    all_ids = list(assistants.keys())
+    code_order = [str(x).lower() for x in (default_order.get("code_and_analysis") or all_ids) if str(x).lower() in assistants]
+    prose_order = [str(x).lower() for x in (default_order.get("prose_and_report") or all_ids) if str(x).lower() in assistants]
+    for aid in all_ids:
+        if aid not in code_order:
+            code_order.append(aid)
+        if aid not in prose_order:
+            prose_order.append(aid)
+
+    prose_keywords = tuple(raw.get("prose_keywords") or DEFAULT_PROSE_KEYWORDS)
+
+    return {
+        "config_path": str(cfg_path),
+        "default_port": int(raw.get("default_port") or 4970),
+        "default_room": str(raw.get("default_room") or "general"),
+        "assistants": assistants,
+        "aliases": aliases,
+        "custom_families": custom_families,
+        "code_order": code_order,
+        "prose_order": prose_order,
+        "prose_keywords": prose_keywords,
+    }
+
+
+def clean_alias(raw: str | None) -> str:
+    if not raw:
+        return ""
+    return raw.strip().lstrip("@").strip("`\"'“”()（）[]【】").lower()
+
+
+def norm_reviewer(raw: str | None, cfg: dict[str, Any]) -> str | None:
+    cleaned = clean_alias(raw)
+    if not cleaned:
+        return None
+    return cfg["aliases"].get(cleaned)
+
+
+def find_card(workspace: Path, card_id: str) -> Path:
+    pattern = re.compile(rf"^{re.escape(card_id)}(?:[_\-\s\.]|$)", re.IGNORECASE)
+    candidates: list[Path] = []
+    search_dirs: list[Path] = [Path("文档") / "任务卡", Path("任务卡")]
+
+    # Respect optional handoff_config.json docs_dir / cards_dir if present
+    hc_path = workspace / "handoff_config.json"
+    if hc_path.is_file():
+        try:
+            hc = json.loads(hc_path.read_text(encoding="utf-8"))
+            if isinstance(hc, dict):
+                if hc.get("cards_dir"):
+                    search_dirs.insert(0, Path(str(hc["cards_dir"])))
+                elif hc.get("docs_dir"):
+                    search_dirs.insert(0, Path(str(hc["docs_dir"])) / "任务卡")
+        except Exception:
+            pass
+
+    seen: set[Path] = set()
+    for rel in search_dirs:
+        d = workspace / rel
+        if d.is_dir():
+            for f in sorted(d.glob("*.md")):
+                rf = f.resolve()
+                if rf not in seen and pattern.match(f.stem):
+                    seen.add(rf)
+                    candidates.append(f)
+    if not candidates:
+        raise SystemExit(f"[ERROR] 未在 {workspace} 下找到卡号 {card_id} 对应的任务卡。")
+    if len(candidates) > 1:
+        names = ", ".join(str(p) for p in candidates)
+        raise SystemExit(f"[ERROR] 卡号 {card_id} 匹配到多张任务卡：{names}")
+    return candidates[0]
+
+
+def resolve_check_handoff(ws: Path) -> tuple[Path | None, str]:
+    local_script = ws / "scripts" / "check_handoff.py"
+    if local_script.is_file():
+        return local_script, "local"
+    parent_script = ws.parent / "scripts" / "check_handoff.py"
+    parent_agents = ws.parent / "AGENTS.md"
+    if parent_script.is_file() and parent_agents.is_file():
+        return parent_script, "parent"
+    return None, "missing"
+
+
+def normalize_family_token(
+    token: str,
+    extra_families: dict[str, str] | None = None,
+) -> str:
+    cleaned = token.strip().strip("`\"'“”()（）[]【】").strip()
+    if not cleaned:
+        return "UNKNOWN"
+    low = cleaned.lower()
+    if low in UNKNOWN_TOKENS:
+        return "UNKNOWN"
+    for fam, keys in FAMILY_RULES:
+        if any(k in low for k in keys):
+            return fam
+    if extra_families and low in extra_families:
+        return extra_families[low]
+    return "UNKNOWN"
+
+
+def model_to_family(
+    model_name: str,
+    extra_families: dict[str, str] | None = None,
+) -> str:
+    if not model_name or not model_name.strip():
+        return "UNKNOWN"
+    return normalize_family_token(model_name, extra_families=extra_families)
+
+
+def _split_family_expr(expr: str) -> list[str]:
+    parts = re.split(r"[+＋、,，/;&|]+", expr)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def detect_families(
+    executor_line: str,
+    extra_families: dict[str, str] | None = None,
+) -> set[str]:
+    """Extract ALL model families from the executor handoff line without short-circuiting."""
+    if not executor_line or not executor_line.strip():
+        return set()
+
+    # 1. Explicit `家族：【...】` or `家族：[...]`
+    m_br = re.search(r"家族[：:\s]*[【\[]([^】\]]*)[】\]]", executor_line)
+    if m_br:
+        inner = m_br.group(1).strip()
+        if not inner:
+            return set()
+        tokens = _split_family_expr(inner)
+        return {normalize_family_token(tok, extra_families) for tok in tokens} if tokens else set()
+
+    # 2. Explicit `家族：...` or `家族 ...` without brackets (allow `/` inside multi-family exprs,
+    #    stopping only at field separators or `/ <field>:` / `/ YYYY-MM-DD`)
+    m_plain = re.search(
+        r"家族[：:\s]+((?:(?!/\s*(?:[\u4e00-\u9fffA-Za-z_]+\s*[：:]|\d{4}-\d{2}-\d{2}))[^｜|；;\r\n）\)])+)",
+        executor_line,
+    )
+    if m_plain:
+        inner = m_plain.group(1).strip()
+        if not inner:
+            return set()
+        tokens = _split_family_expr(inner)
+        return {normalize_family_token(tok, extra_families) for tok in tokens} if tokens else set()
+
+    # 3. Bracketed family slot without `家族` prefix (e.g., `｜【Google+Anthropic】｜`)
+    bracket_fams: set[str] = set()
+    for m_any in re.finditer(r"[【\[]([^】\]]+)[】\]]", executor_line):
+        inner = m_any.group(1).strip()
+        tokens = _split_family_expr(inner)
+        if not tokens:
+            continue
+        mapped = [normalize_family_token(tok, extra_families) for tok in tokens]
+        # Accept bracket if every token resolves cleanly OR explicitly says UNKNOWN
+        if all(
+            (m != "UNKNOWN") or (tok.strip().lower() in UNKNOWN_TOKENS)
+            for tok, m in zip(tokens, mapped)
+        ):
+            bracket_fams.update(mapped)
+    if bracket_fams:
+        return bracket_fams
+
+    # 4. Fallback: non-short-circuit scan of entire executor line
+    low = executor_line.lower()
+    found: set[str] = set()
+    for fam, keys in FAMILY_RULES:
+        if any(k in low for k in keys):
+            found.add(fam)
+    if extra_families:
+        for k, fam in extra_families.items():
+            if k and k in low:
+                found.add(fam)
+    if re.search(r"\bunknown\b|未知|待填", low):
+        found.add("UNKNOWN")
+    return found
+
+
+def extract_snapshot_ref(executor_line: str) -> str | None:
+    m = re.search(
+        r"(?:Swarm快照|成员快照|模型快照|swarm_snapshot|member_snapshot|snapshot)"
+        r"[：:\s]*[`\"'「【\[]?([^｜|；;）\)\r\n`\"'」】\]]+)[`\"'」】\]]?",
+        executor_line,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return None
+    val = m.group(1).strip().strip("`\"'“”()（）[]【】")
+    return val if val else None
+
+
+def is_swarm_execution(executor_line: str) -> bool:
+    return bool(re.search(r"(?:/swarm\b|\bswarm\b|蜂群)", executor_line, flags=re.IGNORECASE))
+
+
+def resolve_snapshot_path(ws: Path, card_path: Path, ref: str) -> Path | None:
+    raw = Path(ref).expanduser()
+    if raw.is_absolute():
+        return raw if raw.is_file() else None
+    for base in (ws, card_path.parent, ws.parent):
+        cand = base / raw
+        if cand.is_file():
+            return cand
+    return None
+
+
+def verify_snapshot_evidence(
+    ws: Path,
+    card_path: Path,
+    executor_line: str,
+    declared_fams: set[str],
+    extra_families: dict[str, str] | None = None,
+) -> tuple[set[str], dict[str, Any]]:
+    """Verify member/swarm snapshot if registered or required by `/swarm`.
+
+    Enforces `declared_exec_fams >= evidence_fams` and hard-blocks missing/invalid snapshots
+    or unrecognized (`UNKNOWN`) models.
+    """
+    snap_ref = extract_snapshot_ref(executor_line)
+    swarm_flag = is_swarm_execution(executor_line)
+
+    if not snap_ref:
+        if swarm_flag:
+            raise SystemExit(
+                "[BLOCKED] 执行方行标注为 /swarm 执行，但未登记「Swarm快照/成员快照」文件路径，"
+                "无法开展机器证据超集核验，拒绝触发复核。"
+            )
+        return set(), {"required": False, "verified": False, "path": None, "members": []}
+
+    snap_path = resolve_snapshot_path(ws, card_path, snap_ref)
+    if snap_path is None:
+        raise SystemExit(f"[BLOCKED] 执行方登记的快照文件不存在：{snap_ref!r}")
+
+    try:
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"[BLOCKED] 快照文件 JSON 解析失败（{snap_path}）：{exc}") from exc
+
+    if not isinstance(data, dict):
+        raise SystemExit(f"[BLOCKED] 快照文件顶层必须为 JSON 对象：{snap_path}")
+
+    members = data.get("members")
+    if members is None:
+        members = data.get("workers")
+    if not isinstance(members, list) or len(members) == 0:
+        raise SystemExit(f"[BLOCKED] 快照文件缺少非空 members 列表：{snap_path}")
+
+    evidence_fams: set[str] = set()
+    member_evidence: list[dict[str, str]] = []
+    unknown_items: list[str] = []
+
+    coord_model = data.get("coordinator_model")
+    if isinstance(coord_model, str) and coord_model.strip():
+        cfam = model_to_family(coord_model, extra_families)
+        evidence_fams.add(cfam)
+        member_evidence.append({"name": "coordinator", "model": coord_model, "family": cfam})
+        if cfam == "UNKNOWN":
+            unknown_items.append(f"coordinator({coord_model})")
+
+    coord_fam_raw = data.get("coordinator_family")
+    if isinstance(coord_fam_raw, str) and coord_fam_raw.strip():
+        cfam2 = normalize_family_token(coord_fam_raw, extra_families)
+        evidence_fams.add(cfam2)
+        if cfam2 == "UNKNOWN":
+            unknown_items.append(f"coordinator_family({coord_fam_raw})")
+
+    for idx, mem in enumerate(members):
+        if not isinstance(mem, dict):
+            unknown_items.append(f"member[{idx}](non-dict)")
+            evidence_fams.add("UNKNOWN")
+            continue
+        m_name = str(mem.get("name") or f"member-{idx}")
+        m_model = str(mem.get("model") or "").strip()
+        m_fam_decl = str(mem.get("family") or "").strip()
+
+        if m_model:
+            derived = model_to_family(m_model, extra_families)
+            evidence_fams.add(derived)
+            member_evidence.append({"name": m_name, "model": m_model, "family": derived})
+            if derived == "UNKNOWN":
+                unknown_items.append(f"{m_name}({m_model})")
+            if m_fam_decl:
+                norm_decl = normalize_family_token(m_fam_decl, extra_families)
+                evidence_fams.add(norm_decl)
+                if norm_decl == "UNKNOWN":
+                    unknown_items.append(f"{m_name}.family({m_fam_decl})")
+        elif m_fam_decl:
+            norm_decl = normalize_family_token(m_fam_decl, extra_families)
+            evidence_fams.add(norm_decl)
+            member_evidence.append({"name": m_name, "model": "", "family": norm_decl})
+            if norm_decl == "UNKNOWN":
+                unknown_items.append(f"{m_name}.family({m_fam_decl})")
+        else:
+            evidence_fams.add("UNKNOWN")
+            unknown_items.append(f"{m_name}(missing model/family)")
+
+    if unknown_items or "UNKNOWN" in evidence_fams:
+        raise SystemExit(
+            f"[BLOCKED] 快照文件含无法识别的模型或 UNKNOWN 家族：{', '.join(unknown_items)}（{snap_path}）"
+        )
+
+    missing = evidence_fams - declared_fams
+    if missing:
+        offenders = [
+            f"{m['name']}({m['model']}->{m['family']})"
+            for m in member_evidence
+            if m["family"] in missing
+        ]
+        raise SystemExit(
+            "[BLOCKED] 快照超集核验失败（declared_exec_fams < evidence_fams）："
+            f"执行方行漏报家族 {sorted(missing)}；证据成员：{', '.join(offenders) or '见快照'}"
+        )
+
+    return evidence_fams, {
+        "required": True,
+        "verified": True,
+        "path": str(snap_path),
+        "members": member_evidence,
+    }
+
+
+def extract_review_prompt(text: str) -> str | None:
+    m = re.search(
+        r"^##\s*📋\s*独立复核[^\r\n]*提示词[^\r\n]*\r?\n(.*?)(?=^##\s|\Z)",
+        text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    if not m:
+        return None
+    block = m.group(1)
+    fence = re.search(r"(`{3,4})[^\r\n]*\r?\n(.*?)\r?\n\1", block, flags=re.DOTALL)
+    if fence:
+        return fence.group(2).strip()
+    cleaned = block.strip()
+    return cleaned if cleaned else None
+
+
+def choose_reviewer(
+    cli_reviewer: str | None,
+    card_override: str | None,
+    product_type: str,
+    effective_exec_fams: set[str],
+    cfg: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    exec_fams_lower = {f.lower() for f in effective_exec_fams}
+    assistants = cfg["assistants"]
+    avail_names = " / ".join(f"{v['id']}({v['name']})" for v in assistants.values())
+
+    explicit = norm_reviewer(cli_reviewer, cfg)
+    source = "cli(--reviewer)"
+    if cli_reviewer and not explicit:
+        raise SystemExit(f"[ERROR] 无法识别 --reviewer={cli_reviewer!r}，当前配置可选：{avail_names}。")
+
+    if not explicit and card_override:
+        explicit = norm_reviewer(card_override, cfg)
+        source = "card(指定复核助手)"
+        if not explicit:
+            raise SystemExit(f"[ERROR] 卡头「指定复核助手」无法识别：{card_override!r}，当前配置可选：{avail_names}。")
+
+    if explicit:
+        chosen = assistants[explicit]
+        if chosen["family"].lower() in exec_fams_lower:
+            raise SystemExit(
+                f"[BLOCKED] 家族互斥拦阻：执行方参与家族集合为 {sorted(effective_exec_fams)}，"
+                f"与指定复核助手 {chosen['name']}({chosen['family']}) 发生家族碰撞！"
+            )
+        return chosen, source
+
+    is_prose = any(h in product_type for h in cfg["prose_keywords"])
+    order = cfg["prose_order"] if is_prose else cfg["code_order"]
+    for key in order:
+        cand = assistants[key]
+        if cand["family"].lower() not in exec_fams_lower:
+            return cand, f"auto({product_type or 'default'})"
+
+    raise SystemExit(
+        f"[BLOCKED] 当前配置中没有与执行方家族集合 {sorted(effective_exec_fams)} 互斥的复核助手。"
+    )
+
+
+def load_state(state_path: Path, *, strict: bool = False) -> dict[str, Any]:
+    if not state_path.is_file():
+        return {"triggered": {}}
+    last_err: Exception | None = None
+    for attempt in range(10):
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if not isinstance(data.get("triggered"), dict):
+                    data["triggered"] = {}
+                return data
+            if strict:
+                raise SystemExit(f"[ERROR] 复核账本文件顶层非 JSON 对象：{state_path}")
+            return {"triggered": {}}
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.01 * (attempt + 1))
+        except Exception as exc:
+            if strict:
+                raise SystemExit(f"[ERROR] 复核账本读取或解析失败（{state_path}）：{exc}") from exc
+            return {"triggered": {}}
+    if strict and last_err is not None:
+        raise SystemExit(f"[ERROR] 复核账本读取失败（{state_path}）：{last_err}") from last_err
+    return {"triggered": {}}
+
+
+def update_ledger_atomic(
+    state_path: Path,
+    mutator: Callable[[dict[str, Any]], tuple[bool, Any]],
+) -> Any:
+    """Serialize shared review ledger read-modify-write under an O_EXCL lock (<state_path>.lock)."""
+    lock_path = Path(f"{state_path}.lock")
+    token = acquire_retry_excl_lock(lock_path, kind="review_ledger")
+    try:
+        state = load_state(state_path, strict=True)
+        changed, result = mutator(state)
+        if changed:
+            atomic_write_json(state_path, state)
+        return result
+    finally:
+        release_retry_excl_lock(lock_path, token)
+
+
+def parse_json_output(stdout: str) -> dict[str, Any] | None:
+    out_text = stdout.strip()
+    if not out_text:
+        return None
+    j_idx = out_text.find("{")
+    if j_idx < 0:
+        return None
+    try:
+        parsed = json.loads(out_text[j_idx:])
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except Exception:
+        return {"raw": out_text}
+
+
+def extract_seq(post_json: dict[str, Any] | None) -> int | None:
+    if not isinstance(post_json, dict):
+        return None
+    seq = post_json.get("seq")
+    if isinstance(seq, int):
+        return seq
+    addr = post_json.get("address")
+    if isinstance(addr, str):
+        m = re.search(r"#(\d+)$", addr)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def is_chat_unavailable(stdout: str, stderr: str) -> bool:
+    combined = f"{stdout}\n{stderr}".lower()
+    if "chatopen refused" in combined and "unavailable" in combined:
+        return True
+    if "refused: unavailable" in combined:
+        return True
+    if "chat" in combined and "unavailable" in combined and "refused" in combined:
+        return True
+    return False
+
+
+def acquire_excl_lock(lock_path: Path, payload: dict[str, Any]) -> None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except FileExistsError:
+        existing = ""
+        try:
+            existing = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+        raise SystemExit(
+            f"[BLOCKED] 并发触发拦截：原子锁已存在 {lock_path}（{existing or '内容不可读'}）。"
+        )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def release_lock_safely(lock_path: Path, expected_pid: int) -> None:
+    try:
+        if not lock_path.exists():
+            return
+        try:
+            meta = json.loads(lock_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("pid") not in (None, expected_pid):
+                return
+        except Exception:
+            pass
+        _unlink_with_retry(lock_path)
+    except OSError:
+        pass
+
+
+def build_prompt_mode_text(
+    ws: Path,
+    card_path: Path,
+    rel_card: str,
+    card_id: str,
+    exec_fams_label: str,
+    chosen: dict[str, Any],
+    review_prompt: str,
+) -> str:
+    header = (
+        f"任务卡路径：{card_path}\n"
+        f"工作区：{ws}（相对路径：{rel_card}）\n"
+        f"请作为【{card_id}】跨家族独立复核方（执行方家族：{exec_fams_label} → "
+        f"复核方：{chosen['name']}/{chosen['family']}），严格按工作区 AGENTS.md、"
+        f"协作规矩及卡面「独立复核提示词」执行只读独立复核。\n\n"
+    )
+    candidate = header + review_prompt
+    if len(candidate) <= PROMPT_TEXT_MAX_CHARS:
+        return candidate
+    return (
+        header
+        + "卡面「独立复核提示词」篇幅较长，请先冷读交付物，再读取上述任务卡绝对路径中的"
+        "「## 📋 独立复核…提示词」全文严格逐项核验。"
+    )
+
+
+def dispatch_via_chat(
+    mirasim_cmd: list[str],
+    port: int,
+    room: str,
+    use_thread: bool,
+    root_message: str,
+    message: str,
+    chosen: dict[str, Any],
+) -> tuple[bool, dict[str, Any]]:
+    root_json = None
+    thread_seq = None
+
+    if use_thread:
+        root_proc = subprocess.run(
+            [*mirasim_cmd, "ui-cli", "--port", str(port), "chat", "post", room, "-"],
+            input=root_message,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if root_proc.returncode != 0:
+            if is_chat_unavailable(root_proc.stdout, root_proc.stderr):
+                return False, {
+                    "unavailable": True,
+                    "stdout": root_proc.stdout.strip(),
+                    "stderr": root_proc.stderr.strip(),
+                    "returncode": root_proc.returncode,
+                }
+            return False, {
+                "unavailable": False,
+                "stage": "root_post",
+                "stdout": root_proc.stdout.strip(),
+                "stderr": root_proc.stderr.strip(),
+                "returncode": root_proc.returncode,
+            }
+        root_json = parse_json_output(root_proc.stdout)
+        thread_seq = extract_seq(root_json)
+        if thread_seq is None:
+            return False, {
+                "unavailable": False,
+                "stage": "root_seq_parse",
+                "stdout": root_proc.stdout.strip(),
+                "stderr": root_proc.stderr.strip(),
+                "returncode": 1,
+            }
+
+    post_cmd = [*mirasim_cmd, "ui-cli", "--port", str(port), "chat", "post", room, "-"]
+    if thread_seq is not None:
+        post_cmd.extend(["--thread", str(thread_seq)])
+    post_cmd.extend(["--mention", chosen["uid"]])
+
+    post_proc = subprocess.run(
+        post_cmd,
+        input=message,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if post_proc.returncode != 0:
+        if is_chat_unavailable(post_proc.stdout, post_proc.stderr):
+            return False, {
+                "unavailable": True,
+                "stdout": post_proc.stdout.strip(),
+                "stderr": post_proc.stderr.strip(),
+                "returncode": post_proc.returncode,
+            }
+        return False, {
+            "unavailable": False,
+            "stage": "mention_post",
+            "stdout": post_proc.stdout.strip(),
+            "stderr": post_proc.stderr.strip(),
+            "returncode": post_proc.returncode,
+        }
+
+    post_json = parse_json_output(post_proc.stdout)
+    return True, {
+        "root_post_result": root_json,
+        "thread": thread_seq,
+        "post_result": post_json,
+    }
+
+
+def dispatch_via_prompt(
+    mirasim_cmd: list[str],
+    port: int,
+    ws: Path,
+    timeout_ms: int,
+    quiet_opt: str,
+    prompt_text: str,
+    chosen: dict[str, Any],
+) -> tuple[bool, dict[str, Any]]:
+    fb = chosen.get("prompt_fallback") or {}
+    agent = fb.get("agent")
+    model = fb.get("model")
+    effort = fb.get("effort")
+    route = fb.get("route")
+    assistant = fb.get("assistant")
+    use_assistant = bool(fb.get("use_assistant", False))
+
+    if not agent and not assistant:
+        return False, {
+            "stage": "config",
+            "stderr": f"助手 {chosen['id']} 缺少 prompt_fallback.agent 或 assistant 配置，无法降级新窗口 prompt。",
+            "returncode": 2,
+        }
+
+    cmd = [
+        *mirasim_cmd,
+        "ui-cli",
+        "--port",
+        str(port),
+        "prompt",
+        "--cwd",
+        str(ws),
+        "--timeout",
+        str(timeout_ms),
+    ]
+    if agent:
+        cmd.extend(["--agent", str(agent)])
+    if model:
+        cmd.extend(["--model", str(model)])
+    if effort:
+        cmd.extend(["--effort", str(effort)])
+    if route:
+        cmd.extend(["--route", str(route)])
+    if assistant and (use_assistant or not agent):
+        cmd.extend(["--assistant", str(assistant)])
+    if quiet_opt == "true":
+        cmd.append("--quiet")
+    elif quiet_opt == "false":
+        cmd.extend(["--quiet", "false"])
+    cmd.extend(["--text", prompt_text])
+
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    parsed = parse_json_output(proc.stdout)
+    session_key = parsed.get("sessionKey") if isinstance(parsed, dict) else None
+    if proc.returncode != 0 or not session_key:
+        return False, {
+            "stage": "prompt_dispatch",
+            "stdout": proc.stdout.strip(),
+            "stderr": proc.stderr.strip(),
+            "returncode": proc.returncode,
+            "parsed": parsed,
+        }
+
+    return True, {
+        "sessionKey": session_key,
+        "prompt_result": parsed,
+        "fallback_target": {
+            "agent": agent,
+            "model": model,
+            "effort": effort,
+            "route": route,
+        },
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Trigger cross-family Mirasim review assistant (dual-track: chat thread primary + prompt fallback)."
+    )
+    ap.add_argument("--workspace", required=True, help="Target workspace root directory.")
+    ap.add_argument("--card", required=True, help="Task card ID, e.g. T3, T27.")
+    ap.add_argument("--reviewer", default=None, help="Override reviewer id/name/alias from config.")
+    ap.add_argument("--room", default=None, help="Mirasim chat room for Mode A (default from config or 'general').")
+    ap.add_argument("--port", type=int, default=None, help="Mirasim local server port (default from config or 4970).")
+    ap.add_argument("--mode", choices=("auto", "chat", "prompt"), default="auto",
+                    help="Delivery track: auto (chat primary, fallback to prompt on chatOpen unavailable), chat, or prompt.")
+    ap.add_argument("--timeout", type=int, default=15000, help="Handshake timeout in ms for Mode B prompt (default: 15000).")
+    ap.add_argument("--quiet", choices=("default", "true", "false"), default="default",
+                    help="Optional --quiet override for Mode B prompt.")
+    ap.add_argument("--flat", action="store_true", help="Mode A: post in room main flow instead of an isolated thread.")
+    ap.add_argument("--skip-check", action="store_true", help="Skip running workspace/parent check_handoff.py.")
+    ap.add_argument("--force", action="store_true", help="Ignore deduplication ledger and re-trigger.")
+    ap.add_argument("--dry-run", action="store_true", help="Validate all gates and print payload without dispatching.")
+    ap.add_argument("--config", default=None, help="Path to external review-assistants.json.")
+    ap.add_argument("--state-path", default=None, help="Path to idempotency state ledger JSON.")
+    ap.add_argument("--locks-dir", default=None, help="Directory for atomic O_EXCL lock files.")
+    ap.add_argument("--mirasim-cmd", default=None, help="Override Mirasim CLI executable (for custom install or tests).")
+    args = ap.parse_args(argv)
+
+    cfg = load_config(args.config)
+    port = args.port if args.port is not None else cfg["default_port"]
+    room = args.room if args.room is not None else cfg["default_room"]
+
+    state_path = Path(args.state_path).expanduser() if args.state_path else DEFAULT_STATE_PATH
+    if args.locks_dir:
+        locks_dir = Path(args.locks_dir).expanduser()
+    elif args.state_path:
+        locks_dir = state_path.parent / "locks"
+    else:
+        locks_dir = Path.home() / ".mirasim" / "locks"
+
+    ws = Path(args.workspace).resolve()
+    if not ws.is_dir():
+        raise SystemExit(f"[ERROR] 工作区目录不存在：{ws}")
+
+    card_path = find_card(ws, args.card)
+    text = card_path.read_text(encoding="utf-8", errors="replace")
+
+    # Gate 1: card status must strictly be 🟡待复核
+    m_status = re.search(r"^-\s*状态[：:]\s*([^\r\n]+)", text, flags=re.MULTILINE)
+    status = m_status.group(1).strip() if m_status else ""
+    if not is_pending_review_status(status):
+        raise SystemExit(f"[BLOCKED] 任务卡当前状态为 {status!r}，不是「🟡待复核」，拒绝触发复核。")
+
+    m_exec = re.search(r"^-\s*执行方[：:]\s*([^\r\n]+)", text, flags=re.MULTILINE)
+    exec_line = m_exec.group(1).strip() if m_exec else ""
+
+    # Gate 2: multi-family extraction + snapshot superset + UNKNOWN hard block
+    declared_exec_fams = detect_families(exec_line, cfg["custom_families"])
+    if not declared_exec_fams or "UNKNOWN" in declared_exec_fams:
+        raise SystemExit(
+            f"[BLOCKED] 执行方模型家族缺失或含 UNKNOWN（解析结果={sorted(declared_exec_fams)}），"
+            "默认路径硬阻断，请先在卡面执行方行补齐规范家族名。"
+        )
+
+    evidence_fams, snapshot_info = verify_snapshot_evidence(
+        ws, card_path, exec_line, declared_exec_fams, cfg["custom_families"]
+    )
+    effective_exec_fams = declared_exec_fams | evidence_fams
+    if not effective_exec_fams or "UNKNOWN" in effective_exec_fams:
+        raise SystemExit(
+            f"[BLOCKED] 有效执行方家族集合非法（{sorted(effective_exec_fams)}），硬阻断触发。"
+        )
+    exec_fams_label = "+".join(sorted(effective_exec_fams))
+
+    m_prod = re.search(r"^>\s*产物类型[：:]\s*([^\r\n]+)", text, flags=re.MULTILINE)
+    product_type = m_prod.group(1).strip() if m_prod else ""
+
+    m_override = re.search(r"^>\s*指定复核助手[：:]\s*([^\r\n]+)", text, flags=re.MULTILINE)
+    card_override = m_override.group(1).strip() if m_override else None
+
+    # Gate 3: review prompt must exist
+    review_prompt = extract_review_prompt(text)
+    if not review_prompt:
+        raise SystemExit(f"[BLOCKED] 任务卡 {card_path.name} 未包含「## 📋 独立复核...提示词」段落，不自动触发。")
+
+    # Gate 4: reviewer selection & set-based family mutual exclusion
+    chosen, reason = choose_reviewer(
+        args.reviewer, card_override, product_type, effective_exec_fams, cfg
+    )
+
+    # Gate 5: workspace or parent check_handoff.py --role executor --card <CARD>
+    check_script, check_source = resolve_check_handoff(ws)
+    check_status = "skipped"
+    if check_script is not None and not args.skip_check:
+        rc_proc = subprocess.run(
+            [sys.executable, str(check_script), "--role", "executor", "--card", args.card],
+            cwd=str(ws),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if rc_proc.returncode != 0:
+            if rc_proc.stdout:
+                print(rc_proc.stdout)
+            if rc_proc.stderr:
+                print(rc_proc.stderr, file=sys.stderr)
+            raise SystemExit(
+                f"[BLOCKED] check_handoff.py（{check_source}: {check_script}）"
+                f"--role executor --card {args.card} 未通过（exit={rc_proc.returncode}），拒绝触发复核。"
+            )
+        check_status = "PASS"
+    elif check_script is None and not args.skip_check:
+        check_status = "not_found"
+
+    # Gate 6: idempotency ledger check
+    fp = hashlib.sha256(f"{card_path}|{exec_line}|{chosen['id']}".encode("utf-8")).hexdigest()[:16]
+    state = load_state(state_path)
+    prev = state.get("triggered", {}).get(fp)
+    if isinstance(prev, dict) and prev.get("status", "success") in ("success", "pending") and not args.force:
+        print(json.dumps({
+            "ok": True,
+            "action": "ALREADY_TRIGGERED",
+            "fingerprint": fp,
+            "previous": prev,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    rel_card = card_path.relative_to(ws).as_posix()
+    use_thread = not args.flat
+    root_message = (
+        f"【跨家族独立复核】{ws.name} / {args.card}（{card_path.stem}）\n"
+        f"工作区：{ws}\n"
+        f"执行方家族：{exec_fams_label} → 复核方：{chosen['name']}（{chosen['family']}）｜详情见回复线程"
+    )
+    chat_message = (
+        f"@{chosen['name']} 自动触发跨家族独立复核（工作区：{ws}；任务卡：{rel_card}；"
+        f"执行方家族：{exec_fams_label} → 复核方：{chosen['name']}/{chosen['family']}）。\n\n"
+        f"请严格按以下卡面「独立复核提示词」与目标工作区 AGENTS.md / 协作规矩执行：\n\n"
+        f"{review_prompt}"
+    )
+    prompt_message = build_prompt_mode_text(
+        ws, card_path, rel_card, args.card, exec_fams_label, chosen, review_prompt
+    )
+
+    summary: dict[str, Any] = {
+        "ok": True,
+        "mode": "dry-run" if args.dry_run else "dispatch",
+        "requested_delivery_mode": args.mode,
+        "thread_isolated": use_thread,
+        "workspace": str(ws),
+        "card": str(card_path),
+        "status": status,
+        "executor_family": exec_fams_label,
+        "declared_exec_families": sorted(declared_exec_fams),
+        "evidence_families": sorted(evidence_fams),
+        "effective_exec_families": sorted(effective_exec_fams),
+        "snapshot": snapshot_info,
+        "reviewer": chosen,
+        "selection_reason": reason,
+        "check_handoff": check_status,
+        "check_handoff_source": check_source,
+        "check_handoff_script": str(check_script) if check_script else None,
+        "fingerprint": fp,
+        "room": room,
+        "config_path": cfg["config_path"],
+    }
+
+    if args.dry_run:
+        if args.mode in ("auto", "chat"):
+            if use_thread:
+                summary["root_message_preview"] = root_message
+            summary["message_preview"] = chat_message
+        if args.mode in ("auto", "prompt"):
+            summary["prompt_fallback_preview"] = prompt_message
+            summary["prompt_fallback_target"] = chosen.get("prompt_fallback") or {}
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    mirasim_cmd = resolve_mirasim_cmd(args.mirasim_cmd)
+    lock_path = locks_dir / f"review_{fp}.lock"
+    pid = os.getpid()
+    acquire_excl_lock(
+        lock_path,
+        {
+            "kind": "review",
+            "fp": fp,
+            "pid": pid,
+            "workspace": str(ws),
+            "card": args.card,
+            "reviewer": chosen["id"],
+            "mode": args.mode,
+            "started_at": utc_now_iso(),
+        },
+    )
+
+    try:
+        pending_record: dict[str, Any] = {
+            "ts": utc_now_iso(),
+            "status": "pending",
+            "workspace": str(ws),
+            "card": args.card,
+            "reviewer": chosen["id"],
+            "executor_families": sorted(effective_exec_fams),
+            "requested_mode": args.mode,
+            "pid": pid,
+        }
+
+        def _claim_pending(cur_state: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+            prev_rec = cur_state.get("triggered", {}).get(fp)
+            if (
+                isinstance(prev_rec, dict)
+                and prev_rec.get("status", "success") in ("success", "pending")
+                and not args.force
+            ):
+                return False, prev_rec
+            cur_state.setdefault("triggered", {})[fp] = dict(pending_record)
+            return True, None
+
+        existing_prev = update_ledger_atomic(state_path, _claim_pending)
+        if existing_prev is not None:
+            print(json.dumps({
+                "ok": True,
+                "action": "ALREADY_TRIGGERED",
+                "fingerprint": fp,
+                "previous": existing_prev,
+            }, ensure_ascii=False, indent=2))
+            return 0
+
+        def _persist_failure(delivery_mode: str, err_detail: Any, fb_from: str | None = None) -> None:
+            fail_ts = utc_now_iso()
+
+            def _apply_fail(cur_state: dict[str, Any]) -> tuple[bool, None]:
+                entry = cur_state.setdefault("triggered", {}).get(fp)
+                if not isinstance(entry, dict):
+                    entry = dict(pending_record)
+                    cur_state["triggered"][fp] = entry
+                entry.update({
+                    "status": "failure",
+                    "delivery_mode": delivery_mode,
+                    "error": err_detail,
+                    "failed_at": fail_ts,
+                })
+                if fb_from:
+                    entry["fallback_from"] = fb_from
+                return True, None
+
+            update_ledger_atomic(state_path, _apply_fail)
+
+        actual_mode = args.mode
+        fallback_from = None
+        delivery_info: dict[str, Any] = {}
+
+        if args.mode in ("auto", "chat"):
+            ok, chat_res = dispatch_via_chat(
+                mirasim_cmd, port, room, use_thread, root_message, chat_message, chosen
+            )
+            if ok:
+                actual_mode = "chat"
+                delivery_info = chat_res
+            elif args.mode == "auto" and chat_res.get("unavailable"):
+                fallback_from = "chat"
+                ok2, prompt_res = dispatch_via_prompt(
+                    mirasim_cmd, port, ws, args.timeout, args.quiet, prompt_message, chosen
+                )
+                if not ok2:
+                    _persist_failure("prompt", prompt_res, fb_from=fallback_from)
+                    raise SystemExit(
+                        f"[ERROR] chatOpen refused: unavailable 后降级模式 B（prompt）仍失败：{prompt_res}"
+                    )
+                actual_mode = "prompt"
+                delivery_info = prompt_res
+            else:
+                _persist_failure("chat", chat_res)
+                raise SystemExit(f"[ERROR] Mode A chat post 失败：{chat_res}")
+        else:
+            ok2, prompt_res = dispatch_via_prompt(
+                mirasim_cmd, port, ws, args.timeout, args.quiet, prompt_message, chosen
+            )
+            if not ok2:
+                _persist_failure("prompt", prompt_res)
+                raise SystemExit(f"[ERROR] Mode B prompt 复核触发失败：{prompt_res}")
+            actual_mode = "prompt"
+            delivery_info = prompt_res
+
+        record: dict[str, Any] = {
+            "ts": utc_now_iso(),
+            "status": "success",
+            "workspace": str(ws),
+            "card": args.card,
+            "reviewer": chosen["id"],
+            "executor_families": sorted(effective_exec_fams),
+            "delivery_mode": actual_mode,
+        }
+        if fallback_from:
+            record["fallback_from"] = fallback_from
+        if actual_mode == "chat":
+            record["room"] = room
+            record["thread"] = delivery_info.get("thread")
+            record["root_address"] = (delivery_info.get("root_post_result") or {}).get("address")
+            record["address"] = (delivery_info.get("post_result") or {}).get("address")
+        else:
+            record["sessionKey"] = delivery_info.get("sessionKey")
+            record["fallback_target"] = delivery_info.get("fallback_target")
+
+        def _commit_success(cur_state: dict[str, Any]) -> tuple[bool, None]:
+            cur_state.setdefault("triggered", {})[fp] = record
+            return True, None
+
+        update_ledger_atomic(state_path, _commit_success)
+
+        summary["delivery_mode"] = actual_mode
+        if fallback_from:
+            summary["fallback_from"] = fallback_from
+        summary.update(delivery_info)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        release_lock_safely(lock_path, pid)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

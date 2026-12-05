@@ -4760,7 +4760,7 @@ def test_053_member_snapshot_superset_and_upgrade_isolation() -> None:
             check(kw in rules_txt, f"0.5.3 协作规矩.md missing keyword {kw!r}")
         forbidden_re = re.compile(r"mirasim|ui-cli|4970|trigger_review|dispatch_executor|/swarm|antigravity", re.I)
         for p in sorted(ASSETS_DIR.rglob("*")):
-            if p.is_file():
+            if p.is_file() and "mirasim" not in p.relative_to(ASSETS_DIR).parts:
                 check(not forbidden_re.search(p.read_text(encoding="utf-8")), f"host-specific token leaked into {p.name}")
 
         skill_txt = (REPO / "SKILL.md").read_text(encoding="utf-8")

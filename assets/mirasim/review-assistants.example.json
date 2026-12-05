@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "default_port": 4970,
+  "default_room": "general",
+  "default_order": {
+    "code_and_analysis": [
+      "reviewer-code",
+      "reviewer-prose",
+      "reviewer-alt"
+    ],
+    "prose_and_report": [
+      "reviewer-prose",
+      "reviewer-code",
+      "reviewer-alt"
+    ]
+  },
+  "prose_keywords": [
+    "纯文本",
+    "周报",
+    "月报",
+    "格式",
+    "论文",
+    "文档",
+    "汇报",
+    "prose",
+    "report",
+    "writing"
+  ],
+  "assistants": {
+    "reviewer-code": {
+      "id": "reviewer-code",
+      "uid": "ai-reviewer-code",
+      "name": "CodeReviewer",
+      "family": "Cognition",
+      "aliases": [
+        "reviewer-code",
+        "ai-reviewer-code",
+        "codereviewer",
+        "cognition"
+      ],
+      "prompt_fallback": {
+        "agent": "pi",
+        "model": "pi-native:devin/swe-2.1",
+        "effort": "max",
+        "route": null,
+        "assistant": null,
+        "use_assistant": false
+      }
+    },
+    "reviewer-prose": {
+      "id": "reviewer-prose",
+      "uid": "ai-reviewer-prose",
+      "name": "ProseReviewer",
+      "family": "DeepSeek",
+      "aliases": [
+        "reviewer-prose",
+        "ai-reviewer-prose",
+        "prosereviewer",
+        "deepseek"
+      ],
+      "prompt_fallback": {
+        "agent": "pi",
+        "model": "deepseek-flash",
+        "effort": "high",
+        "route": null,
+        "assistant": null,
+        "use_assistant": false
+      }
+    },
+    "reviewer-alt": {
+      "id": "reviewer-alt",
+      "uid": "ai-reviewer-alt",
+      "name": "AltReviewer",
+      "family": "OpenAI",
+      "aliases": [
+        "reviewer-alt",
+        "ai-reviewer-alt",
+        "altreviewer",
+        "openai",
+        "codex"
+      ],
+      "prompt_fallback": {
+        "agent": "codex",
+        "model": "gpt-6.2-sol",
+        "effort": "xhigh",
+        "route": null,
+        "assistant": null,
+        "use_assistant": false
+      }
+    }
+  }
+}
