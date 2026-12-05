@@ -13,19 +13,22 @@
 ## 快速安装
 
 - **零依赖**：纯 Python 3.10+ 标准库，兼容 Windows / macOS / Linux，自动探测 `~/.mirasim/bin/mirasim.cmd`（Windows）、`~/.mirasim/bin/mirasim`（macOS / Linux）或 `PATH` 中的 `mirasim`。
-- **安装命令**：
+- **安装命令**（不改动已有 Mirasim 助手；已有 `review-assistants.json` 时自动跳过、不覆盖）：
   - macOS / Linux:
     ```bash
     mkdir -p ~/.mirasim/tools
     cp trigger_review.py dispatch_executor.py ~/.mirasim/tools/
-    cp review-assistants.example.json ~/.mirasim/review-assistants.json
+    [ -f ~/.mirasim/review-assistants.json ] || cp review-assistants.example.json ~/.mirasim/review-assistants.json
     ```
   - Windows (PowerShell):
     ```powershell
     New-Item -ItemType Directory -Force "$HOME\.mirasim\tools" | Out-Null
     Copy-Item trigger_review.py, dispatch_executor.py "$HOME\.mirasim\tools\"
-    Copy-Item review-assistants.example.json "$HOME\.mirasim\review-assistants.json"
+    if (-not (Test-Path "$HOME\.mirasim\review-assistants.json")) {
+      Copy-Item review-assistants.example.json "$HOME\.mirasim\review-assistants.json"
+    }
     ```
+- **复核助手配置**：先跑 `mirasim ui-cli --port 4970 chat assistants list`——已有异家族助手直接填其 `id`/`uid`/`name` 复用；未建过助手可在 Mirasim 新建 1–2 个异家族助手，或只配 `prompt_fallback` 并用 `--mode prompt` 直开冷读复核窗。
 
 ## 常用只读验证与离线测试
 

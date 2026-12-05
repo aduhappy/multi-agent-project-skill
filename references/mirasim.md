@@ -130,24 +130,31 @@ python ~/.mirasim/tools/trigger_review.py --workspace "<WORKSPACE_ABS_PATH>" --c
 
 ---
 
-## 5. 给朋友的一键部署指引（Windows / macOS / Linux）
+## 5. 给朋友的一键部署与复核助手引导（Windows / macOS / Linux）
 
-1. **复制脚本至本机 Mirasim 工具目录**（纯 Python 3.10+ 标准库，零第三方依赖）：
+> **无副作用声明**：更新技能目录（`git pull`）或运行 `upgrade.py` **绝不会**修改你已有的 Mirasim 助手、`setting.json` 或 `~/.mirasim/review-assistants.json`；本扩展完全按需启用，已有助手直接复用即可。
+
+1. **复制脚本至本机 Mirasim 工具目录**（纯 Python 3.10+ 标准库，零第三方依赖；**如已存在 `~/.mirasim/review-assistants.json` 切勿覆盖**）：
    - **macOS / Linux**：
      ```bash
      mkdir -p ~/.mirasim/tools
      cp assets/mirasim/trigger_review.py assets/mirasim/dispatch_executor.py ~/.mirasim/tools/
-     cp assets/mirasim/review-assistants.example.json ~/.mirasim/review-assistants.json
+     [ -f ~/.mirasim/review-assistants.json ] || cp assets/mirasim/review-assistants.example.json ~/.mirasim/review-assistants.json
      ```
    - **Windows (PowerShell)**：
      ```powershell
      New-Item -ItemType Directory -Force "$HOME\.mirasim\tools" | Out-Null
      Copy-Item assets\mirasim\trigger_review.py, assets\mirasim\dispatch_executor.py "$HOME\.mirasim\tools\"
-     Copy-Item assets\mirasim\review-assistants.example.json "$HOME\.mirasim\review-assistants.json"
+     if (-not (Test-Path "$HOME\.mirasim\review-assistants.json")) {
+       Copy-Item assets\mirasim\review-assistants.example.json "$HOME\.mirasim\review-assistants.json"
+     }
      ```
-2. **按自己本机 Mirasim 配置编辑 `~/.mirasim/review-assistants.json`**：
-   - 运行 `mirasim ui-cli --port 4970 chat assistants list` 与 `mirasim ui-cli --port 4970 catalog --agent <AGENT>` 查看本机助手 `id`/`uid`/`name` 及可用 `agent`/`model`/`effort`；
-   - 填入 `~/.mirasim/review-assistants.json`（保留在本地用户目录，**切勿提交到 Git 仓库**）。
+2. **首次接入复核助手（AI 引导分流——绝不覆盖或重复创建现有助手）**：
+   先执行 `mirasim ui-cli --port 4970 chat assistants list` 与 `mirasim ui-cli --port 4970 catalog --agent <AGENT>` 探测本机现有助手与可用模型：
+   - **情况 A（已有 Mirasim 助手）**：无需新建，也不会影响原有助手；直接将现有助手中与你主力执行模型**不同模型家族**的 `id`/`uid`/`name` 及对应 `prompt_fallback`（`agent`/`model`/`effort`）填入 `~/.mirasim/review-assistants.json` 即可；
+   - **情况 B（尚未建过任何复核助手，想用模式 A 频道隔离线程）**：在 Mirasim 空间中新建 1–2 个与主力执行模型**异家族**的助手（例如主力用 Gemini 时，建一个 DeepSeek/Claude/SWE/Codex 助手），再跑 `chat assistants list` 把 `id`/`uid`/`name` 填入 `~/.mirasim/review-assistants.json`；
+   - **情况 C（不想建频道助手，极简模式 B）**：不建频道助手也可直接使用——仅在 `~/.mirasim/review-assistants.json` 里配好各复核角色的 `family` 与 `prompt_fallback`（`agent`/`model`/`effort`），调用 `trigger_review.py` 时加 `--mode prompt` 直接开冷读复核新窗。
+   > 以上配置均保留在本地 `~/.mirasim/review-assistants.json`，**切勿提交到 Git 仓库或同步网盘**。
 3. **只读干跑验证**：
    ```bash
    python ~/.mirasim/tools/trigger_review.py --workspace "<YOUR_WORKSPACE>" --card <CARD> --dry-run
