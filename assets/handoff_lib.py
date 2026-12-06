@@ -1164,6 +1164,7 @@ class CardHeaderInfo:
     h1_card_id: str = ""
     cid_mismatch: bool = False
     review_requirement: str = ""
+    duplicate_fields: tuple[str, ...] = ()
 
 
 VALID_REVIEW_REQUIREMENTS: frozenset[str] = frozenset({"跨家族", "独立", "可选"})
@@ -1190,22 +1191,31 @@ _REVIEW_REQ_ALIASES: dict[str, str] = {
 }
 
 
-def _strip_inline_md_wrappers(text: str) -> str:
-    """Iteratively strip wrapping Markdown bold/italic/code markers (**x**, __x__, *x*, _x_, `x`)."""
-    s = text.strip()
-    while s:
+def _render_header_visible_text(line: str) -> str:
+    """Render Markdown inline code spans and emphasis (**/*/__/_) to visible text for controlled header parsing,
+    preserving literal punctuation inside code spans and snake_case identifiers."""
+    # Tokenize inline spans so inline HTML comments are dropped and literal */_ inside code spans are shielded
+    _STAR_SHIELD = "\ue001"
+    _UND_SHIELD = "\ue002"
+    parts: list[str] = []
+    for sp in parse_inlines(line):
+        if sp.kind == "comment":
+            continue
+        if sp.kind == "code":
+            parts.append(sp.content.replace("*", _STAR_SHIELD).replace("_", _UND_SHIELD))
+        else:
+            parts.append(sp.raw)
+    s = "".join(parts)
+    # Iteratively unwrap paired Markdown emphasis markers on non-code characters (never breaks ASCII snake_case)
+    for _ in range(4):
         prev = s
-        if len(s) >= 4 and ((s.startswith("**") and s.endswith("**")) or (s.startswith("__") and s.endswith("__"))):
-            s = s[2:-2].strip()
-        elif len(s) >= 2 and (
-            (s.startswith("`") and s.endswith("`"))
-            or (s.startswith("*") and s.endswith("*"))
-            or (s.startswith("_") and s.endswith("_"))
-        ):
-            s = s[1:-1].strip()
+        s = re.sub(r"\*\*([^*\r\n]+?)\*\*", r"\1", s)
+        s = re.sub(r"(?<![A-Za-z0-9])__([^_\r\n]+?)__(?![A-Za-z0-9])", r"\1", s)
+        s = re.sub(r"(?<!\*)\*([^*\r\n]+?)\*(?!\*)", r"\1", s)
+        s = re.sub(r"(?<![A-Za-z0-9_])_([^_\r\n]+?)_(?![A-Za-z0-9_])", r"\1", s)
         if s == prev:
             break
-    return s
+    return s.replace(_STAR_SHIELD, "*").replace(_UND_SHIELD, "_")
 
 
 def _clean_review_requirement(raw: str) -> str:
@@ -1221,9 +1231,6 @@ def _clean_header_choice(raw: str) -> str:
     # Multi-option template placeholders like 【格式整理｜数据与出图｜分析建模｜头条数字】 are unselected
     if "｜" in s or "|" in s or PLACEHOLDER_RE.search(raw):
         return ""
-    s = _strip_inline_md_wrappers(s)
-    s = s.strip(" \t\u3000【】[]<>（）()\"'“”‘’:：;；,，。")
-    s = _strip_inline_md_wrappers(s)
     s = s.strip(" \t\u3000【】[]<>（）()\"'“”‘’:：;；,，。")
     if not s or "｜" in s or "|" in s:
         return ""
@@ -1286,6 +1293,9 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
     review_requirement = ""
     has_dep_line = False
     has_type_line = False
+    art_occurrences = 0
+    rev_occurrences = 0
+    _HDR_NEXT_FIELD = r"(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?(?:任务名|依赖|产物类型|复核要求|成品给谁看)\s*[:：]"
 
     for b in header_blocks:
         if b.kind not in ("paragraph", "list_item"):
@@ -1294,10 +1304,13 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
             s = re.sub(r"^(?:>\s*)+", "", ln).strip()
             if not s:
                 continue
-            m_dep = re.search(r"(?:^|[\s\u3000；;|｜,，])[*`]*依赖[*`]*\s*[:：]\s*(.*)$", s)
+            s = _render_header_visible_text(s).strip()
+            if not s:
+                continue
+            m_dep = re.search(r"(?:^|[\s\u3000；;|｜,，])依赖\s*[:：]\s*(.*)$", s)
             if m_dep and not has_dep_line:
                 dep_raw = re.split(
-                    r"(?:[\s\u3000；;]+|\s*[|｜]\s*)(?=[*`]*(?:任务名|产物类型|复核要求|成品给谁看)[*`]*\s*[:：])",
+                    r"(?:[\s\u3000；;]+|\s*[|｜]\s*)(?=(?:任务名|产物类型|复核要求|成品给谁看)\s*[:：])",
                     m_dep.group(1),
                 )[0]
                 is_tpl_dep = bool(
@@ -1309,32 +1322,40 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
                     dep_clean = strip_placeholder_spans(dep_raw).strip(" \t\u3000；;。")
                     depends = dep_clean if dep_clean else "—"
             m_tname = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])[*`]*任务名[*`]*\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;]+|\s*[|｜]\s*)[*`]*(?:依赖|产物类型|复核要求|成品给谁看)[*`]*\s*[:：]|$)",
+                r"(?:^|[\s\u3000；;|｜,，])任务名\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;]+|\s*[|｜]\s*)(?:依赖|产物类型|复核要求|成品给谁看)\s*[:：]|$)",
                 s,
             )
             if m_tname and not explicit_task_name:
                 tname_raw = m_tname.group(1).strip(" \t\u3000")
                 if tname_raw and not PLACEHOLDER_RE.search(tname_raw) and not (tname_raw.startswith("【") and tname_raw.endswith("】")):
                     explicit_task_name = tname_raw
-            m_art = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])[*`]*产物类型[*`]*\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?[*`]*(?:任务名|依赖|复核要求|成品给谁看)[*`]*\s*[:：]|$)",
+            for m_art in re.finditer(
+                rf"(?:^|[\s\u3000；;|｜,，])产物类型\s*[:：]\s*(.*?)(?={_HDR_NEXT_FIELD}|$)",
                 s,
-            )
-            if m_art and not has_type_line:
-                has_type_line = True
-                artifact_type = _clean_header_choice(m_art.group(1))
-            m_rev = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])[*`]*复核要求[*`]*\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?[*`]*(?:任务名|依赖|产物类型|成品给谁看)[*`]*\s*[:：]|$)",
+            ):
+                art_occurrences += 1
+                if not has_type_line:
+                    has_type_line = True
+                    artifact_type = _clean_header_choice(m_art.group(1))
+            for m_rev in re.finditer(
+                rf"(?:^|[\s\u3000；;|｜,，])复核要求\s*[:：]\s*(.*?)(?={_HDR_NEXT_FIELD}|$)",
                 s,
-            )
-            if m_rev and not review_requirement:
-                review_requirement = _clean_review_requirement(m_rev.group(1))
+            ):
+                rev_occurrences += 1
+                if not review_requirement:
+                    review_requirement = _clean_review_requirement(m_rev.group(1))
             m_aud = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])[*`]*成品给谁看[*`]*\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?[*`]*(?:任务名|依赖|产物类型|复核要求)[*`]*\s*[:：]|$)",
+                rf"(?:^|[\s\u3000；;|｜,，])成品给谁看\s*[:：]\s*(.*?)(?={_HDR_NEXT_FIELD}|$)",
                 s,
             )
             if m_aud and not audience:
                 audience = _clean_header_choice(m_aud.group(1))
+
+    dup_fields: list[str] = []
+    if art_occurrences > 1:
+        dup_fields.append("产物类型")
+    if rev_occurrences > 1:
+        dup_fields.append("复核要求")
 
     final_task_name = explicit_task_name or base_task_name
     return CardHeaderInfo(
@@ -1351,6 +1372,7 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
         h1_card_id=h1_cid,
         cid_mismatch=cid_mismatch,
         review_requirement=review_requirement,
+        duplicate_fields=tuple(dup_fields),
     )
 
 
@@ -1502,14 +1524,17 @@ def _extract_role_family_raw_slot(role_rest: str) -> str:
     if matches:
         last_val = ""
         for m in matches:
+            cand = ""
             for grp in ("cn_brk", "sq_brk", "par_brk", "sp"):
                 val = m.group(grp)
                 if val is not None:
-                    last_val = val.strip()
+                    cand = val.strip()
                     break
             else:
                 kv = m.group("kv") or ""
-                last_val = _ROLE_FIELD_STOP_RE.split(kv, maxsplit=1)[0].strip()
+                cand = _ROLE_FIELD_STOP_RE.split(kv, maxsplit=1)[0].strip()
+            if cand and cand.lower() not in _BLANK_ONLY_FAMILY_TOKENS:
+                last_val = cand
         return last_val
 
     # 2. Legacy pipe-delimited row with bracketed family token, e.g. '（Tool｜Model｜【Google】｜2026-12-04）'

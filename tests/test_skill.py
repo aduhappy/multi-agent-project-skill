@@ -4469,6 +4469,7 @@ def main(argv: list[str] | None = None) -> int:
     test_054_structured_review_req_a017_and_double_neg()
     test_054_handoff_max_chars_and_rules_dedup_changelog()
     test_054_r2_adversarial_fixes()
+    test_054_r3_adversarial_fixes()
 
     check(not (ASSETS_DIR / "__pycache__").exists(), "assets/__pycache__ must not exist at end of test suite")
     print("All skill self-tests passed.")
@@ -5575,6 +5576,158 @@ def test_054_r2_adversarial_fixes() -> None:
     ):
         got = checker_mod._eval_a017_clause_polarity(phrase)
         check(got == exp, f"extended double-negation mismatch for {phrase!r}: got {got}, expected {exp}")
+
+
+def test_054_r3_adversarial_fixes() -> None:
+    """0.5.4 r3: Close all 7 r2 audit findings (underscore/fragment MD headers, duplicate controlled fields, trailing empty family slot, paren link titles, inline HTML comments, canonical %20 decode, fail-closed legacy rules, per-line Layout B drafts, and negative-verb double-neg)."""
+    import json as _json
+
+    upg_script = ASSETS_DIR / "upgrade.py"
+
+    def run_upg(target: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-B", str(upg_script), str(target), "--skill-dir", str(ASSETS_DIR), "--today", TODAY, *extra],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+
+    # 1. Card header underscore/fragment MD, duplicate fields, and trailing empty family slot
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+
+        # Underscore labels, fragmented bold/code values, bold-wrapped code, bold label+colon, duplicate controlled fields -> ALL hard-block rc==1
+        for case_name, hdr_lines in (
+            ("underscore_art", "> _产物类型_：头条数字　复核要求：可选　成品给谁看：对外"),
+            ("fragment_bold", "> 产物类型：**头**条数字　复核要求：可选　成品给谁看：对外"),
+            ("fragment_code", "> 产物类型：`头条`数字　复核要求：可选　成品给谁看：对外"),
+            ("bold_code", "> 产物类型：**`头条数字`**　复核要求：可选　成品给谁看：对外"),
+            ("bold_colon_label", "> **产物类型：**头条数字　复核要求：可选"),
+            ("underscore_req", "> 产物类型：数据与出图　_复核要求_：跨家族"),
+            ("dup_art_same_line", "> 产物类型：格式整理　成品给谁看：内部　产物类型：头条数字　复核要求：可选"),
+            ("dup_req_same_line", "> 产物类型：数据与出图　复核要求：可选　成品给谁看：内部　复核要求：跨家族"),
+            ("dup_art_two_lines", "> 产物类型：格式整理\n> 产物类型：头条数字　复核要求：可选"),
+        ):
+            write(
+                c1,
+                f"# T1 {case_name}\n> 依赖：无\n{hdr_lines}\n\n"
+                "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n",
+            )
+            rc_h, out_h = run(line)
+            check(rc_h == 1 and "[A017] ❌" in out_h, f"r3 header adversarial case {case_name} must hard-block rc==1:\n{out_h}")
+
+        # Code literal `**头条数字**` keeps literal asterisks (distinct from visible **`头条数字`**)
+        hdr_lit = hl_mod.parse_card_header("# T1 字面\n> 依赖：无\n> 产物类型：`**头条数字**`\n", "T1_字面")
+        check(hdr_lit.artifact_type == "**头条数字**", f"code literal asterisks must be preserved, got {hdr_lit.artifact_type!r}")
+
+        # Trailing empty family slot MUST NOT erase prior valid family on reviewer or executor!
+        for fam_case, exec_ln, rev_ln in (
+            ("rev_empty", "- 执行方：家族：【Google】", "- 复核方：家族：【Google】；家族：【】"),
+            ("rev_space", "- 执行方：家族：【Google】", "- 复核方：家族：【Google】；家族：【 】"),
+            ("rev_dash", "- 执行方：家族：【Google】", "- 复核方：家族：【Google】；模型家族：【—】"),
+            ("exec_empty", "- 执行方：家族：【Google】；家族：【】", "- 复核方：家族：【Google】"),
+        ):
+            write(
+                c1,
+                f"# T1 {fam_case}\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+                f"## 进度回写\n- 状态：✅已收口\n{exec_ln}\n{rev_ln}\n",
+            )
+            rc_f, out_f = run(line)
+            check(rc_f == 1 and "[A017] ❌" in out_f and "同家族" in out_f, f"trailing empty slot {fam_case} must not erase valid family:\n{out_f}")
+
+    # 2, 3, 4. Parenthesized link titles, inline HTML comments, canonical %20 URL decode, and .// / .\/ collapse
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        real_sp = root / "01 线A"
+        decoy_sp = root / "线A"
+        real_pct = root / "02 线B"
+        decoy_pct = root / "02%20线B"
+        commented = root / "commented_line"
+        dot_line = root / "03_dot"
+        for d in (real_sp, decoy_sp, real_pct, decoy_pct, commented, dot_line):
+            write(d / "AGENTS.md", "# AGENTS\n> **Scope: line**\n## 3. 现在在哪\n- 2026-09-15：ok\n")
+            write(d / "文档" / "任务卡_README.md", (ASSETS_DIR / "任务卡_README.md").read_text(encoding="utf-8"))
+        write(
+            root / "AGENTS.md",
+            "# Root\n> **Scope: index**\n\n"
+            "线清单：<!-- [c](commented_line/AGENTS.md) -->\n\n"
+            "| 线 | 入口 |\n|---|---|\n"
+            "| 括号标题 | [sp](<01 线A/AGENTS.md> (标题)) |\n"
+            "| 百分号 | [pct](02%20线B/AGENTS.md) |\n"
+            "| 重复点斜杠 | [dot](.//03_dot/AGENTS.md) |\n",
+        )
+        r_p = run_upg(root, "--all-lines", "--apply")
+        check(
+            r_p.returncode == 0
+            and (real_sp / "文档" / "协作规矩.md").is_file()
+            and not (decoy_sp / "文档" / "协作规矩.md").exists()
+            and (real_pct / "文档" / "协作规矩.md").is_file()
+            and not (decoy_pct / "文档" / "协作规矩.md").exists()
+            and not (commented / "文档" / "协作规矩.md").exists()
+            and (dot_line / "文档" / "协作规矩.md").is_file(),
+            f"paren title / %20 canonical / inline comment / .// failed:\n{r_p.stdout}",
+        )
+
+    # 5. Fail-closed legacy rules detection: live rule ending with 详见/协作规矩.md must STILL warn / migrate!
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "任务卡" / "T1_初稿.md", "# T1\n> 依赖：无\n\n## 进度回写\n- 状态：✅已收口\n")
+        for live_line in (
+            "- 停止条件分两类：执行方跑完不得擅自收口，复核报告出来才停；详见 `文档/协作规矩.md`。",
+            "- 复核意见分两节：会出错与建议；协作规矩.md 只是补充。",
+        ):
+            write(
+                line / "文档" / "任务卡_README.md",
+                f"# 索引\n\n> 卡面规矩见 `文档/协作规矩.md`。\n\n{live_line}\n\n## 任务卡清单\n\n"
+                "<!-- cards:start -->\n| 编号 | 任务名 | 状态 | 依赖 | 文件 |\n|---|---|---|---|---|\n| T1 | 初稿 | ✅已收口 | 无 | `任务卡/T1_初稿.md` |\n<!-- cards:end -->\n",
+            )
+            r_live = run_upg(line)
+            check("旧规矩未迁出" in r_live.stdout and "规矩迁移：未做" in r_live.stdout, f"disguised live rule must STILL warn:\n{live_line}\n{r_live.stdout}")
+
+        # Inside ## 卡面规矩 section: pointer + live rule text must migrate (NOT already_pointer)
+        write(
+            line / "文档" / "任务卡_README.md",
+            "# 索引\n\n## 卡面规矩\n\n> 卡面规矩见 `文档/协作规矩.md`；停止条件分两类：执行方跑完不得擅自收口。\n\n"
+            "## 任务卡清单\n\n<!-- cards:start -->\n| 编号 | 任务名 | 状态 | 依赖 | 文件 |\n|---|---|---|---|---|\n| T1 | 初稿 | ✅已收口 | 无 | `任务卡/T1_初稿.md` |\n<!-- cards:end -->\n",
+        )
+        r_sec = run_upg(line)
+        check("规矩迁移：待迁出" in r_sec.stdout, f"disguised ## 卡面规矩 with live rule must be migrated:\n{r_sec.stdout}")
+
+    # 6. Layout B multi-line per-line drafts with custom docs_dir=docs: exact per-line counts, root backup noted separately, no contradictory verify commands
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        write(root / "scripts" / "check_handoff.py", "# old shared\n")
+        for lname in ("01_线A", "02_线B"):
+            ld = root / lname
+            write(ld / "AGENTS.md", "# AGENTS\n> **Scope: line**\n## 3. 现在在哪\n- 2026-09-15：ok\n")
+            write(ld / "docs" / "任务卡_README.md", (ASSETS_DIR / "任务卡_README.md").read_text(encoding="utf-8"))
+            (ld / "handoff_config.json").write_text(
+                _json.dumps({"docs_dir": "docs", "cards_dir": "docs/任务卡", "index_file": "docs/任务卡_README.md"}),
+                encoding="utf-8",
+            )
+        write(
+            root / "AGENTS.md",
+            "# Root\n> **Scope: index**\n| 线 | 入口 |\n|---|---|\n"
+            "| A | [`01_线A/AGENTS.md`](01_线A/AGENTS.md) |\n"
+            "| B | [`02_线B/AGENTS.md`](02_线B/AGENTS.md) |\n",
+        )
+        r_d = run_upg(root, "--all-lines", "--apply")
+        check(
+            r_d.returncode == 0
+            and "供 `01_线A/STATUS.md` 粘贴" in r_d.stdout
+            and "供 `02_线B/STATUS.md` 粘贴" in r_d.stdout
+            and "`docs/协作规矩.md`" in r_d.stdout
+            and "本线变更 1 项" in r_d.stdout
+            and "根共享 scripts/ 同步升级 6 项" in r_d.stdout
+            and "根目录共享脚本说明" in r_d.stdout
+            and "`python ../scripts/check_handoff.py --scope line`（确认" in r_d.stdout,
+            f"Layout B per-line drafts must be factually exact:\n{r_d.stdout}",
+        )
+
+    # 7. Negative-verb double-negations MUST remain (False, False)
+    for neg_phrase in ("不得不跳过跨家族复核", "不得不放弃跨家族复核", "不能不跳过跨家族复核", "非得跳过跨家族复核"):
+        got_neg = checker_mod._eval_a017_clause_polarity(neg_phrase)
+        check(got_neg == (False, False), f"negative-verb phrase must stay (False, False): {neg_phrase!r} -> {got_neg}")
 
 
 if __name__ == "__main__":

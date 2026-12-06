@@ -100,7 +100,7 @@ _A017_CLAUSE_SPLIT_RE = re.compile(
 _A017_DOUBLE_NEG_RE = re.compile(
     r"(?:"
     r"(?:不得|不能|不可|不应|切勿|严禁|禁止|绝不|决不|不要)[ \t\u3000]*(?:跳过|省略|省去|不做|免除|免去|取消|忽略|缺省)"
-    r"|(?:不得不|不能不|不可不|非得)[ \t\u3000]*(?:进行|开展|实施|安排|执行|做|走)?"
+    r"|(?:不得不|不能不|不可不)[ \t\u3000]*(?:进行|开展|实施|安排|执行|做|走)?(?![ \t\u3000]*(?:跳过|放弃|省略|省去|不做|免除|免去|取消|忽略|缺省))"
     r")"
 )
 _A017_NEG_OPERATOR_RE = re.compile(
@@ -109,6 +109,7 @@ _A017_NEG_OPERATOR_RE = re.compile(
     r"|不需要|不需|不须|不必|不用|不要求|不强制|不做|不走|不进行|不采用|不要|不(?=跨|异|独立)"
     r"|未要求|未强制"
     r"|免于|免做|免除|免去|(?<![避难未不幸任罢])免(?![费疫])"
+    r"|跳过|放弃"
     r"|可不做|可不|可免"
     r"|非强制性|非强制|非必须|(?<![是无])非(?![常法但议难凡洲遗])"
     r"|严禁|禁止|不得|切勿|请勿|勿|(?<![特分识区类级判甄鉴辨告个性国派组差有无离临送道错])别(?![人的处样称名致出])"
@@ -875,7 +876,9 @@ def advisories(
         heads = hl.extract_prompt_headings(text)
         has_exec = any("执行" in h for h in heads)
         has_rev = any("复核" in h for h in heads)
-        if hdr.review_requirement in ("独立", "跨家族"):
+        if hdr.duplicate_fields:
+            needs_rev = True
+        elif hdr.review_requirement in ("独立", "跨家族"):
             needs_rev = True
         elif hdr.review_requirement and hdr.review_requirement not in hl.VALID_REVIEW_REQUIREMENTS:
             needs_rev = True
@@ -1250,12 +1253,17 @@ def advisories(
         in_scope, need_cross, type_label, is_structured = classify_card_a017_detailed(text, hdr)
         snap = hl.parse_member_snapshot_families(text, root)
         invalid_rev_req = bool(hdr.review_requirement and hdr.review_requirement not in hl.VALID_REVIEW_REQUIREMENTS)
-        if not in_scope and not snap.has_snapshot and not invalid_rev_req:
+        has_dup_hdr = bool(hdr.duplicate_fields)
+        if not in_scope and not snap.has_snapshot and not invalid_rev_req and not has_dup_hdr:
             continue
 
         typed_closed_cnt += 1
         cid_label = hdr.card_id or fp.stem
         type_disp = (type_label[:24] + "…") if len(type_label) > 24 else (type_label or "成员快照")
+        if has_dup_hdr:
+            a017_hard_issues.append(
+                f"{cid_label} 卡头重复声明受控字段（{'、'.join(hdr.duplicate_fields)}），每项仅允许出现一次"
+            )
         if invalid_rev_req:
             a017_hard_issues.append(
                 f"{cid_label} 复核要求「{hdr.review_requirement}」不在受控枚举（可选｜独立｜跨家族）内，请修正拼写"

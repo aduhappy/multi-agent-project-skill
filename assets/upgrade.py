@@ -233,14 +233,34 @@ def _assert_never_protected(target: Path, root: Path, cfg: hl.HandoffConfig) -> 
         raise RuntimeError(f"安全拦截：upgrade.py 严禁写入任务卡目录内文件 {resolved}")
 
 
-_MIGRATION_NOTE_RE = re.compile(
-    r"(?:协作规矩\.md|已删除|已删|已移除|已移走|已移出|已迁移|已迁出|已迁入|迁至|迁到|移至|移到|统一见|详见|改见)"
+_PURE_DELETE_NOTE_RE = re.compile(
+    r"(?:已删除|已删|已移除|已移走|已移出|已迁移|已迁出|已迁入)"
+)
+_PURE_REDIRECT_NOTE_RE = re.compile(
+    r"(?:统一见|已迁入|迁入|改见|见)\s*`?[^。\n;；]*协作规矩\.md"
+)
+_LIVE_RULE_ACTION_RE = re.compile(
+    r"(?:不得|禁止|严禁|必须|只改|停下|继续|返工|会出错|NEEDS_FIX|\bPASS\b|只是补充|仍按|照旧|保留原)"
 )
 
 
 def _line_has_live_legacy_rules_sig(line: str) -> bool:
-    """True if line contains a legacy rules signature that is NOT merely a migration/deletion pointer note."""
-    return any(sig in line for sig in _LEGACY_RULES_SIGNATURES) and not bool(_MIGRATION_NOTE_RE.search(line))
+    """Fail-closed check: True if line contains a legacy rules signature unless it is purely a short deletion/redirect note."""
+    hit_sigs = [sig for sig in _LEGACY_RULES_SIGNATURES if sig in line]
+    if not hit_sigs:
+        return False
+    # Any actionable rule language or definition colon immediately after a signature is ALWAYS live
+    if _LIVE_RULE_ACTION_RE.search(line):
+        return True
+    for sig in hit_sigs:
+        if re.search(rf"{re.escape(sig)}[ \t\u3000]*[:：]", line):
+            return True
+    # Otherwise exempt ONLY short pure deletion/migration notes or direct redirect pointers to 协作规矩.md
+    if len(line.strip()) <= 100 and (
+        bool(_PURE_DELETE_NOTE_RE.search(line)) or bool(_PURE_REDIRECT_NOTE_RE.search(line))
+    ):
+        return False
+    return True
 
 
 def _is_already_rules_pointer(sec_lines: list[str]) -> bool:
@@ -249,6 +269,8 @@ def _is_already_rules_pointer(sec_lines: list[str]) -> bool:
         return False
     joined = "\n".join(body_non_empty)
     if "协作规矩.md" not in joined:
+        return False
+    if _LIVE_RULE_ACTION_RE.search(joined):
         return False
     return not any(_line_has_live_legacy_rules_sig(ln) for ln in body_non_empty)
 
@@ -265,25 +287,126 @@ def _index_has_rules_pointer(doc: hl.ParsedDoc) -> bool:
     return not any(_line_has_live_legacy_rules_sig(ln) for ln in vis_lines)
 
 
-def _sanitize_root_line_relpath(raw_p: str) -> Optional[str]:
+def _sanitize_root_line_relpath(raw_p: str, *, url_decode: bool = False) -> Optional[str]:
     """Validate and normalize a relative `<line>/AGENTS.md` path strictly inside root; return None if unsafe."""
     s = raw_p.strip()
     if not s or any(ch in s for ch in ("【", "】", "<", ">")):
         return None
-    p_slash = s.replace("\\", "/")
-    # Reject POSIX absolute, UNC (//...), Windows drive letters, and any '..' segment BEFORE stripping './'
-    if p_slash.startswith("/") or re.match(r"^[A-Za-z]:", p_slash):
-        return None
-    if ".." in p_slash.split("/"):
-        return None
-    while p_slash.startswith("./"):
-        p_slash = p_slash[2:]
-    if not p_slash or p_slash.startswith("/") or re.match(r"^[A-Za-z]:", p_slash):
-        return None
-    parts = [seg for seg in p_slash.split("/") if seg and seg != "."]
+    candidates = [s]
+    if url_decode and "%" in s:
+        decoded = urllib.parse.unquote(s)
+        if not decoded or any(ch in decoded for ch in ("【", "】", "<", ">")):
+            return None
+        candidates.append(decoded)
+    for cand in candidates:
+        p_slash = cand.replace("\\", "/")
+        # Reject POSIX absolute, UNC (//...), Windows drive letters, and any '..' segment BEFORE collapsing '.'
+        if p_slash.startswith("/") or re.match(r"^[A-Za-z]:", p_slash):
+            return None
+        if ".." in p_slash.split("/"):
+            return None
+    final_slash = candidates[-1].replace("\\", "/")
+    parts = [seg for seg in final_slash.split("/") if seg and seg != "."]
     if len(parts) < 2 or ".." in parts or parts[-1] != "AGENTS.md":
         return None
     return "/".join(parts)
+
+
+def _extract_and_blank_md_links(text: str) -> tuple[list[str], str]:
+    """Parse CommonMark inline link spans `](...)` (supporting `<dest>`, balanced parens, and `\"...\"`/`'...'`/`(...)` titles),
+    returning (destinations_ending_with_agents_md, text_with_all_link_spans_blanked)."""
+    dests: list[str] = []
+    chars = list(text)
+    n = len(text)
+    i = 0
+    while i < n - 1:
+        # Skip inline code spans so we don't misparse `](...)` inside code
+        if text[i] == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            ticks = text[i:j]
+            end_code = text.find(ticks, j)
+            if end_code != -1:
+                i = end_code + len(ticks)
+                continue
+        if text[i] == "]" and text[i + 1] == "(":
+            span_start = i
+            p = i + 2
+            while p < n and text[p] in " \t":
+                p += 1
+            dest = ""
+            ok = False
+            if p < n and text[p] == "<":
+                q = p + 1
+                while q < n and text[q] not in (">", "\r", "\n"):
+                    if text[q] == "\\" and q + 1 < n:
+                        q += 2
+                        continue
+                    q += 1
+                if q < n and text[q] == ">":
+                    dest = text[p + 1 : q].strip()
+                    p = q + 1
+                    ok = True
+            else:
+                q = p
+                depth = 0
+                while q < n and text[q] not in (" ", "\t", "\r", "\n"):
+                    ch = text[q]
+                    if ch == "\\" and q + 1 < n:
+                        q += 2
+                        continue
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        if depth == 0:
+                            break
+                        depth -= 1
+                    q += 1
+                if q > p and depth == 0:
+                    dest = text[p:q].strip()
+                    p = q
+                    ok = True
+            if ok:
+                while p < n and text[p] in " \t":
+                    p += 1
+                # Optional CommonMark title: "...", '...', or (...)
+                if p < n and text[p] in ('"', "'", "("):
+                    closer = ")" if text[p] == "(" else text[p]
+                    p += 1
+                    while p < n and text[p] not in (closer, "\r", "\n"):
+                        if text[p] == "\\" and p + 1 < n:
+                            p += 2
+                            continue
+                        p += 1
+                    if p < n and text[p] == closer:
+                        p += 1
+                        while p < n and text[p] in " \t":
+                            p += 1
+                    else:
+                        ok = False
+                if ok and p < n and text[p] == ")":
+                    span_end = p + 1
+                    if dest and re.search(r"[/\\]AGENTS\.md$", dest):
+                        dests.append(dest)
+                    for k in range(span_start, span_end):
+                        if chars[k] not in ("\r", "\n"):
+                            chars[k] = " "
+                    i = span_end
+                    continue
+            # Fail-closed: blank unparsed `](...)` up to closing `)` on same line so bare-text fallback never slices inside it
+            line_end = text.find("\n", i + 2)
+            if line_end == -1:
+                line_end = n
+            close_p = text.find(")", i + 2, line_end)
+            if close_p != -1:
+                for k in range(span_start, close_p + 1):
+                    if chars[k] not in ("\r", "\n"):
+                        chars[k] = " "
+                i = close_p + 1
+                continue
+        i += 1
+    return dests, "".join(chars)
 
 
 def discover_root_index_lines(root: Path) -> tuple[bool, list[tuple[str, Path]], list[str]]:
@@ -309,15 +432,19 @@ def discover_root_index_lines(root: Path) -> tuple[bool, list[tuple[str, Path]],
         return False, [], []
 
     root_res = root.resolve()
-    raw_matches: list[str] = []
-    seen_raw: set[str] = set()
+    raw_matches: list[tuple[str, bool]] = []  # (raw_path, is_md_link)
+    seen_raw: set[tuple[str, bool]] = set()
 
-    def _consume(pattern: str, buf: str) -> str:
+    def _add_match(val: str, is_link: bool) -> None:
+        v = val.strip()
+        key = (v, is_link)
+        if v and key not in seen_raw:
+            seen_raw.add(key)
+            raw_matches.append(key)
+
+    def _consume(pattern: str, buf: str, *, is_link: bool = False) -> str:
         def _repl(m: re.Match[str]) -> str:
-            val = m.group(1).strip()
-            if val and val not in seen_raw:
-                seen_raw.add(val)
-                raw_matches.append(val)
+            _add_match(m.group(1), is_link)
             return " " * (m.end() - m.start())
 
         return re.sub(pattern, _repl, buf)
@@ -325,32 +452,25 @@ def discover_root_index_lines(root: Path) -> tuple[bool, list[tuple[str, Path]],
     for b in doc.blocks:
         if b.kind in ("fenced_code", "indented_code", "html_comment"):
             continue
-        work = b.raw_text
-        # 1) Markdown angle-bracket link destination: [text](<path with spaces/AGENTS.md>)
-        work = _consume(r"\]\(\s*<([^>\r\n]+[/\\]AGENTS\.md)>(?:\s+[\"'][^\"']*[\"'])?\s*\)", work)
-        # 2) Standard Markdown link destination: [text](path/AGENTS.md)
-        work = _consume(r"\]\(\s*([^)\s\r\n]+[/\\]AGENTS\.md)(?:\s+[\"'][^\"']*[\"'])?\s*\)", work)
-        # 3) Inline backtick code span: `path/AGENTS.md`
-        work = _consume(r"`([^`\r\n]+[/\\]AGENTS\.md)`", work)
-        # 4) Whole bare non-whitespace token (preserves leading /, ../, C:/ so unsafe paths are rejected, never sliced)
-        _consume(r"(?:^|(?<=[\s(\[<>`'\"|，,；;]))([^\s()\[\]<>`'\"|，,；;]+[/\\]AGENTS\.md)(?=$|[\s)\[<>`'\"|，,；;。])", work)
+        # Strip inline HTML comments (via parsed line_inlines) while keeping raw backticks and Markdown links
+        work = b.visible_text(include_code=True)
+        # 1) CommonMark inline links `](...)` (handles <space>, balanced parens, "..."/'...'/(...) titles, fail-closed blanking)
+        link_dests, work = _extract_and_blank_md_links(work)
+        for ld in link_dests:
+            _add_match(ld, True)
+        # 2) Inline backtick code spans: `path/AGENTS.md`
+        work = _consume(r"`([^`\r\n]+[/\\]AGENTS\.md)`", work, is_link=False)
+        # 3) Whole bare non-whitespace token (preserves leading /, ../, C:/ so unsafe paths are rejected, never sliced)
+        _consume(r"(?:^|(?<=[\s(\[<>`'\"|，,；;]))([^\s()\[\]<>`'\"|，,；;]+[/\\]AGENTS\.md)(?=$|[\s)\[<>`'\"|，,；;。])", work, is_link=False)
 
     existing: list[tuple[str, Path]] = []
     missing: list[str] = []
     seen_dirs: set[Path] = set()
-    for raw_p in sorted(raw_matches):
-        rel_cand = _sanitize_root_line_relpath(raw_p)
+    for raw_p, is_link in sorted(raw_matches):
+        rel_cand = _sanitize_root_line_relpath(raw_p, url_decode=is_link)
         if rel_cand is None:
             continue
-        if "%" in rel_cand and _sanitize_root_line_relpath(urllib.parse.unquote(rel_cand)) is None:
-            continue
         cand_ag = (root_res / rel_cand).resolve()
-        if not cand_ag.is_file() and "%" in rel_cand:
-            unq = _sanitize_root_line_relpath(urllib.parse.unquote(rel_cand))
-            if unq is not None:
-                unq_ag = (root_res / unq).resolve()
-                if unq_ag.is_file():
-                    cand_ag = unq_ag
         try:
             rel_ag = cand_ag.relative_to(root_res)
         except ValueError:
@@ -1214,16 +1334,20 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         total_writes = 0
         changed_lines: list[str] = []
-        changed_docs_dirs: set[str] = set()
-        line_own_scripts_flags: list[bool] = []
+        changed_line_drafts: list[tuple[str, int, str, str, bool]] = []  # (rel_dir, writes, docs_dir, backup_rel, uses_parent_scripts)
         warn_details: list[str] = []
         has_shared_root_scripts = _has_skill_scripts(root)
+        root_writes_cnt = 0
+        root_backup_rel = ""
         if has_shared_root_scripts:
-            root_writes, _ = _plan_and_run_root_scripts_only(root, apply=args.apply, assets_dir=assets_dir, cur_day=cur_day)
-            total_writes += len(root_writes)
+            root_writes, root_bak_dir = _plan_and_run_root_scripts_only(root, apply=args.apply, assets_dir=assets_dir, cur_day=cur_day)
+            root_writes_cnt = len(root_writes)
+            total_writes += root_writes_cnt
             if root_writes:
                 changed_lines.append("scripts/(根共享)")
-            print(f"| `scripts/`（根共享） | {len(root_writes)} 项 | — | — | 无 |")
+                if root_bak_dir is not None:
+                    root_backup_rel = root_bak_dir.relative_to(root).as_posix() + "/"
+            print(f"| `scripts/`（根共享） | {root_writes_cnt} 项 | — | — | 无 |")
         for rel_dir, line_dir in found_lines:
             inc_scripts = (not has_shared_root_scripts) or _has_skill_scripts(line_dir)
             line_cfg = hl.load_handoff_config(line_dir)
@@ -1233,8 +1357,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             total_writes += len(lrep.writes)
             if lrep.writes:
                 changed_lines.append(rel_dir)
-                changed_docs_dirs.add(line_cfg.docs_dir)
-                line_own_scripts_flags.append(inc_scripts)
+                lbak_rel = (lrep.backup_dir.relative_to(line_dir).as_posix() + "/") if lrep.backup_dir is not None else ""
+                uses_parent_scripts = has_shared_root_scripts and (not inc_scripts)
+                changed_line_drafts.append((rel_dir, len(lrep.writes), line_cfg.docs_dir, lbak_rel, uses_parent_scripts))
             r_map = {"migrated": "已迁出" if lrep.applied else "待迁出", "already_pointer": "已完成", "not_found": "未做", "no_index": "无索引"}
             c_map = {"added": "待加标记" if not lrep.applied else "已加标记", "already_marked": "已有标记", "not_found": "未找到", "malformed": "格式有误", "no_index": "无索引"}
             alerts: list[str] = []
@@ -1258,27 +1383,36 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"  - {wd}")
         print(f"\n多线汇总：扫描 {len(found_lines)} 条线，累计文件变更 {total_writes} 项" + (f"（涉及：{'、'.join(changed_lines)}）" if changed_lines else "（全部已是最新状态）") + "。")
         if args.apply and total_writes > 0:
-            batch_docs_prefix = next(iter(changed_docs_dirs)) if len(changed_docs_dirs) == 1 else "<docs_dir>"
-            batch_rules_rel = f"{batch_docs_prefix}/{hl.RULES_FILENAME}"
-            uses_parent_scripts = has_shared_root_scripts and not (line_own_scripts_flags and all(line_own_scripts_flags))
-            print("\n--- 可直接粘贴的 STATUS.md 交接段草稿（各变更线按需微调贴入） ---")
-            draft_txt = _format_handoff_draft(
-                cur_day,
-                __version__,
-                total_writes,
-                f"各线 {batch_docs_prefix}/_作废/升级前_{cur_day.isoformat()}/",
-                rules_rel=batch_rules_rel,
-                check_cmd="python ../scripts/check_handoff.py --scope line"
-                if uses_parent_scripts
-                else "python scripts/check_handoff.py --scope line",
-                scope_note=f"共 {len(changed_lines)} 处变更",
-            )
-            if uses_parent_scripts:
-                draft_txt = draft_txt.replace(
-                    "（确认 0 FAIL 且 `[A016] ✅`）。",
-                    "与根索引 `python scripts/check_handoff.py --scope index`（确认 0 FAIL 且 `[A016] ✅`）。",
+            if root_writes_cnt > 0:
+                print(
+                    f"\n根目录共享脚本说明：`scripts/` 更新 {root_writes_cnt} 项"
+                    + (f"（备份于 `{root_backup_rel}`）" if root_backup_rel else "")
+                    + "；请在课题根目录运行 `python scripts/check_handoff.py --scope index` 自检根索引。"
                 )
-            print(draft_txt)
+            if changed_line_drafts:
+                print("\n--- 可直接粘贴的各线 STATUS.md 交接段草稿 ---")
+                for rel_dir, lwrites, ldocs_dir, lbak_rel, uses_parent_scripts in changed_line_drafts:
+                    depth_prefix = "../" * len(Path(rel_dir).parts)
+                    chk_cmd = f"python {depth_prefix}scripts/check_handoff.py --scope line" if uses_parent_scripts else "python scripts/check_handoff.py --scope line"
+                    extra_note = ""
+                    if uses_parent_scripts and root_writes_cnt > 0:
+                        extra_note = f"根共享 scripts/ 同步升级 {root_writes_cnt} 项" + (f"（备份于 `{depth_prefix}{root_backup_rel}`）" if root_backup_rel else "")
+                    print(f"\n### 供 `{rel_dir}/STATUS.md` 粘贴：")
+                    line_draft = _format_handoff_draft(
+                        cur_day,
+                        __version__,
+                        lwrites,
+                        lbak_rel,
+                        rules_rel=f"{ldocs_dir}/{hl.RULES_FILENAME}",
+                        check_cmd=chk_cmd,
+                        scope_note=rel_dir,
+                    )
+                    if extra_note:
+                        line_draft = line_draft.replace(
+                            f"（变更 {lwrites} 项",
+                            f"（本线变更 {lwrites} 项，{extra_note}",
+                        )
+                    print(line_draft)
         return 0
 
     is_idx_hint, hint_lines, _ = discover_root_index_lines(root)
