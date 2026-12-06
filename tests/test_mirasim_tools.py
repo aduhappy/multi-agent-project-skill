@@ -3195,6 +3195,93 @@ class TestDispatchExecutor(MirasimToolsTestBase):
         ledger_after = json.loads(ledger_path.read_text(encoding="utf-8"))
         self.assertEqual(ledger_after["records"][d["fp"]]["status"], "failure")
 
+    def test_dispatch_swarm_auto_activate_and_optional_models(self) -> None:
+        ws = self.make_workspace(card_id="TSWM", card_text=make_card_text(card_id="TSWM", status="⬜可派"))
+
+        # 1) --swarm without --swarm-models: lets coordinator autonomously select suitable subagents
+        p_dry = self.run_script(
+            DISPATCH_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TSWM",
+                "--agent", "antigravity", "--model", "gemini-4-neon", "--effort", "high",
+                "--swarm", "--mode", "mcp-lock", "--dry-run",
+                "--state-dir", str(self.state_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_dry.returncode, 0, msg=p_dry.stderr)
+        dry = json.loads(p_dry.stdout)
+        self.assertTrue(dry["contract"].get("swarm"))
+        self.assertNotIn("swarm_models", dry["contract"])
+
+        p_lock = self.run_script(
+            DISPATCH_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TSWM",
+                "--confirm-nonce", dry["nonce"],
+                "--state-dir", str(self.state_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_lock.returncode, 0, msg=p_lock.stderr)
+        locked = json.loads(p_lock.stdout)
+        prompt_text = locked["mcp_payload"]["args"]["prompt"]
+        self.assertTrue(prompt_text.startswith("/swarm [dispatch_ref:"))
+        self.assertIn("自主决定", prompt_text)
+        self.assertNotIn("严禁纳入白名单外模型家族", prompt_text)
+
+        # Void so we can test explicit --swarm-models and mismatch guard
+        p_void = self.run_script(
+            DISPATCH_SCRIPT,
+            ["--void", locked["fp"], "--reason", "test swarm_models", "--state-dir", str(self.state_dir)],
+        )
+        self.assertEqual(p_void.returncode, 0, msg=p_void.stderr)
+
+        # 2) Non-antigravity + --swarm must be blocked
+        p_bad_agent = self.run_script(
+            DISPATCH_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TSWM",
+                "--agent", "codex", "--swarm", "--dry-run",
+                "--state-dir", str(self.state_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertNotEqual(p_bad_agent.returncode, 0)
+        self.assertIn("antigravity", p_bad_agent.stderr)
+
+        # 3) Explicit --swarm-models locked in contract and mismatch rejected
+        p_dry2 = self.run_script(
+            DISPATCH_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TSWM",
+                "--agent", "antigravity", "--model", "gemini-4-neon", "--effort", "high",
+                "--swarm", "--swarm-models", "gemini-4-neon-high,gemini-4-carbon-medium",
+                "--mode", "mcp-lock", "--dry-run",
+                "--state-dir", str(self.state_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_dry2.returncode, 0, msg=p_dry2.stderr)
+        dry2 = json.loads(p_dry2.stdout)
+        self.assertEqual(
+            dry2["contract"].get("swarm_models"),
+            ["gemini-4-neon-high", "gemini-4-carbon-medium"],
+        )
+
+        p_mismatch = self.run_script(
+            DISPATCH_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TSWM",
+                "--confirm-nonce", dry2["nonce"],
+                "--swarm-models", "gemini-4-neon-high",
+                "--state-dir", str(self.state_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertNotEqual(p_mismatch.returncode, 0)
+        self.assertIn("--swarm-models", p_mismatch.stderr)
+
     def test_opensource_hygiene_lf_stdlib_and_no_auto_answer(self) -> None:
         import re
         hardcoded_path_re = re.compile(

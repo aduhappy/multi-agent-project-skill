@@ -7,7 +7,7 @@
 | 文件 | 用途 | 是否提交仓库 |
 |:--|:--|:--|
 | `trigger_review.py` | 跨工作区三轨自动独立复核派发器（模式 A 频道隔离线程 ＋ 模式 B 新窗 `prompt` 自动兜底 ＋ 模式 C `--mode mcp-lock` 主控 MCP 托管可监控复核，含 `--commit`/`--fail`/`--status`/`--reconcile`/`--void`；支持多线父目录 `check_handoff.py`、多家族集合互斥、`UNKNOWN` 硬阻断与快照超集核验） | ✅ 开源随仓 |
-| `dispatch_executor.py` | 两阶段确认门控的原子幂等新窗口执行派发器（`--dry-run` 128-bit `nonce` / `--confirm-nonce` 核销 / 卡级＋幂等双 `O_EXCL` 锁 / `--mode cli\|mcp-lock` / `--status` / `--reconcile` 含 orphan-lock 回收 / `--void`） | ✅ 开源随仓 |
+| `dispatch_executor.py` | 两阶段确认门控的原子幂等新窗口执行派发器（`--dry-run` 128-bit `nonce` / `--confirm-nonce` 核销 / 卡级＋幂等双 `O_EXCL` 锁 / `--mode cli\|mcp-lock` / `--swarm` 原生 Swarm 自动激活与可选 `--swarm-models` / `--status` / `--reconcile` 含 orphan-lock 回收 / `--void`） | ✅ 开源随仓 |
 | `review-assistants.example.json` | 外置复核助手与降级模型配置模板（零私人数据，复制为 `~/.mirasim/review-assistants.json` 后按本机环境修改） | ✅ 开源随仓 |
 
 ## 快速安装
@@ -48,8 +48,8 @@ python ~/.mirasim/tools/trigger_review.py --status --card T1
 python ~/.mirasim/tools/trigger_review.py --reconcile
 python ~/.mirasim/tools/trigger_review.py --void <FP> --reason "<说明>"
 
-# 干跑生成执行派发确认令牌（仅落盘 nonce，不开窗）
-python ~/.mirasim/tools/dispatch_executor.py --workspace "<WS>" --card T1 --agent antigravity --dry-run
+# 干跑生成执行派发确认令牌（仅落盘 nonce，不开窗；可加 --swarm 自动激活新窗原生 Swarm 并由执行方自主选模）
+python ~/.mirasim/tools/dispatch_executor.py --workspace "<WS>" --card T1 --agent antigravity [--swarm] --dry-run
 ```
 
-完整协议、`/swarm` 白名单规范与崩溃对账细则见 `references/mirasim.md`。
+完整协议、`/swarm` 灵活协同规范与崩溃对账细则见 `references/mirasim.md`。

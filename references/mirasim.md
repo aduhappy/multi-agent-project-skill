@@ -15,7 +15,7 @@
 
 | 能力模块 | 脚本位置（用户本机） | 核心职责 |
 |:--|:--|:--|
-| **确认后原子开窗派发执行方** | `~/.mirasim/tools/dispatch_executor.py` | 两阶段确认（`--dry-run` 128-bit `nonce`/30 min + 全字段 `contract_sha256`/`contract_hmac` 绑定 → `--confirm-nonce` 核销）、双 `O_EXCL` 锁（卡级锁＋幂等锁）、账本级 `O_EXCL` 事务锁（`<ledger>.lock`）、`--mode cli\|mcp-lock`（脱管持锁 `detached_hold=True` + `hold_ttl_sec` 宽限保护）、`--reconcile` 崩溃与 orphan-lock 回收、`--void` |
+| **确认后原子开窗派发执行方** | `~/.mirasim/tools/dispatch_executor.py` | 两阶段确认（`--dry-run` 128-bit `nonce`/30 min + 全字段 `contract_sha256`/`contract_hmac` 绑定 → `--confirm-nonce` 核销）、双 `O_EXCL` 锁（卡级锁＋幂等锁）、账本级 `O_EXCL` 事务锁（`<ledger>.lock`）、`--mode cli\|mcp-lock`（脱管持锁 `detached_hold=True` + `hold_ttl_sec` 宽限保护）、`--swarm`（新窗首行自动注入 `/swarm ` 激活原生 Swarm 面板，可选 `--swarm-models`）、`--reconcile` 崩溃与 orphan-lock 回收、`--void` |
 | **三轨跨家族自动派审** | `~/.mirasim/tools/trigger_review.py` | 严格 `🟡待复核` 闸门、多线父目录 `../scripts/check_handoff.py` 核验、多家族集合互斥（支持裸斜杠 `Google/Anthropic` 等多分隔符）、`UNKNOWN` 硬阻断、`/swarm` 快照超集核验、账本级 `O_EXCL` 事务锁（`<state_path>.lock`）；支持 **模式 A（频道隔离线程）**、**模式 B（新窗 `prompt` 兜底）** 与 **模式 C（`--mode mcp-lock` 主控 MCP 托管可监控复核，含 `detached_hold` 宽限＋`--commit`/`--fail`/`--status`/`--reconcile`/`--void` 全套运维子命令）** |
 | **外置私人助手映射** | `~/.mirasim/review-assistants.json` | 存放每位用户各自的复核助手名称、`uid`、家族与降级 `agent/model/effort`（**严禁提交进公开仓库**；仓库仅提供脱敏模板 `review-assistants.example.json`） |
 
@@ -40,9 +40,10 @@
      --agent antigravity \
      --model gemini-4-neon \
      --effort high \
+     [--swarm] [--swarm-models "model-a,model-b"] \
      --dry-run
    ```
-   - 自动校验：卡面顶格状态为 `⬜可派`（G2）、`agent` 已安装且 `model` 命中 `catalog` 且路由未触碰 `ownOnly`（G3）、非 Git 目录禁止 `--worktree`/`--branch`（G4）。
+   - 自动校验：卡面顶格状态为 `⬜可派`（G2）、`agent` 已安装且 `model` 命中 `catalog` 且路由未触碰 `ownOnly`（G3）、非 Git 目录禁止 `--worktree`/`--branch`（G4）；传 `--swarm` 时校验 `agent == antigravity`，自动在新窗首行注入 `/swarm ` 激活原生 Swarm 面板（不传 `--swarm-models` 时允许协调者按需从宿主可用模型池自主选择合适子代理；传了则将其一并纳入签名约束）。
    - 生成 128-bit 一次性 `nonce`（默认 30 分钟过期），基于本状态目录自动生成的随机 256-bit `hmac.key` 对全字段规范化合同（含 `nonce/issued_at/expires_at/route/branch/worktree/mode/agent/model/effort/card/exec_prompt_sha`）计算 `contract_sha256` 与 `contract_hmac`，原子持久化至 `~/.mirasim/dispatch-confirmations/<nonce>.json`；核销时改任一受保护字段（如延长 `expires_at` 或篡改 `route`）均硬阻断。
    - **主控必须向用户展示摘要并停下等待用户显式确认**（含 `nonce`、目标卡号、锁定模型与工作区）。
 
@@ -139,12 +140,16 @@ python ~/.mirasim/tools/trigger_review.py --workspace "<WORKSPACE_ABS_PATH>" --c
 
 ---
 
-## 4. `/swarm` 显式白名单授权与脱敏快照约定
+## 4. `/swarm` 灵活协同、自主选模与三条安全底线
 
-当用户在支持原生 `/swarm` 的宿主中启动蜂群执行任务卡时，必须同时满足四条边界：
+本技能**不限制是否使用 `/swarm`**——无论是用户手动开启，还是由主控经 `dispatch_executor.py --swarm`（确认 `nonce` 后在新窗首行注入 `/swarm ` 自动点亮原生 Swarm 面板）派发，均鼓励按任务特点高效协作，同时优化使用方式并守住三条安全底线：
 
-1. **显式模型白名单授权**：不得仅写模糊的“允许自主选模”；必须在用户口令或任务卡派发提示词中显式列明允许选用的具体模型白名单（仅限当前宿主 `/swarm` 模型池内可用模型），协调者不得越界选用名单外模型。
-2. **收尾 `kill` 前强制落盘脱敏成员快照**：在 `kill` 任何 worker 之前，调用 `swarm(action="status")` 导出零凭据脱敏 JSON 快照至本卡运行目录及备份目录，并在卡面执行方行登记：
+1. **按需拆分、允许执行方自主选择合适的子代理**：
+   - 不强制预拆固定工位，也**不为了用 swarm 而硬拆**：简单或强耦合任务协调者可直接完成或只配 1 个轻量辅助/质检员；可并行或多维度任务再按需拉起 worker；
+   - **子代理选模权下放协调者**：未显式传 `--swarm-models` 约束时，允许协调者根据子任务性质从当前宿主 `/swarm` 可用模型池中择优选用合适子代理（例如核心建模/编码/精修用强模型，检索/批量扫描/格式核对用轻量快模型）；若用户显式指定了 `--swarm-models` 集合，则严格在指定集合内选模；
+   - **预留异家族复核空间**：跨家族选用子代理时，须注意避让本卡预期的外部独立复核助手家族，避免把可用异家族全部占用导致无法通过跨家族互斥门控。
+2. **写隔离底线（防并发踩踏）**：Git 仓库多 worker 并行写优先使用 `workspace:"share"|"branch"`；无 `.git` 的非 Git 工作区仅做只读并行或严格互不相交的文件产出；无论是否 Git 工作区，`STATUS.md` 与任务卡「进度回写」均须由协调者单点独占写入。
+3. **收尾 `kill` 前强制落盘脱敏成员快照（透明可审计）**：在 `kill` 任何 worker 之前，调用 `swarm(action="status")` 导出零凭据脱敏 JSON 快照至本卡运行目录，并在卡面执行方行如实登记全部实际参与的模型与家族集合（供 `trigger_review.py` 自动校验快照超集与跨家族互斥，绝不漏报）：
    ```text
    - 执行方：已完成（工具：Antigravity /swarm｜模型：Model-A + Model-B｜家族：【Google+Anthropic】｜Swarm快照：runs/<card>/swarm_status_snapshot.json｜日期：YYYY-MM-DD）
    ```
@@ -155,12 +160,11 @@ python ~/.mirasim/tools/trigger_review.py --workspace "<WORKSPACE_ABS_PATH>" --c
      "card": "Txx",
      "coordinator_model": "gemini-4-neon-high",
      "members": [
-       {"name": "worker-1", "model": "claude-sonnet-5-5-medium", "family": "Anthropic", "state": "waiting"}
+       {"name": "worker-1", "model": "gemini-4-carbon-medium", "family": "Google", "state": "waiting"}
      ]
    }
    ```
-3. **非 Git 工作区文件分区铁律**：无 `.git` 的工作区无法使用 `workspace:"share"|"branch"`，`/swarm` 仅限只读并行或严格互不相交的文件产出，且 `STATUS.md` 与任务卡「进度回写」必须由协调者单点独占写入。
-4. **内部自检绝不替代冷读复核**：Swarm 内部 verifier 共享公共消息板且受协调者调度，仅属执行侧内部质检，**严禁替代外部零上下文、跨家族集合互斥的独立复核**。
+4. **内部自检绝不替代外部冷读复核**：Swarm 内部 verifier 共享公共消息板且受协调者调度，仅属执行侧内部质检，**严禁替代外部零上下文、跨家族集合互斥的独立复核**。
 
 ---
 

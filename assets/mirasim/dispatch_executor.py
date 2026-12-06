@@ -95,9 +95,33 @@ CONTRACT_SIGNED_FIELDS: tuple[str, ...] = (
     "created_at",
     "expires_at",
 )
-CONTRACT_ALLOWED_KEYS: frozenset[str] = frozenset(CONTRACT_SIGNED_FIELDS) | frozenset(
-    {"contract_sha256", "contract_hmac", "used", "used_at"}
+CONTRACT_OPTIONAL_SIGNED_FIELDS: tuple[str, ...] = (
+    "swarm",
+    "swarm_models",
 )
+DEFAULT_SWARM_MODELS: tuple[str, ...] = (
+    "gemini-4-neon-high",
+    "gemini-4-carbon-medium",
+    "gemini-4-hydrogen-low",
+)
+CONTRACT_ALLOWED_KEYS: frozenset[str] = (
+    frozenset(CONTRACT_SIGNED_FIELDS)
+    | frozenset(CONTRACT_OPTIONAL_SIGNED_FIELDS)
+    | frozenset({"contract_sha256", "contract_hmac", "used", "used_at"})
+)
+
+
+def parse_swarm_models(raw: str | None) -> list[str] | None:
+    if raw is None or not raw.strip():
+        return None
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    if not items:
+        raise SystemExit("[ERROR] --swarm-models 不能为空列表。")
+    deduped: list[str] = []
+    for item in items:
+        if item not in deduped:
+            deduped.append(item)
+    return deduped
 
 
 def utc_now() -> datetime:
@@ -326,6 +350,9 @@ def load_hmac_key_readonly(key_path: Path) -> bytes:
 def compute_contract_integrity(contract: dict[str, Any], hmac_key: bytes) -> tuple[str, str]:
     """Compute canonical SHA-256 and HMAC-SHA256 over the full confirmation contract."""
     payload = {field: contract[field] for field in CONTRACT_SIGNED_FIELDS}
+    for opt_field in CONTRACT_OPTIONAL_SIGNED_FIELDS:
+        if opt_field in contract:
+            payload[opt_field] = contract[opt_field]
     canonical = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
@@ -695,6 +722,8 @@ def compute_keys(
     route: str | None = None,
     worktree: bool = False,
     branch: str | None = None,
+    swarm: bool = False,
+    swarm_models: list[str] | None = None,
 ) -> tuple[str, str]:
     resolved_card = str(card_path.resolve())
     card_key = hashlib.sha256(resolved_card.encode("utf-8")).hexdigest()[:16]
@@ -703,6 +732,9 @@ def compute_keys(
         f"{effort or ''}|{assistant or ''}|{round_num}|"
         f"{route or ''}|{int(bool(worktree))}|{branch or ''}"
     )
+    if swarm:
+        models_part = ",".join(swarm_models or [])
+        raw_fp += f"|swarm=1|{models_part}"
     fp = hashlib.sha256(raw_fp.encode("utf-8")).hexdigest()[:16]
     return card_key, fp
 
@@ -756,6 +788,8 @@ def build_dispatch_prompt(
     agent: str,
     model: str | None,
     effort: str | None,
+    swarm: bool = False,
+    swarm_models: list[str] | None = None,
 ) -> str:
     ident_parts = [f"agent={agent}"]
     if model:
@@ -763,6 +797,30 @@ def build_dispatch_prompt(
     if effort:
         ident_parts.append(f"effort={effort}")
     ident = ", ".join(ident_parts)
+    if swarm:
+        if swarm_models:
+            whitelist_line = (
+                f"子代理模型约束：[{', '.join(swarm_models)}]（须在指定模型集合内按需择优）\n"
+            )
+        else:
+            whitelist_line = (
+                "子代理选择策略：允许协调者根据任务复杂度与子任务性质，自主决定是否拆分 worker、"
+                "分工角色及从当前宿主 /swarm 可用模型池中选择合适的子代理模型（简单或强耦合任务可直接完成，不必硬拆；"
+                "若跨家族选用子代理，须为后续外部独立复核预留异家族空间）。\n"
+            )
+        return (
+            f"/swarm [dispatch_ref:{client_ref}]\n"
+            f"任务卡路径：{card_path}（相对路径：{rel_card}）\n"
+            f"工作区：{ws}\n"
+            f"锁定执行身份：{ident}（/swarm 协同模式）\n"
+            f"{whitelist_line}\n"
+            f"请作为【{card_id}】独立执行方，先读取工作区 AGENTS.md、协作规矩及上述任务卡全文，"
+            f"严格按卡面「## 📋 执行方派发提示词」与 🔒 硬约束完成任务并自检交回。\n"
+            f"/swarm 协同纪律：① Git 仓库并行写优先使用 workspace:\"share\"/\"branch\"，非 Git 工作区仅做只读并行或文件互不相交写入，"
+            f"STATUS.md 与任务卡「进度回写」由协调者单点独占写入；"
+            f"② kill worker 前必须落盘脱敏 swarm(action=\"status\") JSON 快照并在卡面执行方行如实登记全部参与模型与家族集合；"
+            f"③ Swarm 内部 verifier 仅作执行侧自检，绝不替代外部冷读跨家族独立复核。"
+        )
     return (
         f"[dispatch_ref:{client_ref}]\n"
         f"任务卡路径：{card_path}（相对路径：{rel_card}）\n"
@@ -786,6 +844,16 @@ def handle_dry_run(args: argparse.Namespace, paths: dict[str, Path]) -> int:
     resolved_agent, cap_info = check_capability_and_route(
         mirasim_cmd, args.port, args.agent, args.model, args.route, args.assistant
     )
+    if args.swarm_models is not None and not args.swarm:
+        raise SystemExit("[BLOCKED] --swarm-models 仅可与 --swarm 同时使用。")
+    swarm_enabled = bool(args.swarm)
+    swarm_models: list[str] | None = None
+    if swarm_enabled:
+        if resolved_agent != "antigravity":
+            raise SystemExit(
+                f"[BLOCKED] --swarm 仅支持 antigravity 智能体，当前解析为 {resolved_agent}。"
+            )
+        swarm_models = parse_swarm_models(args.swarm_models)
     git_info = check_git_worktree_gate(ws, args.worktree, args.branch, args.allow_dirty_worktree)
 
     card_key, fp = compute_keys(
@@ -799,6 +867,8 @@ def handle_dry_run(args: argparse.Namespace, paths: dict[str, Path]) -> int:
         route=args.route,
         worktree=bool(args.worktree),
         branch=args.branch,
+        swarm=swarm_enabled,
+        swarm_models=swarm_models,
     )
 
     nonce = secrets.token_hex(16)  # 128-bit cryptographic one-time nonce
@@ -829,6 +899,10 @@ def handle_dry_run(args: argparse.Namespace, paths: dict[str, Path]) -> int:
         "used": False,
         "used_at": None,
     }
+    if swarm_enabled:
+        contract["swarm"] = True
+        if swarm_models is not None:
+            contract["swarm_models"] = swarm_models
     hmac_key = get_or_create_hmac_key(paths["hmac_key"])
     contract_sha256, contract_hmac = compute_contract_integrity(contract, hmac_key)
     contract["contract_sha256"] = contract_sha256
@@ -950,6 +1024,13 @@ def consume_nonce_atomically(
         raise SystemExit("[BLOCKED] G1 --mode 与确认摘要不一致。")
     if args.round_explicit and int(args.round) != int(contract.get("round", 1)):
         raise SystemExit("[BLOCKED] G1 --round 与确认摘要不一致。")
+    if args.swarm and not contract.get("swarm"):
+        raise SystemExit("[BLOCKED] G1 --swarm 与确认摘要不一致（干跑未授权 --swarm）。")
+    if args.swarm_models is not None:
+        if not contract.get("swarm"):
+            raise SystemExit("[BLOCKED] G1 --swarm-models 与确认摘要不一致（干跑未授权 --swarm）。")
+        if parse_swarm_models(args.swarm_models) != contract.get("swarm_models"):
+            raise SystemExit("[BLOCKED] G1 --swarm-models 与确认摘要不一致。")
 
     # Re-verify live card path & execution prompt SHA (catch card tampering after dry-run)
     ws = Path(contract["workspace"]).resolve()
@@ -972,6 +1053,8 @@ def consume_nonce_atomically(
         route=contract.get("route"),
         worktree=bool(contract.get("worktree")),
         branch=contract.get("branch"),
+        swarm=bool(contract.get("swarm")),
+        swarm_models=contract.get("swarm_models"),
     )
     if live_card_key != contract.get("card_key") or live_fp != contract.get("fp"):
         raise SystemExit(
@@ -1005,6 +1088,8 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
     assistant = contract.get("assistant")
     worktree = bool(contract.get("worktree"))
     branch = contract.get("branch")
+    swarm = bool(contract.get("swarm"))
+    swarm_models = contract.get("swarm_models")
     round_num = int(contract.get("round", 1))
     fp = str(contract["fp"])
     card_key = str(contract["card_key"])
@@ -1135,6 +1220,9 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
             if is_mcp_lock:
                 new_rec["hold_ttl_sec"] = hold_ttl_sec
                 new_rec["hold_expires_at"] = hold_expires_at
+            if swarm:
+                new_rec["swarm"] = True
+                new_rec["swarm_models"] = swarm_models
             records[fp] = new_rec
             return True, {"early": None, "record": new_rec}
 
@@ -1159,7 +1247,16 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
 
         rel_card = card_path.relative_to(ws).as_posix()
         short_prompt = build_dispatch_prompt(
-            ws, card_path, rel_card, card_id, client_ref, agent, model, effort
+            ws,
+            card_path,
+            rel_card,
+            card_id,
+            client_ref,
+            agent,
+            model,
+            effort,
+            swarm=swarm,
+            swarm_models=swarm_models,
         )
 
         # [G6] MCP lock handoff mode
@@ -1766,6 +1863,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--worktree", action="store_true", help="Open a linked Git worktree (blocked on non-Git dirs).")
     ap.add_argument("--allow-dirty-worktree", action="store_true", help="Allow --worktree on a dirty Git repo.")
     ap.add_argument("--branch", default=None, help="Optional Git branch name (blocked on non-Git dirs).")
+    ap.add_argument("--swarm", action="store_true",
+                    help="Activate native /swarm mode in the new window (antigravity only; prepends '/swarm ' and lets the coordinator choose suitable subagents).")
+    ap.add_argument("--swarm-models", default=None,
+                    help="Optional comma-separated model allowlist for --swarm (omit to let coordinator choose suitable models from the host pool).")
     ap.add_argument("--round", type=int, default=None, help="Execution round number for idempotency key (default: 1).")
     ap.add_argument("--quiet", choices=("default", "true", "false"), default="default",
                     help="Optional --quiet override for new session.")
