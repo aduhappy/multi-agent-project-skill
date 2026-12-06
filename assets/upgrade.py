@@ -1474,10 +1474,28 @@ def main(argv: Optional[list[str]] = None) -> int:
                     print(line_draft)
         return 0
 
-    is_idx_hint, hint_lines, _ = discover_root_index_lines(root)
-    if is_idx_hint and hint_lines and not (root / "STATUS.md").is_file():
-        line_names = "、".join(rel for rel, _ in hint_lines[:6]) + ("…" if len(hint_lines) > 6 else "")
-        print(f"ℹ️ 提示：检测到 {root / 'AGENTS.md'} 为多线课题根索引（含 {len(hint_lines)} 条线：{line_names}），如需一次预览/升级全部工作线可加 `--all-lines`。")
+    is_idx_hint, hint_lines, missing_hint_lines = discover_root_index_lines(root)
+    if is_idx_hint:
+        if hint_lines:
+            line_names = "、".join(rel for rel, _ in hint_lines[:6]) + ("…" if len(hint_lines) > 6 else "")
+            summary_clause = f"含 {len(hint_lines)} 条线：{line_names}"
+        elif missing_hint_lines:
+            miss_names = "、".join(missing_hint_lines[:6]) + ("…" if len(missing_hint_lines) > 6 else "")
+            summary_clause = f"已登记 {len(missing_hint_lines)} 条缺失线：{miss_names}，暂无可升级的已建工作线"
+        else:
+            summary_clause = "暂未发现已登记的工作线"
+        if args.apply:
+            print(
+                f"错误：检测到 {root / 'AGENTS.md'} 为多线课题根索引（{summary_clause}），"
+                "禁止在根目录按单线写入 scripts/ 与 协作规矩.md；请改用 `--all-lines --apply` 批量升级工作线。",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            f"ℹ️ 提示：检测到 {root / 'AGENTS.md'} 为多线课题根索引（{summary_clause}），"
+            "不会在根目录按单线写入文件；如需一次预览/升级全部工作线请加 `--all-lines`（写盘加 `--all-lines --apply`）。"
+        )
+        return 0
 
     rep = plan_and_run_upgrade(root, apply=args.apply, skill_assets=assets_dir, today=cur_day)
     mode_str = "已执行升级（--apply）" if rep.applied else "升级预览（默认只读，加 --apply 才写盘）"

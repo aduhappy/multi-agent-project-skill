@@ -5188,9 +5188,71 @@ def test_054_upgrade_pointer_fix_all_lines_and_handoff_draft() -> None:
             "| 缺失线 | `03_缺失/` | [`03_缺失/AGENTS.md`](03_缺失/AGENTS.md) |\n",
         )
 
-        # Single-line preview on root index prints --all-lines hint
+        # Single-line preview on root index prints --all-lines hint and omits single-line write plan
         r_hint = run_upg(root)
-        check(r_hint.returncode == 0 and "--all-lines" in r_hint.stdout, f"running on root index without --all-lines must print hint:\n{r_hint.stdout}")
+        check(
+            r_hint.returncode == 0
+            and "--all-lines" in r_hint.stdout
+            and "文件变更（共" not in r_hint.stdout,
+            f"running on root index without --all-lines must print hint without single-line plan:\n{r_hint.stdout}",
+        )
+        # Single-line --apply on root index (without --all-lines) must be blocked with rc == 2 and zero writes
+        r_root_apply = run_upg(root, "--apply")
+        check(
+            r_root_apply.returncode == 2
+            and "--all-lines" in r_root_apply.stderr
+            and not (root / "scripts").exists()
+            and not (root / "文档" / "协作规矩.md").exists()
+            and not (root / "文档" / "_作废").exists(),
+            f"--apply on root index without --all-lines must fail rc==2 with 0 writes:\nstdout={r_root_apply.stdout}\nstderr={r_root_apply.stderr}",
+        )
+
+        # Root index WITH cross-line STATUS.md must STILL print --all-lines hint and block --apply
+        write(root / "STATUS.md", "# STATUS\n\n## Handoff（2026-09-15）\n- **改了什么**：跨线同步。\n")
+        r_hint_st = run_upg(root)
+        check(
+            r_hint_st.returncode == 0
+            and "--all-lines" in r_hint_st.stdout
+            and "文件变更（共" not in r_hint_st.stdout,
+            f"root index with STATUS.md must still print --all-lines hint without single-line plan:\n{r_hint_st.stdout}",
+        )
+        r_root_apply_st = run_upg(root, "--apply")
+        check(
+            r_root_apply_st.returncode == 2
+            and "--all-lines" in r_root_apply_st.stderr
+            and not (root / "scripts").exists()
+            and not (root / "文档" / "协作规矩.md").exists()
+            and not (root / "文档" / "_作废").exists(),
+            f"--apply on root index with STATUS.md must fail rc==2 with 0 writes:\nstdout={r_root_apply_st.stdout}\nstderr={r_root_apply_st.stderr}",
+        )
+
+        # Root index with only missing lines or no registered lines yet must also refuse single-line writes
+        with tempfile.TemporaryDirectory() as temp_empty_idx:
+            eroot = Path(temp_empty_idx)
+            write(
+                eroot / "AGENTS.md",
+                "# AGENTS.md — 空根索引\n\n> **Scope: index**\n\n| 线 | 入口 |\n|---|---|\n| 缺失 | [`09_缺失/AGENTS.md`](09_缺失/AGENTS.md) |\n",
+            )
+            r_ep = run_upg(eroot)
+            check(
+                r_ep.returncode == 0 and "--all-lines" in r_ep.stdout and "文件变更（共" not in r_ep.stdout,
+                f"root index with only missing lines preview failed:\n{r_ep.stdout}",
+            )
+            r_ea = run_upg(eroot, "--apply")
+            check(
+                r_ea.returncode == 2
+                and not (eroot / "scripts").exists()
+                and not (eroot / "文档").exists(),
+                f"root index with only missing lines --apply must fail rc==2 with 0 writes:\n{r_ea.stderr}",
+            )
+            write(eroot / "AGENTS.md", "# AGENTS.md — 暂未建线\n\n> **Scope: index**\n")
+            r_ea2 = run_upg(eroot, "--apply")
+            check(
+                r_ea2.returncode == 2
+                and not (eroot / "scripts").exists()
+                and not (eroot / "文档").exists(),
+                f"Scope: index with 0 lines --apply must fail rc==2 with 0 writes:\n{r_ea2.stderr}",
+            )
 
         # --all-lines preview touches 0 files and lists both lines + missing line
         r_bp = run_upg(root, "--all-lines")
