@@ -766,13 +766,15 @@ def verify_snapshot_evidence(
 
 
 def _lex_markdown_lines(text: str, *, keep_fences: bool) -> list[str]:
-    """Finite-state lexer stripping HTML comments (and optionally fenced code blocks) with 1:1 line alignment.
+    """Finite-state lexer stripping HTML comments, type-1 raw HTML blocks, and optionally fenced code blocks (1:1 lines).
 
     Handles:
-      - Backtick (3+) and tilde (3+) fenced code blocks: `<!--` / `-->` inside fences are plain code text
-        and NEVER toggle HTML comment state.
+      - CommonMark fenced code blocks (backtick 3+ / tilde 3+, max 3 leading spaces `^ {0,3}` for open/close):
+        `<!--`, `-->`, and `<script>` inside fences are plain code text and NEVER toggle comment/HTML block state.
+      - CommonMark type-1 raw HTML blocks (`<script>`, `<style>`, `<pre>`, `<textarea>`, max 3 leading spaces)
+        through matching closing tag `</tag>` or EOF.
       - Single-line, multi-line, cross-section, and unclosed (to-EOF) `<!-- ... -->` HTML comments outside fences.
-      - Inline backtick code spans (e.g. `` `<!--` ``) outside fences do not open HTML comments.
+      - Inline backtick code spans (e.g. `` `<!--` ``) respecting odd-backslash escapes (`\\`` is literal, not a code span).
       - Always returns the exact same number of lines as `text.splitlines()` to preserve line alignment.
     """
     lines = text.splitlines()
@@ -781,10 +783,11 @@ def _lex_markdown_lines(text: str, *, keep_fences: bool) -> list[str]:
     fence_char = ""
     fence_len = 0
     in_comment = False
+    in_html_block_tag: str | None = None
 
     for line in lines:
         if in_fence:
-            m_close = re.match(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
+            m_close = re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
             if m_close:
                 in_fence = False
                 fence_char = ""
@@ -792,8 +795,14 @@ def _lex_markdown_lines(text: str, *, keep_fences: bool) -> list[str]:
             out.append(line if keep_fences else "")
             continue
 
+        if in_html_block_tag is not None:
+            if re.search(rf"</{in_html_block_tag}[ \t]*>", line, flags=re.IGNORECASE):
+                in_html_block_tag = None
+            out.append("")
+            continue
+
         if not in_comment:
-            m_open = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
+            m_open = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
             if m_open:
                 f_tok = m_open.group(1)
                 f_rest = m_open.group(2)
@@ -804,6 +813,14 @@ def _lex_markdown_lines(text: str, *, keep_fences: bool) -> list[str]:
                     fence_len = len(f_tok)
                     out.append(line if keep_fences else "")
                     continue
+
+            m_html1 = re.match(r"^ {0,3}<(script|style|pre|textarea)(?:[ \t>]|$)", line, flags=re.IGNORECASE)
+            if m_html1:
+                tag = m_html1.group(1).lower()
+                if not re.search(rf"</{tag}[ \t]*>", line[m_html1.end():], flags=re.IGNORECASE):
+                    in_html_block_tag = tag
+                out.append("")
+                continue
 
         buf: list[str] = []
         n = len(line)
@@ -819,6 +836,17 @@ def _lex_markdown_lines(text: str, *, keep_fences: bool) -> list[str]:
 
             ch = line[pos]
             if ch == "`":
+                # CommonMark: odd count of preceding backslashes escapes the opening backtick
+                bs = 0
+                k = pos - 1
+                while k >= 0 and line[k] == "\\":
+                    bs += 1
+                    k -= 1
+                if bs % 2 == 1:
+                    buf.append(ch)
+                    pos += 1
+                    continue
+
                 run_end = pos
                 while run_end < n and line[run_end] == "`":
                     run_end += 1
@@ -1999,6 +2027,18 @@ def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path
                     ev = meta["hold_expires_at"]
                     if not isinstance(ev, str) or parse_iso(ev) is None:
                         meta_errors.append("invalid_hold_expires_at")
+                if (
+                    "started_at" not in meta
+                    or not isinstance(meta["started_at"], str)
+                    or parse_iso(meta["started_at"]) is None
+                ):
+                    meta_errors.append("invalid_started_at")
+                if "pid" in meta and (
+                    isinstance(meta["pid"], bool)
+                    or not isinstance(meta["pid"], int)
+                    or meta["pid"] <= 0
+                ):
+                    meta_errors.append("invalid_pid_type")
 
             l_fp = raw_meta_fp if (isinstance(raw_meta_fp, str) and raw_meta_fp.strip()) else file_fp
             if args.fp and l_fp and l_fp != args.fp and (not file_fp or file_fp != args.fp):
