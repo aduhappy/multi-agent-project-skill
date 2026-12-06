@@ -4468,6 +4468,7 @@ def main(argv: list[str] | None = None) -> int:
     test_054_upgrade_pointer_fix_all_lines_and_handoff_draft()
     test_054_structured_review_req_a017_and_double_neg()
     test_054_handoff_max_chars_and_rules_dedup_changelog()
+    test_054_r2_adversarial_fixes()
 
     check(not (ASSETS_DIR / "__pycache__").exists(), "assets/__pycache__ must not exist at end of test suite")
     print("All skill self-tests passed.")
@@ -5416,6 +5417,164 @@ def test_054_handoff_max_chars_and_rules_dedup_changelog() -> None:
                 rc_inv == 0 and "handoff_max_chars" in out_inv and "[A011] ⚠️" in out_inv and "超 800 字" in out_inv,
                 f"invalid handoff_max_chars={bad_val!r} must warn and fallback to 800:\n{out_inv}",
             )
+
+
+def test_054_r2_adversarial_fixes() -> None:
+    """0.5.4 r2: Adversarial fixes for all 9 r1 findings (path traversal/decoy, <space> links, MD inline header choices, typo hard-block, migration-note pointers, draft facts, restored rules clauses, double negations)."""
+    import json as _json
+
+    upg_script = ASSETS_DIR / "upgrade.py"
+
+    def run_upg(target: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-B", str(upg_script), str(target), "--skill-dir", str(ASSETS_DIR), "--today", TODAY, *extra],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+
+    # 1 & 5: Path traversal / absolute / UNC / drive / encoded traversal must NEVER match root decoys; <space> links & %20 must resolve cleanly
+    with tempfile.TemporaryDirectory() as temp:
+        base = Path(temp)
+        root = base / "proj"
+        # Create sibling outside & in-root decoys
+        write(base / "outside" / "AGENTS.md", "# outside\n")
+        for decoy in ("outside", "tmp/x", "server/share", "x", "线A"):
+            write(root / decoy / "AGENTS.md", "# decoy\n> **Scope: line**\n")
+        # Create legitimate spaced line & percent-encoded spaced line
+        sp_line = root / "01 线A"
+        write(sp_line / "AGENTS.md", "# AGENTS\n> **Scope: line**\n## 3. 现在在哪\n- 2026-09-15：ok\n")
+        write(sp_line / "文档" / "任务卡_README.md", (ASSETS_DIR / "任务卡_README.md").read_text(encoding="utf-8"))
+        pct_line = root / "02 线B"
+        write(pct_line / "AGENTS.md", "# AGENTS\n> **Scope: line**\n## 3. 现在在哪\n- 2026-09-15：ok\n")
+        write(pct_line / "文档" / "任务卡_README.md", (ASSETS_DIR / "任务卡_README.md").read_text(encoding="utf-8"))
+        write(
+            root / "AGENTS.md",
+            "# Root\n> **Scope: index**\n\n"
+            "| 线 | 入口 |\n|---|---|\n"
+            "| 越界 | [bad](../outside/AGENTS.md) |\n"
+            "| 编码越界 | [bad2](%2e%2e/outside/AGENTS.md) |\n"
+            "| 绝对 | [abs](/tmp/x/AGENTS.md) |\n"
+            "| UNC | [unc](//server/share/AGENTS.md) |\n"
+            "| 盘符 | [drv](C:/x/AGENTS.md) |\n"
+            "| 空格尖括号 | [sp](<01 线A/AGENTS.md>) |\n"
+            "| 空格百分号 | [pct](02%20线B/AGENTS.md) |\n",
+        )
+        r_adv = run_upg(root, "--all-lines", "--apply")
+        check(
+            r_adv.returncode == 0
+            and (sp_line / "文档" / "协作规矩.md").is_file()
+            and (pct_line / "文档" / "协作规矩.md").is_file()
+            and not (root / "outside" / "文档" / "协作规矩.md").exists()
+            and not (root / "tmp" / "x" / "文档" / "协作规矩.md").exists()
+            and not (root / "server" / "share" / "文档" / "协作规矩.md").exists()
+            and not (root / "x" / "文档" / "协作规矩.md").exists()
+            and not (root / "线A" / "文档" / "协作规矩.md").exists()
+            and "x/AGENTS.md" not in r_adv.stdout
+            and "线A/AGENTS.md" not in r_adv.stdout,
+            f"unsafe paths must not touch decoys or leak truncated missing entries, and spaced links must resolve:\n{r_adv.stdout}",
+        )
+
+    # 2, 3, 4: Markdown inline formatting on controlled header fields + invalid typo hard-block + A005 sync
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+        c2 = line / "文档" / "任务卡" / "T2_方法.md"
+
+        # Bold/code 产物类型：**头条数字** with 复核要求：可选 CANNOT bypass redline!
+        for hdr_line in (
+            "> 产物类型：**头条数字**　复核要求：可选　成品给谁看：对外",
+            "> 产物类型：`头条数字`　复核要求：可选　成品给谁看：对外",
+            "> `产物类型`：**头条数字**　`复核要求`：可选",
+            "> 产物类型：数据与出图　复核要求：**跨家族**　成品给谁看：对外",
+            "> 产物类型：数据与出图　复核要求：`跨家族`　成品给谁看：对外",
+        ):
+            write(
+                c1,
+                f"# T1 格式对抗\n> 依赖：无\n{hdr_line}\n\n"
+                "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n",
+            )
+            rc_m, out_m = run(line)
+            check(rc_m == 1 and "[A017] ❌" in out_m and "同家族" in out_m, f"MD-formatted controlled header must still hard-block:\n{hdr_line}\n{out_m}")
+
+        # Typo in 复核要求 (e.g. 跨家簇) -> HARD BLOCK (rc==1) on closed card AND A005 requires reviewer on active card
+        write(
+            c1,
+            "# T1 错别字\n> 依赖：无\n> 产物类型：格式整理　复核要求：跨家簇\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n",
+        )
+        rc_typo, out_typo = run(line)
+        check(rc_typo == 1 and "[A017] ❌" in out_typo and "不在受控枚举" in out_typo, f"invalid 复核要求 typo must hard-block A017:\n{out_typo}")
+
+        # Active card with bold 复核要求：**跨家族** or typo without reviewer prompt -> A005 warns!
+        for active_hdr in (
+            "> 产物类型：数据与出图　复核要求：**跨家族**",
+            "> 产物类型：数据与出图　复核要求：`跨家族`",
+            "> 产物类型：格式整理　复核要求：跨家簇",
+        ):
+            write(c1, "# T1\n> 依赖：无\n> 产物类型：格式整理\n\n## 进度回写\n- 状态：✅已收口\n")
+            write(c2, f"# T2 方法\n> 依赖：无\n{active_hdr}\n\n## 进度回写\n- 状态：⬜可派\n\n## 📋 执行方提示词\n做。\n")
+            rc_a5, out_a5 = run(line)
+            check(rc_a5 == 0 and "[A005] ⚠️" in out_a5 and "T2_方法.md" in out_a5, f"A005 must require reviewer prompt for {active_hdr}:\n{out_a5}")
+
+    # 6: Migration-note sentences mentioning old rule names must NOT false-positive as 旧规矩未迁出
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "任务卡" / "T1_初稿.md", "# T1\n> 依赖：无\n\n## 进度回写\n- 状态：✅已收口\n")
+        for note in (
+            "> 卡面规矩见 `文档/协作规矩.md`；旧“谁改卡面哪里”表已删除。",
+            "> 停止条件分两类等规则统一见 `文档/协作规矩.md`。",
+        ):
+            write(
+                line / "文档" / "任务卡_README.md",
+                f"# 任务卡目录索引\n\n{note}\n\n## 任务卡清单\n\n"
+                "<!-- cards:start -->\n| 编号 | 任务名 | 状态 | 依赖 | 文件 |\n|---|---|---|---|---|\n| T1 | 初稿 | ✅已收口 | 无 | `任务卡/T1_初稿.md` |\n<!-- cards:end -->\n",
+            )
+            r_note = run_upg(line)
+            check(
+                r_note.returncode == 0 and "旧规矩未迁出" not in r_note.stdout and "规矩迁移：已完成" in r_note.stdout,
+                f"migration note must NOT false-positive:\n{note}\n{r_note.stdout}",
+            )
+
+    # 7: Handoff draft reflects custom docs_dir and Layout B ../scripts/ check command
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        (line / "handoff_config.json").write_text(
+            _json.dumps({"docs_dir": "docs", "cards_dir": "docs/cards", "index_file": "docs/index.md"}),
+            encoding="utf-8",
+        )
+        r_cust = run_upg(line, "--apply")
+        check(
+            r_cust.returncode == 0
+            and "`docs/协作规矩.md`" in r_cust.stdout
+            and "`文档/协作规矩.md`" not in r_cust.stdout.split("STATUS.md 交接段草稿", 1)[1],
+            f"custom docs_dir draft must reference docs/协作规矩.md:\n{r_cust.stdout}",
+        )
+
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        write(root / "scripts" / "check_handoff.py", "# old\n")
+        lx = root / "01_线X"
+        write(lx / "AGENTS.md", "# AGENTS\n> **Scope: line**\n## 3. 现在在哪\n- 2026-09-15：ok\n")
+        write(lx / "文档" / "任务卡_README.md", (ASSETS_DIR / "任务卡_README.md").read_text(encoding="utf-8"))
+        write(root / "AGENTS.md", "# Root\n> **Scope: index**\n| 线 | 入口 |\n|---|---|\n| X | [`01_线X/AGENTS.md`](01_线X/AGENTS.md) |\n")
+        r_lb = run_upg(root, "--all-lines", "--apply")
+        draft_lb = r_lb.stdout.split("STATUS.md 交接段草稿", 1)[1]
+        check("python ../scripts/check_handoff.py --scope line" in draft_lb, f"Layout B draft must use ../scripts/check_handoff.py:\n{draft_lb}")
+
+    # 8: Restored critical operational clauses in 协作规矩.md
+    rules_txt = (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8")
+    for clause in ("“会出错”有条目就写 `NEEDS_FIX`", "python ../scripts/check_handoff.py --scope line", "不依赖聊天记录"):
+        check(clause in rules_txt, f"协作规矩.md must retain critical operational clause {clause!r}")
+
+    # 9: Extended double-negation coverage
+    for phrase, exp in (
+        ("不能不进行跨家族复核", (True, False)),
+        ("不得不进行跨家族复核", (True, False)),
+        ("不应跳过跨家族复核", (True, False)),
+        ("不可不独立复核", (False, True)),
+    ):
+        got = checker_mod._eval_a017_clause_polarity(phrase)
+        check(got == exp, f"extended double-negation mismatch for {phrase!r}: got {got}, expected {exp}")
 
 
 if __name__ == "__main__":

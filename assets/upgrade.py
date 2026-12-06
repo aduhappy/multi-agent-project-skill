@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import tempfile
+import urllib.parse
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -232,6 +233,16 @@ def _assert_never_protected(target: Path, root: Path, cfg: hl.HandoffConfig) -> 
         raise RuntimeError(f"安全拦截：upgrade.py 严禁写入任务卡目录内文件 {resolved}")
 
 
+_MIGRATION_NOTE_RE = re.compile(
+    r"(?:协作规矩\.md|已删除|已删|已移除|已移走|已移出|已迁移|已迁出|已迁入|迁至|迁到|移至|移到|统一见|详见|改见)"
+)
+
+
+def _line_has_live_legacy_rules_sig(line: str) -> bool:
+    """True if line contains a legacy rules signature that is NOT merely a migration/deletion pointer note."""
+    return any(sig in line for sig in _LEGACY_RULES_SIGNATURES) and not bool(_MIGRATION_NOTE_RE.search(line))
+
+
 def _is_already_rules_pointer(sec_lines: list[str]) -> bool:
     body_non_empty = [ln.strip() for ln in sec_lines[1:] if ln.strip()]
     if not body_non_empty or len(body_non_empty) > 3:
@@ -239,20 +250,40 @@ def _is_already_rules_pointer(sec_lines: list[str]) -> bool:
     joined = "\n".join(body_non_empty)
     if "协作规矩.md" not in joined:
         return False
-    return not any(kw in joined for kw in ("谁改卡面哪里", "别让卡越写越大", "停止条件分两类"))
+    return not any(_line_has_live_legacy_rules_sig(ln) for ln in body_non_empty)
 
 
 def _index_has_rules_pointer(doc: hl.ParsedDoc) -> bool:
-    """Return True when the index body already points to 协作规矩.md outside code/comments without legacy rules text."""
-    vis_parts = [
-        b.visible_text(include_code=True)
-        for b in doc.blocks
-        if b.kind not in ("fenced_code", "indented_code", "html_comment")
-    ]
-    joined = "\n".join(vis_parts)
-    if hl.RULES_FILENAME not in joined:
+    """Return True when the index body already points to 协作规矩.md outside code/comments without live legacy rules text."""
+    vis_lines: list[str] = []
+    for b in doc.blocks:
+        if b.kind in ("fenced_code", "indented_code", "html_comment"):
+            continue
+        vis_lines.extend(b.visible_lines(include_code=True))
+    if not any(hl.RULES_FILENAME in ln for ln in vis_lines):
         return False
-    return not any(kw in joined for kw in ("谁改卡面哪里", "别让卡越写越大", "停止条件分两类"))
+    return not any(_line_has_live_legacy_rules_sig(ln) for ln in vis_lines)
+
+
+def _sanitize_root_line_relpath(raw_p: str) -> Optional[str]:
+    """Validate and normalize a relative `<line>/AGENTS.md` path strictly inside root; return None if unsafe."""
+    s = raw_p.strip()
+    if not s or any(ch in s for ch in ("【", "】", "<", ">")):
+        return None
+    p_slash = s.replace("\\", "/")
+    # Reject POSIX absolute, UNC (//...), Windows drive letters, and any '..' segment BEFORE stripping './'
+    if p_slash.startswith("/") or re.match(r"^[A-Za-z]:", p_slash):
+        return None
+    if ".." in p_slash.split("/"):
+        return None
+    while p_slash.startswith("./"):
+        p_slash = p_slash[2:]
+    if not p_slash or p_slash.startswith("/") or re.match(r"^[A-Za-z]:", p_slash):
+        return None
+    parts = [seg for seg in p_slash.split("/") if seg and seg != "."]
+    if len(parts) < 2 or ".." in parts or parts[-1] != "AGENTS.md":
+        return None
+    return "/".join(parts)
 
 
 def discover_root_index_lines(root: Path) -> tuple[bool, list[tuple[str, Path]], list[str]]:
@@ -278,31 +309,48 @@ def discover_root_index_lines(root: Path) -> tuple[bool, list[tuple[str, Path]],
         return False, [], []
 
     root_res = root.resolve()
-    raw_matches: set[str] = set()
+    raw_matches: list[str] = []
+    seen_raw: set[str] = set()
+
+    def _consume(pattern: str, buf: str) -> str:
+        def _repl(m: re.Match[str]) -> str:
+            val = m.group(1).strip()
+            if val and val not in seen_raw:
+                seen_raw.add(val)
+                raw_matches.append(val)
+            return " " * (m.end() - m.start())
+
+        return re.sub(pattern, _repl, buf)
+
     for b in doc.blocks:
         if b.kind in ("fenced_code", "indented_code", "html_comment"):
             continue
-        raw = b.raw_text
-        for m in re.finditer(r"\]\(([^)\r\n]+/AGENTS\.md)\)", raw):
-            raw_matches.add(m.group(1).strip())
-        for m in re.finditer(r"`([^`\r\n]+/AGENTS\.md)`", raw):
-            raw_matches.add(m.group(1).strip())
-        for m in re.finditer(r"([\w.\-\u4e00-\u9fff/\\]+/AGENTS\.md)", raw):
-            raw_matches.add(m.group(1).strip())
+        work = b.raw_text
+        # 1) Markdown angle-bracket link destination: [text](<path with spaces/AGENTS.md>)
+        work = _consume(r"\]\(\s*<([^>\r\n]+[/\\]AGENTS\.md)>(?:\s+[\"'][^\"']*[\"'])?\s*\)", work)
+        # 2) Standard Markdown link destination: [text](path/AGENTS.md)
+        work = _consume(r"\]\(\s*([^)\s\r\n]+[/\\]AGENTS\.md)(?:\s+[\"'][^\"']*[\"'])?\s*\)", work)
+        # 3) Inline backtick code span: `path/AGENTS.md`
+        work = _consume(r"`([^`\r\n]+[/\\]AGENTS\.md)`", work)
+        # 4) Whole bare non-whitespace token (preserves leading /, ../, C:/ so unsafe paths are rejected, never sliced)
+        _consume(r"(?:^|(?<=[\s(\[<>`'\"|，,；;]))([^\s()\[\]<>`'\"|，,；;]+[/\\]AGENTS\.md)(?=$|[\s)\[<>`'\"|，,；;。])", work)
 
     existing: list[tuple[str, Path]] = []
     missing: list[str] = []
     seen_dirs: set[Path] = set()
     for raw_p in sorted(raw_matches):
-        norm_p = raw_p.replace("\\", "/").lstrip("./")
-        if not norm_p or any(ch in norm_p for ch in ("【", "】", "<", ">")):
+        rel_cand = _sanitize_root_line_relpath(raw_p)
+        if rel_cand is None:
             continue
-        if norm_p.startswith("/") or re.match(r"^[A-Za-z]:", norm_p):
+        if "%" in rel_cand and _sanitize_root_line_relpath(urllib.parse.unquote(rel_cand)) is None:
             continue
-        parts = [seg for seg in norm_p.split("/") if seg and seg != "."]
-        if not parts or ".." in parts:
-            continue
-        cand_ag = (root_res / "/".join(parts)).resolve()
+        cand_ag = (root_res / rel_cand).resolve()
+        if not cand_ag.is_file() and "%" in rel_cand:
+            unq = _sanitize_root_line_relpath(urllib.parse.unquote(rel_cand))
+            if unq is not None:
+                unq_ag = (root_res / unq).resolve()
+                if unq_ag.is_file():
+                    cand_ag = unq_ag
         try:
             rel_ag = cand_ag.relative_to(root_res)
         except ValueError:
@@ -319,15 +367,24 @@ def discover_root_index_lines(root: Path) -> tuple[bool, list[tuple[str, Path]],
     return True, existing, missing
 
 
-def _format_handoff_draft(today: date, version: str, writes_count: int, backup_rel: str, scope_note: str = "") -> str:
+def _format_handoff_draft(
+    today: date,
+    version: str,
+    writes_count: int,
+    backup_rel: str,
+    *,
+    rules_rel: str = "文档/协作规矩.md",
+    check_cmd: str = "python scripts/check_handoff.py --scope line",
+    scope_note: str = "",
+) -> str:
     extra = f"（{scope_note}）" if scope_note else ""
     bak_txt = f"，旧件备份于 `{backup_rel}`" if backup_rel else ""
     return "\n".join(
         [
             f"## Handoff（{today.isoformat()}，协同骨架升级至 v{version}{extra}）",
             "- **谁做的**：主控（`upgrade.py --apply`）",
-            f"- **改了什么**：将协同脚本与 `文档/协作规矩.md` 升级至 v{version}（变更 {writes_count} 项{bak_txt}）。",
-            "- **怎么验证的**：待跑 `python scripts/check_handoff.py --scope line`（确认 0 FAIL 且 `[A016] ✅`）。",
+            f"- **改了什么**：将协同脚本与 `{rules_rel}` 升级至 v{version}（变更 {writes_count} 项{bak_txt}）。",
+            f"- **怎么验证的**：待跑 `{check_cmd}`（确认 0 FAIL 且 `[A016] ✅`）。",
             "- **没做什么**：未修改 `AGENTS.md`、已有任务卡与历史交接段；未做无关业务清理。",
             "- **不确定处**：无。",
         ]
@@ -349,14 +406,20 @@ def _collect_suspected_rules_headings(doc: hl.ParsedDoc, lines: list[str]) -> tu
                     lvl_cn = _CN_HEADING_LEVELS.get(b.level, str(b.level))
                     suspects.append(f"`{hashes} {b.title}`（{lvl_cn}级标题，第 {b.start_line + 1} 行）")
 
-    # Fallback: scan H1/H2 sections whose body contains legacy rules signatures even if title lacked keywords
+    # Fallback: scan H1/H2 sections whose non-code/non-comment body contains live legacy rules signatures
     top_headings = [b for b in doc.blocks if b.kind == "heading" and b.level <= 2]
     for idx, hb in enumerate(top_headings):
         if hb.start_line in seen_starts:
             continue
         sec_end = top_headings[idx + 1].start_line if idx + 1 < len(top_headings) else len(lines)
-        sec_txt = "\n".join(lines[hb.start_line : sec_end])
-        if any(sig in sec_txt for sig in _LEGACY_RULES_SIGNATURES):
+        sec_vis_lines: list[str] = []
+        for b in doc.blocks:
+            if b.start_line < hb.start_line or b.start_line >= sec_end:
+                continue
+            if b.kind in ("fenced_code", "indented_code", "html_comment"):
+                continue
+            sec_vis_lines.extend(b.visible_lines(include_code=True))
+        if any(_line_has_live_legacy_rules_sig(ln) for ln in sec_vis_lines):
             hashes = "#" * hb.level
             if hb.level == 2:
                 suspects.append(f"`{hashes} {hb.title}`（第 {hb.start_line + 1} 行，正文含旧规矩内容）")
@@ -1151,6 +1214,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         total_writes = 0
         changed_lines: list[str] = []
+        changed_docs_dirs: set[str] = set()
+        line_own_scripts_flags: list[bool] = []
         warn_details: list[str] = []
         has_shared_root_scripts = _has_skill_scripts(root)
         if has_shared_root_scripts:
@@ -1161,12 +1226,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"| `scripts/`（根共享） | {len(root_writes)} 项 | — | — | 无 |")
         for rel_dir, line_dir in found_lines:
             inc_scripts = (not has_shared_root_scripts) or _has_skill_scripts(line_dir)
+            line_cfg = hl.load_handoff_config(line_dir)
             lrep = plan_and_run_upgrade(
                 line_dir, apply=args.apply, skill_assets=assets_dir, today=cur_day, include_scripts=inc_scripts
             )
             total_writes += len(lrep.writes)
             if lrep.writes:
                 changed_lines.append(rel_dir)
+                changed_docs_dirs.add(line_cfg.docs_dir)
+                line_own_scripts_flags.append(inc_scripts)
             r_map = {"migrated": "已迁出" if lrep.applied else "待迁出", "already_pointer": "已完成", "not_found": "未做", "no_index": "无索引"}
             c_map = {"added": "待加标记" if not lrep.applied else "已加标记", "already_marked": "已有标记", "not_found": "未找到", "malformed": "格式有误", "no_index": "无索引"}
             alerts: list[str] = []
@@ -1190,8 +1258,27 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"  - {wd}")
         print(f"\n多线汇总：扫描 {len(found_lines)} 条线，累计文件变更 {total_writes} 项" + (f"（涉及：{'、'.join(changed_lines)}）" if changed_lines else "（全部已是最新状态）") + "。")
         if args.apply and total_writes > 0:
+            batch_docs_prefix = next(iter(changed_docs_dirs)) if len(changed_docs_dirs) == 1 else "<docs_dir>"
+            batch_rules_rel = f"{batch_docs_prefix}/{hl.RULES_FILENAME}"
+            uses_parent_scripts = has_shared_root_scripts and not (line_own_scripts_flags and all(line_own_scripts_flags))
             print("\n--- 可直接粘贴的 STATUS.md 交接段草稿（各变更线按需微调贴入） ---")
-            print(_format_handoff_draft(cur_day, __version__, total_writes, f"各线 <docs_dir>/_作废/升级前_{cur_day.isoformat()}/", f"共 {len(changed_lines)} 条线"))
+            draft_txt = _format_handoff_draft(
+                cur_day,
+                __version__,
+                total_writes,
+                f"各线 {batch_docs_prefix}/_作废/升级前_{cur_day.isoformat()}/",
+                rules_rel=batch_rules_rel,
+                check_cmd="python ../scripts/check_handoff.py --scope line"
+                if uses_parent_scripts
+                else "python scripts/check_handoff.py --scope line",
+                scope_note=f"共 {len(changed_lines)} 处变更",
+            )
+            if uses_parent_scripts:
+                draft_txt = draft_txt.replace(
+                    "（确认 0 FAIL 且 `[A016] ✅`）。",
+                    "与根索引 `python scripts/check_handoff.py --scope index`（确认 0 FAIL 且 `[A016] ✅`）。",
+                )
+            print(draft_txt)
         return 0
 
     is_idx_hint, hint_lines, _ = discover_root_index_lines(root)
@@ -1304,8 +1391,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     print("提示：如需为旧卡补写两行卡头可另跑 `upgrade.py --migrate-card-heads`（注意：状态备注只存在索引表里，回写卡头不带它）。")
     if rep.applied and rep.writes:
         bak_rel = (rep.backup_dir.relative_to(root).as_posix() + "/") if rep.backup_dir is not None else ""
+        rules_rel = f"{cfg.docs_dir}/{hl.RULES_FILENAME}"
+        if (root / "scripts" / "check_handoff.py").is_file():
+            single_chk_cmd = "python scripts/check_handoff.py --scope line"
+        elif (root.parent / "scripts" / "check_handoff.py").is_file():
+            single_chk_cmd = "python ../scripts/check_handoff.py --scope line"
+        else:
+            single_chk_cmd = "python scripts/check_handoff.py --scope line"
         print("\n--- 可直接粘贴的 STATUS.md 交接段草稿 ---")
-        print(_format_handoff_draft(cur_day, __version__, len(rep.writes), bak_rel))
+        print(
+            _format_handoff_draft(
+                cur_day,
+                __version__,
+                len(rep.writes),
+                bak_rel,
+                rules_rel=rules_rel,
+                check_cmd=single_chk_cmd,
+            )
+        )
     return 0
 
 

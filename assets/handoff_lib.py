@@ -1166,6 +1166,9 @@ class CardHeaderInfo:
     review_requirement: str = ""
 
 
+VALID_REVIEW_REQUIREMENTS: frozenset[str] = frozenset({"跨家族", "独立", "可选"})
+
+
 _REVIEW_REQ_ALIASES: dict[str, str] = {
     "跨家族": "跨家族",
     "跨模型家族": "跨家族",
@@ -1187,6 +1190,24 @@ _REVIEW_REQ_ALIASES: dict[str, str] = {
 }
 
 
+def _strip_inline_md_wrappers(text: str) -> str:
+    """Iteratively strip wrapping Markdown bold/italic/code markers (**x**, __x__, *x*, _x_, `x`)."""
+    s = text.strip()
+    while s:
+        prev = s
+        if len(s) >= 4 and ((s.startswith("**") and s.endswith("**")) or (s.startswith("__") and s.endswith("__"))):
+            s = s[2:-2].strip()
+        elif len(s) >= 2 and (
+            (s.startswith("`") and s.endswith("`"))
+            or (s.startswith("*") and s.endswith("*"))
+            or (s.startswith("_") and s.endswith("_"))
+        ):
+            s = s[1:-1].strip()
+        if s == prev:
+            break
+    return s
+
+
 def _clean_review_requirement(raw: str) -> str:
     s = _clean_header_choice(raw)
     if not s:
@@ -1200,6 +1221,9 @@ def _clean_header_choice(raw: str) -> str:
     # Multi-option template placeholders like 【格式整理｜数据与出图｜分析建模｜头条数字】 are unselected
     if "｜" in s or "|" in s or PLACEHOLDER_RE.search(raw):
         return ""
+    s = _strip_inline_md_wrappers(s)
+    s = s.strip(" \t\u3000【】[]<>（）()\"'“”‘’:：;；,，。")
+    s = _strip_inline_md_wrappers(s)
     s = s.strip(" \t\u3000【】[]<>（）()\"'“”‘’:：;；,，。")
     if not s or "｜" in s or "|" in s:
         return ""
@@ -1270,10 +1294,10 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
             s = re.sub(r"^(?:>\s*)+", "", ln).strip()
             if not s:
                 continue
-            m_dep = re.search(r"(?:^|[\s\u3000；;|｜,，])\**依赖\**\s*[:：]\s*(.*)$", s)
+            m_dep = re.search(r"(?:^|[\s\u3000；;|｜,，])[*`]*依赖[*`]*\s*[:：]\s*(.*)$", s)
             if m_dep and not has_dep_line:
                 dep_raw = re.split(
-                    r"(?:[\s\u3000；;]+|\s*[|｜]\s*)(?=\**(?:任务名|产物类型|复核要求|成品给谁看)\**\s*[:：])",
+                    r"(?:[\s\u3000；;]+|\s*[|｜]\s*)(?=[*`]*(?:任务名|产物类型|复核要求|成品给谁看)[*`]*\s*[:：])",
                     m_dep.group(1),
                 )[0]
                 is_tpl_dep = bool(
@@ -1285,7 +1309,7 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
                     dep_clean = strip_placeholder_spans(dep_raw).strip(" \t\u3000；;。")
                     depends = dep_clean if dep_clean else "—"
             m_tname = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])\**任务名\**\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;]+|\s*[|｜]\s*)\**(?:依赖|产物类型|复核要求|成品给谁看)\**\s*[:：]|$)",
+                r"(?:^|[\s\u3000；;|｜,，])[*`]*任务名[*`]*\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;]+|\s*[|｜]\s*)[*`]*(?:依赖|产物类型|复核要求|成品给谁看)[*`]*\s*[:：]|$)",
                 s,
             )
             if m_tname and not explicit_task_name:
@@ -1293,20 +1317,20 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
                 if tname_raw and not PLACEHOLDER_RE.search(tname_raw) and not (tname_raw.startswith("【") and tname_raw.endswith("】")):
                     explicit_task_name = tname_raw
             m_art = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])\**产物类型\**\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?\**(?:任务名|依赖|复核要求|成品给谁看)\**\s*[:：]|$)",
+                r"(?:^|[\s\u3000；;|｜,，])[*`]*产物类型[*`]*\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?[*`]*(?:任务名|依赖|复核要求|成品给谁看)[*`]*\s*[:：]|$)",
                 s,
             )
             if m_art and not has_type_line:
                 has_type_line = True
                 artifact_type = _clean_header_choice(m_art.group(1))
             m_rev = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])\**复核要求\**\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?\**(?:任务名|依赖|产物类型|成品给谁看)\**\s*[:：]|$)",
+                r"(?:^|[\s\u3000；;|｜,，])[*`]*复核要求[*`]*\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?[*`]*(?:任务名|依赖|产物类型|成品给谁看)[*`]*\s*[:：]|$)",
                 s,
             )
             if m_rev and not review_requirement:
                 review_requirement = _clean_review_requirement(m_rev.group(1))
             m_aud = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])\**成品给谁看\**\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?\**(?:任务名|依赖|产物类型|复核要求)\**\s*[:：]|$)",
+                r"(?:^|[\s\u3000；;|｜,，])[*`]*成品给谁看[*`]*\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?[*`]*(?:任务名|依赖|产物类型|复核要求)[*`]*\s*[:：]|$)",
                 s,
             )
             if m_aud and not audience:
