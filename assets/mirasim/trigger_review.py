@@ -765,18 +765,148 @@ def verify_snapshot_evidence(
     }
 
 
+def _lex_markdown_lines(text: str, *, keep_fences: bool) -> list[str]:
+    """Finite-state lexer stripping HTML comments (and optionally fenced code blocks) with 1:1 line alignment.
+
+    Handles:
+      - Backtick (3+) and tilde (3+) fenced code blocks: `<!--` / `-->` inside fences are plain code text
+        and NEVER toggle HTML comment state.
+      - Single-line, multi-line, cross-section, and unclosed (to-EOF) `<!-- ... -->` HTML comments outside fences.
+      - Inline backtick code spans (e.g. `` `<!--` ``) outside fences do not open HTML comments.
+      - Always returns the exact same number of lines as `text.splitlines()` to preserve line alignment.
+    """
+    lines = text.splitlines()
+    out: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    in_comment = False
+
+    for line in lines:
+        if in_fence:
+            m_close = re.match(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
+            if m_close:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            out.append(line if keep_fences else "")
+            continue
+
+        if not in_comment:
+            m_open = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
+            if m_open:
+                f_tok = m_open.group(1)
+                f_rest = m_open.group(2)
+                # CommonMark: backtick fence info string cannot contain backticks (prevents ```inline``` false open)
+                if not (f_tok[0] == "`" and "`" in f_rest):
+                    in_fence = True
+                    fence_char = f_tok[0]
+                    fence_len = len(f_tok)
+                    out.append(line if keep_fences else "")
+                    continue
+
+        buf: list[str] = []
+        n = len(line)
+        pos = 0
+        while pos < n:
+            if in_comment:
+                close_idx = line.find("-->", pos)
+                if close_idx == -1:
+                    break
+                in_comment = False
+                pos = close_idx + 3
+                continue
+
+            ch = line[pos]
+            if ch == "`":
+                run_end = pos
+                while run_end < n and line[run_end] == "`":
+                    run_end += 1
+                tick_len = run_end - pos
+                search_pos = run_end
+                close_start = -1
+                while search_pos < n:
+                    idx = line.find("`", search_pos)
+                    if idx == -1:
+                        break
+                    c_end = idx
+                    while c_end < n and line[c_end] == "`":
+                        c_end += 1
+                    if c_end - idx == tick_len:
+                        close_start = idx
+                        break
+                    search_pos = c_end
+                if close_start != -1:
+                    buf.append(line[pos : close_start + tick_len])
+                    pos = close_start + tick_len
+                else:
+                    buf.append(line[pos:run_end])
+                    pos = run_end
+                continue
+
+            if line.startswith("<!--", pos):
+                after = pos + 4
+                if line.startswith(">", after):
+                    pos = after + 1
+                    continue
+                if line.startswith("->", after):
+                    pos = after + 2
+                    continue
+                close_idx = line.find("-->", after)
+                if close_idx != -1:
+                    pos = close_idx + 3
+                else:
+                    in_comment = True
+                    break
+                continue
+
+            buf.append(ch)
+            pos += 1
+
+        out.append("".join(buf))
+
+    return out
+
+
+def strip_fenced_and_html_comments(text: str) -> str:
+    """Return visible Markdown with all fenced code blocks and HTML comments replaced by empty placeholders (1:1 lines)."""
+    return "\n".join(_lex_markdown_lines(text, keep_fences=False))
+
+
+def strip_html_comments_keep_fences(text: str) -> str:
+    """Return Markdown with HTML comments stripped outside fences while preserving fenced code blocks (1:1 lines)."""
+    return "\n".join(_lex_markdown_lines(text, keep_fences=True))
+
+
+def strip_fenced_code_blocks(text: str) -> str:
+    """Backward-compatible helper returning visible Markdown without fenced code blocks or HTML comments."""
+    return strip_fenced_and_html_comments(text)
+
+
 def extract_review_prompt(text: str) -> str | None:
-    m = re.search(
-        r"^##\s*📋\s*独立复核[^\r\n]*提示词[^\r\n]*\r?\n(.*?)(?=^##\s|\Z)",
-        text,
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    if not m:
+    """Locate `## 📋 独立复核…提示词` ONLY in visible Markdown (skipping fences & HTML comments), then extract body."""
+    visible_lines = _lex_markdown_lines(text, keep_fences=False)
+    no_comment_lines = _lex_markdown_lines(text, keep_fences=True)
+
+    start_idx: int | None = None
+    for i, vline in enumerate(visible_lines):
+        if re.match(r"^##[ \t]*📋[ \t]*独立复核[^\r\n]*提示词", vline):
+            start_idx = i
+            break
+    if start_idx is None:
         return None
-    block = m.group(1)
+
+    end_idx = len(visible_lines)
+    for j in range(start_idx + 1, len(visible_lines)):
+        if re.match(r"^#{1,2}[ \t]+", visible_lines[j]):
+            end_idx = j
+            break
+
+    block = "\n".join(no_comment_lines[start_idx + 1 : end_idx])
     fence = re.search(r"(`{3,4})[^\r\n]*\r?\n(.*?)\r?\n\1", block, flags=re.DOTALL)
     if fence:
-        return fence.group(2).strip()
+        inner = fence.group(2).strip()
+        return inner if inner else None
     cleaned = block.strip()
     return cleaned if cleaned else None
 
@@ -824,66 +954,22 @@ def choose_reviewer(
     )
 
 
-def strip_fenced_code_blocks(text: str) -> str:
-    """Return text with all Markdown fenced code blocks (``` or ~~~) removed."""
-    out: list[str] = []
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    for line in text.splitlines():
-        if not in_fence:
-            m_open = re.match(r"^\s*(`{3,}|~{3,})", line)
-            if m_open:
-                in_fence = True
-                fence_char = m_open.group(1)[0]
-                fence_len = len(m_open.group(1))
-                continue
-            out.append(line)
-        else:
-            m_close = re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", line)
-            if m_close:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-    return "\n".join(out)
-
-
 def extract_progress_section_fields(text: str) -> tuple[str, str]:
-    """Strictly extract `- 状态：` and `- 执行方：` ONLY from the unique `## 进度回写` section.
+    """Strictly extract `- 状态：` and `- 执行方：` ONLY from the unique visible `## 进度回写` section.
 
     Hard-blocks on:
-      - Fenced code block spoofing (all fenced blocks skipped first)
-      - Missing or duplicate/nested `进度回写` headings anywhere in the card (count != 1)
+      - Fenced code block & HTML comment spoofing (unified FSM pre-pass `strip_fenced_and_html_comments`
+        runs BEFORE heading counting, section slicing, and line-level field parsing)
+      - Missing or duplicate/nested `进度回写` headings anywhere in visible Markdown (count != 1)
       - Cross-line continuation (`- 状态：\\n🟡待复核` or `- 执行方：\\n...` — strictly single-line `[ \\t]*`)
       - Missing, duplicate, or empty `- 状态：` / `- 执行方：` inside the section
     """
-    lines = text.splitlines()
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
+    # Unified lexical cleaning BEFORE heading counting, slicing, or field parsing
+    visible_lines = strip_fenced_and_html_comments(text).splitlines()
 
-    # Pass 1: collect all non-fenced lines and find EVERY `进度回写` heading (levels 2..6)
-    non_fenced: list[str] = []
-    progress_headings: list[tuple[int, int, str]] = []  # (idx_in_non_fenced, level, title)
-
-    for line in lines:
-        if not in_fence:
-            m_open = re.match(r"^[ \t]*(`{3,}|~{3,})", line)
-            if m_open:
-                in_fence = True
-                fence_char = m_open.group(1)[0]
-                fence_len = len(m_open.group(1))
-                continue
-        else:
-            m_close = re.match(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
-            if m_close:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-            continue
-
-        idx = len(non_fenced)
-        non_fenced.append(line)
+    # Pass 1: find EVERY visible `进度回写` heading (levels 2..6)
+    progress_headings: list[tuple[int, int, str]] = []  # (line_idx, level, title)
+    for idx, line in enumerate(visible_lines):
         m_head = re.match(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", line)
         if m_head:
             level = len(m_head.group(1))
@@ -904,26 +990,18 @@ def extract_progress_section_fields(text: str) -> tuple[str, str]:
             f"[BLOCKED] 「进度回写」标题层级非法（level={sec_level}，仅允许 ## 或 ###），拒绝触发复核。"
         )
 
-    # Pass 2: slice lines strictly between this unique heading and the next heading with level <= sec_level
+    # Pass 2: slice visible lines strictly between this unique heading and the next heading with level <= sec_level
     section_lines: list[str] = []
-    for line in non_fenced[sec_start_idx + 1:]:
+    for line in visible_lines[sec_start_idx + 1:]:
         m_head = re.match(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", line)
         if m_head and len(m_head.group(1)) <= sec_level:
             break
         section_lines.append(line)
 
-    # Strip HTML comments while preserving exact line boundaries (never joins adjacent lines)
-    body = re.sub(
-        r"<!--.*?-->",
-        lambda m: "\n" * m.group(0).count("\n"),
-        "\n".join(section_lines),
-        flags=re.DOTALL,
-    )
-
     # Pass 3: strict single-line scan (NEVER `\s*` across newlines!)
     status_matches: list[str] = []
     exec_matches: list[str] = []
-    for raw_line in body.splitlines():
+    for raw_line in section_lines:
         m_st = re.match(r"^-[ \t]+状态[：:][ \t]*(.*)$", raw_line)
         if m_st:
             status_matches.append(m_st.group(1).strip(" \t"))
@@ -994,6 +1072,23 @@ def load_state(state_path: Path, *, strict: bool = False) -> dict[str, Any]:
                                 raise SystemExit(
                                     f"[ERROR] 复核账本 pending 记录 schema 非法（fp={rec_k!r} 的 client_ref 非字符串）：{state_path}"
                                 )
+                            if "started_at" in rec_v and rec_v["started_at"] is not None:
+                                if not isinstance(rec_v["started_at"], str) or parse_iso(rec_v["started_at"]) is None:
+                                    raise SystemExit(
+                                        f"[ERROR] 复核账本 pending 记录 schema 非法（fp={rec_k!r} 的 started_at 非合法 ISO 时间）：{state_path}"
+                                    )
+                            if "hold_ttl_sec" in rec_v and rec_v["hold_ttl_sec"] is not None:
+                                ttl_v = rec_v["hold_ttl_sec"]
+                                if isinstance(ttl_v, bool) or not isinstance(ttl_v, (int, float)) or ttl_v < 0:
+                                    raise SystemExit(
+                                        f"[ERROR] 复核账本 pending 记录 schema 非法（fp={rec_k!r} 的 hold_ttl_sec 非非负数字）：{state_path}"
+                                    )
+                            if "hold_expires_at" in rec_v and rec_v["hold_expires_at"] is not None:
+                                exp_v = rec_v["hold_expires_at"]
+                                if not isinstance(exp_v, str) or parse_iso(exp_v) is None:
+                                    raise SystemExit(
+                                        f"[ERROR] 复核账本 pending 记录 schema 非法（fp={rec_k!r} 的 hold_expires_at 非合法 ISO 时间）：{state_path}"
+                                    )
                 return data
             if strict:
                 raise SystemExit(f"[ERROR] 复核账本文件顶层非 JSON 对象：{state_path}")
@@ -1884,18 +1979,39 @@ def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path
             except Exception:
                 meta = {}
 
-            l_fp = meta.get("fp")
-            if not l_fp and lf.stem.startswith("review_"):
-                l_fp = lf.stem[len("review_"):]
-            if args.fp and l_fp and l_fp != args.fp:
+            file_fp = lf.stem[len("review_"):] if lf.stem.startswith("review_") else None
+            raw_meta_fp = meta.get("fp")
+            meta_errors: list[str] = []
+            if meta_parse_ok:
+                if "fp" in meta and (not isinstance(raw_meta_fp, str) or not raw_meta_fp.strip()):
+                    meta_errors.append("invalid_fp_type")
+                elif isinstance(raw_meta_fp, str) and file_fp and raw_meta_fp != file_fp:
+                    meta_errors.append("fp_filename_mismatch")
+                if "detached_hold" in meta and not isinstance(meta["detached_hold"], bool):
+                    meta_errors.append("invalid_detached_hold_type")
+                if "mode" in meta and meta["mode"] is not None and not isinstance(meta["mode"], str):
+                    meta_errors.append("invalid_mode_type")
+                if "hold_ttl_sec" in meta and meta["hold_ttl_sec"] is not None:
+                    hv = meta["hold_ttl_sec"]
+                    if isinstance(hv, bool) or not isinstance(hv, (int, float)) or hv < 0:
+                        meta_errors.append("invalid_hold_ttl_sec")
+                if "hold_expires_at" in meta and meta["hold_expires_at"] is not None:
+                    ev = meta["hold_expires_at"]
+                    if not isinstance(ev, str) or parse_iso(ev) is None:
+                        meta_errors.append("invalid_hold_expires_at")
+
+            l_fp = raw_meta_fp if (isinstance(raw_meta_fp, str) and raw_meta_fp.strip()) else file_fp
+            if args.fp and l_fp and l_fp != args.fp and (not file_fp or file_fp != args.fp):
                 continue
 
             rec = latest_triggered.get(l_fp) if l_fp else None
+            if rec is None and file_fp and file_fp != l_fp:
+                rec = latest_triggered.get(file_fp)
             if isinstance(rec, dict) and rec.get("status", "success") == "pending":
                 continue
 
             l_pid = meta.get("pid")
-            l_started = parse_iso(meta.get("started_at"))
+            l_started = parse_iso(meta.get("started_at")) if isinstance(meta.get("started_at"), str) else None
             if l_started is None:
                 try:
                     l_started = datetime.fromtimestamp(lf.stat().st_mtime, tz=timezone.utc)
@@ -1905,18 +2021,29 @@ def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path
             alive = is_pid_alive(l_pid)
             is_terminal_rec = isinstance(rec, dict) and rec.get("status", "success") in ("success", "failure", "voided")
 
-            # Fail-closed guard: unparseable lock file when ledger is missing -> never blind-delete unless --force-reconcile
-            if (not meta_parse_ok) and ledger_missing and not args.force_reconcile:
-                ledger_missing_indeterminate = True
-                orphan_skipped_active.append({
+            # Fail-closed guard: unparseable or abnormal lock metadata without terminal ledger proof -> keep unless --force-reconcile
+            if (not is_terminal_rec) and ((not meta_parse_ok) or bool(meta_errors)) and not args.force_reconcile:
+                if ledger_missing:
+                    ledger_missing_indeterminate = True
+                kept_bad: dict[str, Any] = {
                     "file": lf.name,
                     "fp": l_fp,
                     "pid": l_pid,
                     "age_seconds": round(age_sec, 1),
-                    "corrupt_lock_meta": True,
-                    "ledger_missing_indeterminate": True,
-                    "reason": "INDETERMINATE_LEDGER_STATE",
-                })
+                    "abnormal_lock_meta": True,
+                    "reason": (
+                        "INDETERMINATE_LEDGER_STATE"
+                        if ledger_missing
+                        else "abnormal_lock_meta_kept"
+                    ),
+                }
+                if not meta_parse_ok:
+                    kept_bad["corrupt_lock_meta"] = True
+                if meta_errors:
+                    kept_bad["meta_errors"] = meta_errors
+                if ledger_missing:
+                    kept_bad["ledger_missing_indeterminate"] = True
+                orphan_skipped_active.append(kept_bad)
                 continue
 
             # Fail-closed guard: active detached_hold lock within hold_ttl_sec MUST NEVER be deleted
@@ -2204,11 +2331,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     exec_fams_label = "+".join(sorted(effective_exec_fams))
 
-    un_fenced = strip_fenced_code_blocks(text)
-    m_prod = re.search(r"^>[ \t]*产物类型[：:][ \t]*([^\r\n]+)", un_fenced, flags=re.MULTILINE)
+    visible_text = strip_fenced_and_html_comments(text)
+    m_prod = re.search(r"^>[ \t]*产物类型[：:][ \t]*([^\r\n]+)", visible_text, flags=re.MULTILINE)
     product_type = m_prod.group(1).strip() if m_prod else ""
 
-    m_override = re.search(r"^>[ \t]*指定复核助手[：:][ \t]*([^\r\n]+)", un_fenced, flags=re.MULTILINE)
+    m_override = re.search(r"^>[ \t]*指定复核助手[：:][ \t]*([^\r\n]+)", visible_text, flags=re.MULTILINE)
     card_override = m_override.group(1).strip() if m_override else None
 
     # Gate 3: review prompt must exist

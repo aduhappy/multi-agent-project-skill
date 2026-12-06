@@ -2100,6 +2100,344 @@ class TestTriggerReview(MirasimToolsTestBase):
         self.assertIn(lock_file.name, [x["file"] for x in rec3["reclaimed_orphan_locks"]])
         self.assertFalse(lock_file.exists())
 
+    def test_adv_r3_1_html_comment_variant_a_hidden_heading_hard_blocked(self) -> None:
+        state_path = self.state_dir / "adv_r3_1_state.json"
+        lock_dir = self.state_dir / "adv_r3_1_locks"
+
+        # Variant A: `<!--\n## 进度回写\n-->` hides the heading; bare fields outside comment must NOT pass!
+        variant_a_card = textwrap.dedent(
+            """\
+            # 任务卡 TR3A：HTML 注释隐藏标题对抗测试
+
+            > 产物类型：分析建模
+
+            <!--
+            ## 进度回写
+            -->
+
+            - 状态：🟡待复核
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+
+            ## 📋 独立复核提示词
+
+            ```text
+            请核验产物。
+            ```
+            """
+        )
+        ws = self.make_workspace(card_id="TR3A", card_text=variant_a_card)
+        p = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TR3A",
+                "--mode", "mcp-lock", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p.returncode, 0, msg="HTML-commented ## 进度回写 MUST NOT authorize dispatch")
+        self.assertIn("缺少「## 进度回写」", p.stderr)
+        self.assertFalse(state_path.exists())
+        self.assertFalse(lock_dir.exists())
+
+    def test_adv_r3_2_html_comment_variant_b_cross_section_hidden_fields_hard_blocked(self) -> None:
+        state_path = self.state_dir / "adv_r3_2_state.json"
+        lock_dir = self.state_dir / "adv_r3_2_locks"
+
+        # Variant B: visible `## 进度回写`, but `<!--` opens before fields and closes AFTER next `## ` heading!
+        variant_b_card = textwrap.dedent(
+            """\
+            # 任务卡 TR3B：HTML 注释跨章节隐藏字段对抗测试
+
+            > 产物类型：分析建模
+
+            ## 进度回写
+
+            <!--
+            - 状态：🟡待复核
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+
+            ## 📋 执行方派发提示词
+            -->
+
+            ## 📋 独立复核提示词
+
+            ```text
+            请核验产物。
+            ```
+            """
+        )
+        ws = self.make_workspace(card_id="TR3B", card_text=variant_b_card)
+        p = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TR3B",
+                "--mode", "mcp-lock", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p.returncode, 0, msg="Cross-section HTML-commented fields MUST NOT authorize dispatch")
+        self.assertIn("BLOCKED", p.stderr)
+        self.assertFalse(state_path.exists())
+        self.assertFalse(lock_dir.exists())
+
+    def test_adv_r3_3_html_comment_fake_duplicate_heading_does_not_break_valid_card(self) -> None:
+        state_path = self.state_dir / "adv_r3_3_state.json"
+        lock_dir = self.state_dir / "adv_r3_3_locks"
+
+        # Fake duplicate `## 进度回写` and fake `> 指定复核助手：` inside HTML comment must be ignored cleanly
+        valid_with_comment = textwrap.dedent(
+            """\
+            # 任务卡 TR3C：注释内假重复标题不误伤合法卡
+
+            > 产物类型：分析建模
+            <!--
+            > 指定复核助手：@NonExistentFakeReviewer
+            ## 进度回写
+            - 状态：✅已收口
+            -->
+
+            ## 进度回写
+
+            - 状态：🟡待复核
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+
+            ## 📋 独立复核提示词
+
+            ```text
+            请作为【TR3C】独立复核方核验产物（<!-- 提示词内注释样例应原样保留 -->）。
+            ```
+            """
+        )
+        ws = self.make_workspace(card_id="TR3C", card_text=valid_with_comment)
+        p = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TR3C",
+                "--mode", "mcp-lock", "--dry-run", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p.returncode, 0, msg=f"Valid card with commented duplicate heading should pass: {p.stderr}")
+        out = json.loads(p.stdout)
+        self.assertIn("<!-- 提示词内注释样例应原样保留 -->", out["mcp_payload_preview"]["args"]["prompt"])
+
+    def test_adv_r3_4_fenced_html_comment_example_does_not_swallow_following_section(self) -> None:
+        state_path = self.state_dir / "adv_r3_4_state.json"
+        lock_dir = self.state_dir / "adv_r3_4_locks"
+
+        # Fenced code block containing an unclosed `<!--` example must NOT swallow the real `## 进度回写` below!
+        fenced_comment_card = textwrap.dedent(
+            """\
+            # 任务卡 TR3D：围栏内 HTML 注释样例测试
+
+            > 产物类型：分析建模
+
+            ## 说明
+
+            ```html
+            <!-- unclosed example comment inside fenced code block
+            ## 进度回写
+            - 状态：✅已收口
+            ```
+
+            ## 进度回写
+
+            - 状态：🟡待复核
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+
+            ## 📋 独立复核提示词
+
+            ```text
+            请核验 TR3D 产物。
+            ```
+            """
+        )
+        ws = self.make_workspace(card_id="TR3D", card_text=fenced_comment_card)
+        p = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "TR3D",
+                "--mode", "mcp-lock", "--dry-run", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p.returncode, 0, msg=f"Fenced `<!--` must NOT swallow subsequent valid section: {p.stderr}")
+
+    def test_adv_r3_5_unclosed_html_comment_to_eof_and_dual_preview_ambiguity_and_abnormal_lock(self) -> None:
+        state_path = self.state_dir / "adv_r3_5_state.json"
+        lock_dir = self.state_dir / "adv_r3_5_locks"
+
+        # 1. Unclosed `<!--` running to EOF must NEVER fail-open
+        unclosed_card = textwrap.dedent(
+            """\
+            # 任务卡 TR3E：未闭合 HTML 注释测试
+
+            > 产物类型：分析建模
+
+            ## 进度回写
+
+            <!-- unclosed comment starts here
+            - 状态：🟡待复核
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+
+            ## 📋 独立复核提示词
+
+            ```text
+            请核验 TR3E。
+            ```
+            """
+        )
+        ws_unclosed = self.make_workspace(card_id="TR3E", card_text=unclosed_card)
+        p_unclosed = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws_unclosed), "--card", "TR3E",
+                "--mode", "mcp-lock", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p_unclosed.returncode, 0, msg="Unclosed `<!--` to EOF MUST NOT fail-open")
+        self.assertFalse(state_path.exists())
+        self.assertFalse(lock_dir.exists())
+
+        # 2. Commented-out `## 📋 独立复核提示词` must be rejected by Gate 3
+        commented_prompt_card = textwrap.dedent(
+            """\
+            # 任务卡 TR3E2：注释隐藏复核提示词测试
+
+            > 产物类型：分析建模
+
+            ## 进度回写
+
+            - 状态：🟡待复核
+            - 执行方：已完成（工具：Antigravity｜模型：Gemini 4 Neon｜家族：【Google】｜日期：2026-12-06）
+
+            <!--
+            ## 📋 独立复核提示词
+
+            ```text
+            隐藏的复核提示词
+            ```
+            -->
+            """
+        )
+        ws_cp = self.make_workspace(card_id="TR3E2", card_text=commented_prompt_card)
+        p_cp = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws_cp), "--card", "TR3E2",
+                "--mode", "mcp-lock", "--skip-check",
+                "--config", str(self.config_path),
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertNotEqual(p_cp.returncode, 0, msg="HTML-commented review prompt heading MUST be blocked")
+        self.assertIn("独立复核", p_cp.stderr)
+
+        # 3. Dual preview exact `[review_ref:<ref>]` hits -> ambiguous_live_sessions (keeps pending & lock!)
+        ws_amb = self.make_workspace(card_id="TR3F")
+        out_amb = json.loads(
+            self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws_amb), "--card", "TR3F",
+                    "--mode", "mcp-lock",
+                    "--config", str(self.config_path),
+                    "--state-path", str(state_path),
+                    "--lock-dir", str(lock_dir),
+                ],
+            ).stdout
+        )
+        fp_amb = out_amb["fp"]
+        ref_amb = out_amb["client_ref"]
+        lf_amb = Path(out_amb["lock_file"])
+        self.set_behavior({
+            "sessions": [
+                {
+                    "sessionKey": "pi:preview-exact-1",
+                    "agent": "pi",
+                    "workdir": str(ws_amb),
+                    "preview": f"[review_ref:{ref_amb}] first preview hit",
+                },
+                {
+                    "sessionKey": "pi:preview-exact-2",
+                    "agent": "pi",
+                    "workdir": str(ws_amb),
+                    "preview": f"[review_ref:{ref_amb}] second preview hit",
+                },
+            ]
+        })
+        p_amb = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile", "--force-reconcile", "--fp", fp_amb,
+                "--state-path", str(state_path),
+                "--lock-dir", str(lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_amb.returncode, 0, msg=p_amb.stderr)
+        amb_res = json.loads(p_amb.stdout)
+        self.assertEqual(amb_res["pending_results"][0]["outcome"], "ambiguous_live_sessions")
+        self.assertEqual(
+            set(amb_res["pending_results"][0]["matched_session_keys"]),
+            {"pi:preview-exact-1", "pi:preview-exact-2"},
+        )
+        self.assertTrue(lf_amb.is_file())
+
+        # 4. Abnormal lock metadata (invalid detached_hold type / fp mismatch) with missing ledger -> fail-closed kept!
+        missing_state = self.state_dir / "adv_r3_5_missing_ledger.json"
+        abn_lock_dir = self.state_dir / "adv_r3_5_abn_locks"
+        abn_lock_dir.mkdir(parents=True, exist_ok=True)
+        bad_type_lock = abn_lock_dir / "review_abcd1234abcd1234.lock"
+        bad_type_lock.write_text(
+            json.dumps({
+                "kind": "review",
+                "fp": "abcd1234abcd1234",
+                "pid": 999999,
+                "detached_hold": "yes",  # invalid non-bool type
+                "started_at": datetime.now(timezone.utc).isoformat(),
+            }),
+            encoding="utf-8",
+        )
+        fp_mismatch_lock = abn_lock_dir / "review_1111222233334444.lock"
+        fp_mismatch_lock.write_text(
+            json.dumps({
+                "kind": "review",
+                "fp": "9999888877776666",  # mismatches filename fp
+                "pid": 999999,
+                "detached_hold": False,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+            }),
+            encoding="utf-8",
+        )
+        p_abn = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--reconcile",
+                "--state-path", str(missing_state),
+                "--lock-dir", str(abn_lock_dir),
+                "--mirasim-cmd", str(self.mock_cli),
+            ],
+        )
+        self.assertEqual(p_abn.returncode, 0, msg=p_abn.stderr)
+        abn_out = json.loads(p_abn.stdout)
+        self.assertTrue(abn_out.get("ledger_missing_indeterminate"))
+        self.assertEqual(abn_out["reclaimed_orphan_locks"], [])
+        self.assertTrue(bad_type_lock.is_file(), msg="Lock with invalid detached_hold type must be kept fail-closed!")
+        self.assertTrue(fp_mismatch_lock.is_file(), msg="Lock with fp filename mismatch must be kept fail-closed!")
+
 
 class TestDispatchExecutor(MirasimToolsTestBase):
     def _dry_run(self, ws: Path, card_id: str, extra: list[str] | None = None) -> subprocess.CompletedProcess:

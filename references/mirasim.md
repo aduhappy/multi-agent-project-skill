@@ -93,7 +93,7 @@ python ~/.mirasim/tools/trigger_review.py --workspace "<WORKSPACE_ABS_PATH>" --c
 
 ### 3.1 六道硬门控与三轨投递
 
-1. **状态门控（严格行级＋唯一章节限定）**：先跳过围栏代码块，统计整卡全部 `#{2,6} 进度回写` 标题（数量 `!= 1`——含缺失、同级重复或 `## 进度回写` 内嵌套 `### 进度回写`——一律判二义硬阻断）；在唯一章节内逐行解析顶格 `- 状态：` 与 `- 执行方：`（冒号后仅允 `[ \t]*` 严禁跨行吞值，空字段、多行冲突或节外伪造行一律硬阻断）；状态必须严格为 `🟡待复核`（同时满足 `🟡` 与 `待复核` 且禁止混入 `已收口`/`执行中` 等误导状态）。
+1. **状态门控（围栏＋HTML 注释词法清洗＋严格行级唯一章节限定）**：先经有限状态机统一剥离围栏代码块及单行/多行/跨章节/未闭合 `<!-- ... -->` HTML 注释（围栏内 `<!--` 不触发注释态，且保持 1:1 原始行对齐），再统计可见 Markdown 中全部 `#{2,6} 进度回写` 标题（数量 `!= 1`——含缺失、同级重复或 `## 进度回写` 内嵌套 `### 进度回写`——一律判二义硬阻断）；在唯一章节内逐行解析顶格 `- 状态：` 与 `- 执行方：`（冒号后仅允 `[ \t]*` 严禁跨行吞值，空字段、多行冲突、注释隐藏或节外伪造行一律硬阻断）；状态必须严格为 `🟡待复核`（同时满足 `🟡` 与 `待复核` 且禁止混入 `已收口`/`执行中` 等误导状态）。
 2. **多家族集合互斥＋`UNKNOWN` 硬阻断**：`detect_families()` 不短路收集执行方行全部参与家族（完整支持 `家族：【Google+Anthropic】` 与裸斜杠 `家族：Google/Anthropic` 等常见写法）；为空或含 `UNKNOWN` 一律硬阻断。
 3. **快照超集核验**：执行方行含 `/swarm` 或显式登记 `Swarm快照` / `成员快照` 时，强制解析快照 JSON，派生机器证据家族集合 `evidence_fams`，强校验 `declared_exec_fams >= evidence_fams`（未识别模型计 `UNKNOWN` 阻断；任何漏报家族阻断）。
 4. **独立复核提示词门控**：卡面必须存在 `## 📋 独立复核…提示词` 段落。
@@ -131,9 +131,9 @@ python ~/.mirasim/tools/trigger_review.py --workspace "<WORKSPACE_ABS_PATH>" --c
 3. **状态查询、崩溃对账与作废重派（全部经账本事务锁原子操作，支持 `--state-path` / `--lock-dir` 隔离）**：
    - **查询账本与活跃复核锁**：`python ~/.mirasim/tools/trigger_review.py --status [--card <CARD>] [--fp <FP>]`
    - **崩溃对账与孤儿锁回收**：`python ~/.mirasim/tools/trigger_review.py --reconcile [--force-reconcile] [--lease-sec 120]`
-     - **损坏/缺失账本 fail-closed**：对账与孤儿锁扫描均以 `strict=True` 读取账本；若账本文件存在但 JSON 损坏、schema 非法或不可读，立即输出 `ok=false` 并以非零退出码中止，**严禁删除任何 `review_*.lock`**；若账本文件缺失且 `review_*.lock` 为宽限期内活跃 `detached_hold` 锁或元数据损坏（未传 `--force-reconcile`），同样 fail-closed 保留并标注 `INDETERMINATE_LEDGER_STATE`；
+     - **损坏/缺失账本与异常锁 fail-closed**：对账与孤儿锁扫描均以 `strict=True` 读取账本；若账本文件存在但 JSON 损坏、schema 非法或不可读，立即输出 `ok=false` 并以非零退出码中止，**严禁删除任何 `review_*.lock`**；若账本文件缺失且 `review_*.lock` 为宽限期内活跃 `detached_hold` 锁，或锁内存在损坏 JSON / 异常字段类型 / 与文件名 `fp` 不一致且无终态账本证明（未传 `--force-reconcile`），同样 fail-closed 保留不按普通死锁误删（缺失账本时标注 `INDETERMINATE_LEDGER_STATE`）；
      - `detached_hold=True` 且未超 `hold_ttl_sec`（默认 600 s）的 `pending` 记录：受保护不被误杀，返回 `detached_hold_active_skipped` 并保留锁；
-     - 超 TTL 或非 `detached_hold` 僵死锁：只读查询 `ui-cli sessions --cwd <ws> --full`，按严格优先级精确匹配（校验 `workdir` 规范路径一致：① 结构化字段原始字符串严格相等 `clientRef == client_ref`，不做 `.strip()`，带首尾空白或不同 `clientRef` 一律拒配且不回退扫文本；② 仅在无结构化 `clientRef` 时匹配 `preview`/`title` 完整边界标签 `[review_ref:<client_ref>]` 或严格词边界 token）；若精确命中多个不同 `sessionKey` 则判 `ambiguous_live_sessions` 保持 `pending` 与锁不变；单会话命中 → 回填 `sessionKey` 置 `success` 并清锁；确认无会话 → 置 `failure (reconciled_no_session)` 并清锁；宿主不可达 → **保持 `pending` 绝不盲清**；
+     - 超 TTL 或非 `detached_hold` 僵死锁：只读查询 `ui-cli sessions --cwd <ws> --full`，按“结构化 `clientRef` 精确相等 > `[review_ref:...]` 文本边界精确匹配”优先级执行（校验 `workdir` 规范路径一致：① 高优先级结构化字段原始字符串严格相等 `clientRef == client_ref`，不做 `.strip()`，带首尾空白或不同 `clientRef` 一律拒配且不回退扫文本，高优先级结构化命中优先于低优先级文本匹配；② 仅在无结构化 `clientRef` 时匹配 `preview`/`title` 完整边界标签 `[review_ref:<client_ref>]` 或严格词边界 token），且同级命中多个不同会话时按 `ambiguous_live_sessions` 保锁不盲收口；单会话命中 → 回填 `sessionKey` 置 `success` 并清锁；确认无会话 → 置 `failure (reconciled_no_session)` 并清锁；宿主不可达 → **保持 `pending` 绝不盲清**；
      - 仅在账本完整合法确认终态/无对应活跃持有，或锁已过 `hold_ttl_sec`/显式 `--force-reconcile` 时，回收孤儿 `review_*.lock`（绝不误碰 `dispatch_*.lock` / `card_*.lock`）。
    - **手工作废重派**：`python ~/.mirasim/tools/trigger_review.py --void <FP> --reason "<说明>"`（原子置 `voided`、完整保留 `history` 审计轨迹并清锁，允许重新触发；若记录已是 `voided`，幂等返回 `ALREADY_VOIDED` 并仍执行一次 best-effort 清锁与回报 `lock_removed`）。
 
