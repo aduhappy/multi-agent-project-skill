@@ -1,18 +1,40 @@
 # Version notes
 
+## 0.5.4 — 2026-12-06
+
+> **升级速览（给使用者）**
+> - **核心变化**：修 `upgrade.py` 规矩指针误报并新增多线根索引 `--all-lines` 批量升级与交接草稿；A017 改为卡头结构化 `复核要求：`＋受控枚举硬阻断（自然语言探测降为 `⚠️ WARN`）；`handoff_config.json` 支持可选 `handoff_max_chars`；`协作规矩.md` 就地去重瘦身 ~35%（保持自包含）。
+> - **破坏性变化**：无（原靠纯自然语言声明触发 A017 硬阻断的旧卡降为 `⚠️ WARN`，加 `> 复核要求：跨家族` 即可恢复硬阻断）。
+> - **老项目要不要改**：现有任务卡和配置零改动可继续跑；按需跑 `upgrade.py --apply`（多线仓在根目录跑 `upgrade.py . --all-lines --apply`）更新脚本与 `协作规矩.md`。
+
+- **修复 `upgrade.py` 误报并新增多线批量升级与交接草稿（`assets/upgrade.py`）**：
+  - 修复无 `## 卡面规矩` 节但索引正文已有 `协作规矩.md` 指针且无疑似旧规矩残留时误报「旧规矩未迁出」的问题（改为判 `already_pointer`）；残留改名旧规矩节或 `谁改卡面哪里` 表格时仍照常告警。
+  - 新增 `--all-lines`：在多线课题根索引目录自动解析根 `AGENTS.md` 列出的全部有效工作线，一次性批量预览/升级并输出汇总表（在根索引不加该参数时也会给出提示）。
+  - 单线/多线执行 `--apply` 且有实际写入时，末尾自动打印现成的四节式 `STATUS.md` 交接段草稿。
+- **A017 结构化字段硬阻断 + 自然语言降级提示（`assets/handoff_lib.py`、`assets/check_handoff.py`、`assets/任务卡_模板.md`）**：
+  - 卡头第 3 行新增可选结构化字段 `复核要求：【可选｜独立｜跨家族】`（`CardHeaderInfo.review_requirement`），A005 提示词齐备检查同步识别该字段。
+  - A017 的 `❌ FAIL` 硬阻断（`rc=1`）仅由结构化字段（`复核要求：跨家族/独立`、`产物类型` 受控枚举及显式 `成员快照`）触发；无结构化字段时的中文自然语言极性探测补齐双重否定（如“不得跳过/不能不做”）并降级为 `⚠️ WARN` 兜底提示（`rc=0`），不再因中文措辞边界误阻断。
+- **可选交接字数阈值与规矩文件瘦身（`assets/handoff_lib.py`、`assets/check_handoff.py`、`assets/协作规矩.md`）**：
+  - `handoff_config.json` 开放可选整数字段 `handoff_max_chars`（默认 `800`，有效范围 `200–5000`，非法值告警并回退 `800`），A011 在线级与 `--role` 模式下均按该阈值检查。
+  - `assets/协作规矩.md` 保持 100% 项目内自包含与六节固定标题，就地去重压缩约 35% 体积并刷新 `v0.5.4` 首行哈希；六个核心脚本统一升至 `0.5.4`。
+
 ## 0.5.3 — 2026-12-04
 
-- **多家族集合解析与可选 `成员快照` 超集核验（`assets/handoff_lib.py` + `assets/check_handoff.py`）**：
-  - 新增 `extract_card_role_families(text, role) -> set[str]` 与 `normalize_family_name()`：支持 `家族：【...】` 及冒号/竖线/斜杠多轮变体，按 `[+＋、,，/;&|｜]` 拆分为规范家族集合（`Google`/`Anthropic`/`OpenAI`/`Cognition`/`DeepSeek`/`GLM`/`Moonshot`/`Alibaba`/`xAI`，未知归一为 `"UNKNOWN"`）；保留 `extract_card_role_family()` 向下兼容。
-  - 新增可选成员快照解析器 `parse_member_snapshot_families(card_text, project_root)`：支持执行方行可选字段 `成员快照：<路径>`（内部兼容别名 `子代理快照`），从脱敏 JSON（`members` 及可选 `coordinator_model`）独立派生 `evidence_fams`；未登记快照的普通单模型/手工卡片零影响。
-  - A017 升级为精准分级双触发与红线硬阻断：仅纳入产物类型命中受控枚举（`分析建模`/`参数选定`/`头条数字`/`论文结论`）或卡头/`🔒` 规则显式声明独立/跨家族复核的已收口卡（不扫描 `## 📋` 提示词节，并采用子句级极性判定：目标短语前出现否定/免除/禁止/非强制建议算子时不限插词均判负向，非负向子句支持常见正向强制谓词如“须进行/须开展/须要独立复核”，绝不误伤旧版普通双提示词卡或“无需另行跨家族复核”“严禁跨家族复核”“建议必须独立复核”等表述）；跨家族集合互斥（`rev_fams & effective_exec_fams == ∅`）精准覆盖 `头条数字`/`论文结论` 与显式跨家族卡；当检出红线违例（执行或复核家族含 `"UNKNOWN"`、跨家族集合重叠、显式成员快照缺失/格式错/漏报家族）时以 `❌ FAIL` 硬阻断并返回退出码 `rc=1`（历史空家族维持 `⚠️ WARN` 只提示，避免误伤极旧存量仓）。
-- **通用协作规矩微增与条件激活路由（`assets/协作规矩.md` + `SKILL.md`）**：
-  - `assets/协作规矩.md` 净增 3 行（保持 100% 软件无关）：§一增“受控开窗派发”原则（工具支持代拉新窗须经用户显式确认、守 `⬜可派` 门控并锁模型/家族），§三/§四增“多模型/子代理并行执行留痕”（`+` 列全家族、可选脱敏 `成员快照`、内部子代理质检绝不替代冷读独立复核），同步刷新 `v0.5.3` 首行版本与正文 SHA-256。
-  - `SKILL.md` 末尾参考区新增 1 行条件激活路由指针（非对应宿主工具直接跳过，零依赖零激活）；`upgrade.py` 移除硬编码宿主路径改用通用目录扫描且绝不复制子目录；全套六个核心脚本版本号统一为 `0.5.3`。
-- **Mirasim 条件激活扩展包增强（`assets/mirasim/trigger_review.py` + `references/mirasim.md` + `assets/mirasim/README.md`，核心版本号与通用脚本零改动）**：
-  - `trigger_review.py` 新增模式 C（`--mode mcp-lock`）：先跳过围栏代码块并严格限定在 `## 进度回写` 章节内解析唯一 `- 状态：` 与 `- 执行方：`（节外伪造行、多行冲突或空值一律硬阻断），通过全部 6 道门控后，以 `O_EXCL` 原子抢占 `review_<fp>.lock`（标记 `detached_hold=True` 与宽限 `hold_ttl_sec` 默认 600 s）、经 `update_ledger_atomic()` 原子写账本 `status="pending"`，并输出含 `client_ref` 与 `[review_ref:<client_ref>]` 完整零上下文独立复核提示词的 `mcp_payload`，实现「主控全程可监控＋复核完工自动唤醒主控」闭环。
-  - **行为与安全边界说明**：已有终态 `success`（含历史无 `status` 键旧账本）维持 `ALREADY_TRIGGERED`（`rc=0`）并支持 `--force` 覆盖，100% 兼容 `--mode auto|chat|prompt` 正常流程；安全增强为对活跃 `status="pending"` 记录无论是否携带 `--force` 或锁文件是否缺失，一律在账本事务内硬阻断返回 `ok=false, action="ALREADY_PENDING"`（`rc=1`），绝不覆盖原 `client_ref` 或 `started_at`。
-  - 配套新增原子运维子命令：`--commit`（`pending -> success` 并释锁）、`--fail`（`pending -> failure` 并释锁）、`--status`（查询各态记录与活跃 `review_*.lock`）、`--reconcile`（损坏/非法账本严格 `strict=True` fail-closed 绝不删任何锁；宽限期内保护 `detached_hold`；超 TTL 或僵死锁查 `ui-cli sessions` 按 `workdir`＋`clientRef == client_ref` 或 `[review_ref:<client_ref>]` 精确边界匹配三路对账，宿主不可达保持 `pending` 绝不盲清；合法加载后回收孤儿 `review_*.lock`）、`--void`（置 `voided` 保留 `history` 并清锁，幂等 `ALREADY_VOIDED` 亦执行 best-effort 清锁并汇报 `lock_removed`），同步支持 `--lock-dir` / `--locks-dir` 与 `--lease-sec`。
+> **升级速览（给使用者）**
+> - **核心变化**：A017 支持多家族集合（`Google+Anthropic`）与可选 `成员快照` 核验并升级为红线硬阻断；新增 Mirasim 宿主可选扩展包（原子开窗派发与主控托管 MCP 复核锁）。
+> - **破坏性变化**：已收口强复核卡若含 `UNKNOWN` 家族、跨家族重叠或成员快照漏报，A017 改为 `❌ FAIL`（`rc=1`）；历史空家族维持 `⚠️ WARN`。
+> - **老项目要不要改**：普通工作区仅需 `upgrade.py --apply` 更新 6 个脚本与 `协作规矩.md`；不用 Mirasim 的项目完全不受扩展包影响。
+
+- **多家族集合解析与可选 `成员快照` 核验（`assets/handoff_lib.py`、`assets/check_handoff.py`）**：
+  - 新增 `extract_card_role_families()` 与 `normalize_family_name()`：支持 `+`/`、`/`,`/`/`/`|` 多家族拆分与规范化（未知归一为 `"UNKNOWN"`），保留旧接口向下兼容。
+  - 新增 `parse_member_snapshot_families()`：支持执行方行可选 `成员快照：<路径>`（兼容 `子代理快照`/`Swarm快照`），从脱敏 JSON 独立派生执行家族并做超集核验。
+  - A017 升级为分级双触发与红线硬阻断：红线违例（`UNKNOWN`、跨家族集合重叠、成员快照缺失/损坏/漏报）返回 `❌ FAIL`（`rc=1`），历史空家族维持 `⚠️ WARN`；加入子句级极性判定防否定/建议措辞误伤。
+- **通用协作规矩微增与条件激活路由（`assets/协作规矩.md`、`SKILL.md`、`assets/upgrade.py`）**：
+  - `assets/协作规矩.md` 新增“受控开窗派发”与“多模型并行留痕”两项软件无关原则；`SKILL.md` 末尾新增 1 行 Mirasim 条件激活路由指针；`upgrade.py` 改用通用目录扫描且绝不复制子目录。
+- **Mirasim 条件激活扩展包增强（`assets/mirasim/trigger_review.py`、`references/mirasim.md`、`assets/mirasim/README.md`）**：
+  - `trigger_review.py` 新增模式 C（`--mode mcp-lock`）：严格限定 `## 进度回写` 内单行解析，过 6 道门控后 `O_EXCL` 抢占 `review_<fp>.lock` 并原子写账本 `pending`，输出 `mcp_payload` 供主控调 MCP `prompt` 开零上下文复核窗并自动唤醒。
+  - 安全边界：活跃 `pending` 记录无论是否带 `--force` 一律硬阻断返回 `ALREADY_PENDING`（`rc=1`）；历史 `success` 维持 `ALREADY_TRIGGERED`（`rc=0`）并支持 `--force`。
+  - 配套原子运维子命令：`--commit`、`--fail`、`--status`、`--reconcile`（损坏账本 fail-closed、宽限期保护、按 `workdir`＋`clientRef` 精确三路对账与孤儿锁回收）、`--void`（留 `history` 并幂等清锁）。
 
 ## 0.5.2 — 2026-11-19
 

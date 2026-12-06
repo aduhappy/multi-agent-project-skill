@@ -34,14 +34,14 @@
        A008 §3 ≤5 条、不挂已收口卡的“待审查”
        A009 在用任务卡“进度回写”单行 ≤400 字（跳过 ✅/🗄️/⏸️）
        A010 §3 单条 ≤600 字（顶层列表项连同缩进续行）
-       A011 STATUS 最近 5 段交接（不足 5 段查全部）≤800 字且四节齐
+       A011 STATUS 最近 5 段交接（不足 5 段查全部）≤800 字且四节齐（阈值可在 handoff_config.json 用 handoff_max_chars 调整）
        A012 未收口或无对应卡的复核报告末尾有单独一行 PASS 或 NEEDS_FIX（跳过 ✅/🗄️ 对应卡报告）
        A013 §3.5 决策登记表无重复 ID 且取代链自洽（乙已迁出表外不报）
        A014 AGENTS.md 剩余【待填】按节统计，§5“不可混用的维度”未填单独点名
        A015 任务卡目录存在且非空（缺失或 0 张卡时提示卡类检查未做）
        A016 协作规矩文件存在、版本不低于脚本版本且正文哈希与首行一致（被改过提示）
-       A017 受控枚举（分析建模/参数选定/头条数字/论文结论）及显式声明独立/跨家族复核的已收口卡家族合规
-            （红线违例：UNKNOWN、跨家族集合重叠、显式成员快照缺失/格式错/漏报家族 -> ❌ FAIL 硬阻断 rc=1；历史空家族 -> ⚠️ WARN 只提示）
+       A017 受控枚举（分析建模/参数选定/头条数字/论文结论）、结构化 `复核要求` 及可选成员快照合规
+            （结构化红线违例：UNKNOWN、跨家族集合重叠、显式成员快照缺失/格式错/漏报家族 -> ❌ FAIL 硬阻断 rc=1；历史空家族与自然语言兜底探测 -> ⚠️ WARN 只提示）
        A018 关键数字表（关键数字.md）与对外名称对照表（对外名称对照.md）存在（只提示存在性）
 
 根索引检查（--scope index）：
@@ -60,7 +60,7 @@ from typing import Optional
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -96,6 +96,9 @@ _A017_TARGET_BRACKET_RE = re.compile(
 )
 _A017_CLAUSE_SPLIT_RE = re.compile(
     r"[，,。；;！!？?\n（）()【】\[\]｜|]+|(?<!非)(?:但是|但|然而|不过|而是)|且(?=(?:须|必须|须要|需要))"
+)
+_A017_DOUBLE_NEG_RE = re.compile(
+    r"(?:不得|不能|不可|切勿|严禁|禁止|绝不|决不|不要)[ \t\u3000]*(?:跳过|省略|省去|不做|免除|免去|取消|忽略|缺省)"
 )
 _A017_NEG_OPERATOR_RE = re.compile(
     r"(?:"
@@ -159,18 +162,20 @@ def _eval_a017_clause_polarity(text: str) -> tuple[bool, bool]:
     explicit_indep = False
     for clause in _split_a017_clauses(text):
         for m in _A017_CROSS_TARGET_RE.finditer(clause):
-            if _A017_NEG_OPERATOR_RE.search(clause[: m.start()]):
+            prefix = _A017_DOUBLE_NEG_RE.sub("必须", clause[: m.start()])
+            if _A017_NEG_OPERATOR_RE.search(prefix):
                 continue
             if _A017_TRAILING_NEG_RE.search(clause[m.end() :]):
                 continue
             explicit_cross = True
             break
         for m in _A017_INDEP_TARGET_RE.finditer(clause):
-            if _A017_NEG_OPERATOR_RE.search(clause[: m.start()]):
+            prefix = _A017_DOUBLE_NEG_RE.sub("必须", clause[: m.start()])
+            if _A017_NEG_OPERATOR_RE.search(prefix):
                 continue
             if _A017_TRAILING_NEG_RE.search(clause[m.end() :]):
                 continue
-            if _A017_POS_INDEP_RE.search(clause[: m.end()]):
+            if _A017_POS_INDEP_RE.search(prefix + clause[m.start() : m.end()]):
                 explicit_indep = True
                 break
         if explicit_cross:
@@ -178,12 +183,24 @@ def _eval_a017_clause_polarity(text: str) -> tuple[bool, bool]:
     return explicit_cross, explicit_indep
 
 
-def classify_card_a017(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool, bool, str]:
-    """Classify a closed card for A017: return (in_scope, need_cross_family, label).
-    Only inspects card header, post-progress blockquote metadata, and 🔒 rule sections (never prompt sections),
-    and evaluates clause-level polarity so negated/exempted/prohibited/advisory wording suffers zero false positives
-    while natural mandatory predicates for independent review are reliably detected."""
+def classify_card_a017_detailed(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool, bool, str, bool]:
+    """Classify a closed card for A017: return (in_scope, need_cross_family, label, is_structured).
+    Structured fields (card-header `复核要求` and controlled `产物类型` enums) drive hard-blocking;
+    natural-language clause polarity fallback is advisory-only (is_structured=False)."""
     art = (hdr.artifact_type or "").strip()
+    rev_req = (hdr.review_requirement or "").strip()
+
+    if rev_req == "跨家族":
+        return True, True, art or "复核要求:跨家族", True
+    if art in A017_CROSS_ENUM:
+        return True, True, art, True
+    if rev_req == "独立":
+        return True, False, art or "复核要求:独立", True
+    if art in A017_INDEP_ENUM:
+        return True, False, art, True
+    if rev_req == "可选":
+        return False, False, "", True
+
     doc = hl.parse_markdown(text, strip_comments=True)
     decl_parts: list[str] = []
 
@@ -221,15 +238,17 @@ def classify_card_a017(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool, bool, s
         joined_decl = f"{art}\n{joined_decl}" if joined_decl else art
     explicit_cross, explicit_indep = _eval_a017_clause_polarity(joined_decl)
 
-    if art in A017_CROSS_ENUM:
-        return True, True, art
     if explicit_cross:
-        return True, True, art or "显式跨家族"
-    if art in A017_INDEP_ENUM:
-        return True, False, art
+        return True, True, art or "显式跨家族", False
     if explicit_indep:
-        return True, False, art or "显式独立复核"
-    return False, False, ""
+        return True, False, art or "显式独立复核", False
+    return False, False, "", False
+
+
+def classify_card_a017(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool, bool, str]:
+    """Backward-compatible 3-tuple wrapper around classify_card_a017_detailed()."""
+    in_scope, need_cross, label, _ = classify_card_a017_detailed(text, hdr)
+    return in_scope, need_cross, label
 
 
 findings: list[tuple[str, str, bool, str, bool]] = []  # code, name, ok, detail, advisory
@@ -853,7 +872,12 @@ def advisories(
         heads = hl.extract_prompt_headings(text)
         has_exec = any("执行" in h for h in heads)
         has_rev = any("复核" in h for h in heads)
-        needs_rev = hdr.artifact_type not in hl.SELF_CHECK_OK_TYPES
+        if hdr.review_requirement in ("独立", "跨家族"):
+            needs_rev = True
+        elif hdr.review_requirement == "可选" and hdr.artifact_type not in (A017_CROSS_ENUM | A017_INDEP_ENUM):
+            needs_rev = False
+        else:
+            needs_rev = hdr.artifact_type not in hl.SELF_CHECK_OK_TYPES
         if not has_exec or (needs_rev and not has_rev):
             lacking.append(fp.name)
     skip_parts: list[str] = []
@@ -1093,10 +1117,11 @@ def advisories(
         True,
     )
 
+    max_handoff_chars = cfg.handoff_max_chars
     if not blocks:
         add(
             "A011",
-            "STATUS 最近 5 段交接 ≤800 字且四节齐",
+            f"STATUS 最近 5 段交接 ≤{max_handoff_chars} 字且四节齐",
             False,
             "未找到交接段（仅认 ## 或 ### 标题，#### 及更深标题不算；须含 Handoff/交接，或以日期 / T<卡号>+日期 开头；“交回说明”等不算交接）",
             True,
@@ -1116,8 +1141,8 @@ def advisories(
             )
             seg_len = len(seg.strip())
             missing_secs = hl.missing_handoff_sections(seg)
-            if seg_len > 800 or missing_secs:
-                seg_issues = [f"{seg_len} 字" + ("（超 800 字）" if seg_len > 800 else "")]
+            if seg_len > max_handoff_chars or missing_secs:
+                seg_issues = [f"{seg_len} 字" + (f"（超 {max_handoff_chars} 字）" if seg_len > max_handoff_chars else "")]
                 if missing_secs:
                     seg_issues.append("缺节：" + "、".join(missing_secs))
                 bad_segs.append(f"「{seg_title}」" + "，".join(seg_issues))
@@ -1130,9 +1155,9 @@ def advisories(
             a011_detail = (
                 f"最近 {len(recent_blocks)} 段中 {len(bad_segs)} 段不合规："
                 + "；".join(bad_segs)
-                + "；须含“改了什么 / 怎么验证的 / 没做什么 / 不确定处”四节且 ≤800 字"
+                + f"；须含“改了什么 / 怎么验证的 / 没做什么 / 不确定处”四节且 ≤{max_handoff_chars} 字"
             )
-        add("A011", "STATUS 最近 5 段交接 ≤800 字且四节齐", a011_ok, a011_detail, True)
+        add("A011", f"STATUS 最近 5 段交接 ≤{max_handoff_chars} 字且四节齐", a011_ok, a011_detail, True)
 
     review_files = collect_review_files(root, cfg)
     checked_reviews: list[Path] = []
@@ -1217,7 +1242,7 @@ def advisories(
         if st_mark != "✅":
             continue
         hdr = hl.parse_card_header(text, fp.stem)
-        in_scope, need_cross, type_label = classify_card_a017(text, hdr)
+        in_scope, need_cross, type_label, is_structured = classify_card_a017_detailed(text, hdr)
         snap = hl.parse_member_snapshot_families(text, root)
         if not in_scope and not snap.has_snapshot:
             continue
@@ -1252,12 +1277,14 @@ def advisories(
                     )
 
         if in_scope:
+            target_bucket = a017_hard_issues if is_structured else a017_warn_issues
+            nlp_hint = "" if is_structured else "（自然语言探测仅提示；如需硬阻断请在卡头标 复核要求：跨家族/独立）"
             if not rev_fams:
                 a017_warn_issues.append(f"{cid_label}（{type_disp}）复核方家族为空")
             elif "UNKNOWN" in rev_fams:
-                a017_hard_issues.append(f"{cid_label}（{type_disp}）复核方家族含 UNKNOWN（不算通过）")
+                target_bucket.append(f"{cid_label}（{type_disp}）复核方家族含 UNKNOWN（不算通过）{nlp_hint}")
             if "UNKNOWN" in exec_fams and not exec_unknown_reported:
-                a017_hard_issues.append(f"{cid_label}（{type_disp}）执行方家族含 UNKNOWN（不算通过）")
+                target_bucket.append(f"{cid_label}（{type_disp}）执行方家族含 UNKNOWN（不算通过）{nlp_hint}")
                 exec_unknown_reported = True
             if need_cross:
                 valid_exec = effective_exec_fams - {"UNKNOWN"}
@@ -1267,8 +1294,8 @@ def advisories(
                 elif valid_rev and valid_exec:
                     overlap = valid_rev & valid_exec
                     if overlap:
-                        a017_hard_issues.append(
-                            f"{cid_label}（{type_disp}）复核方与执行方同家族（重叠：{'+'.join(sorted(overlap))}），须跨模型家族独立复核"
+                        target_bucket.append(
+                            f"{cid_label}（{type_disp}）复核方与执行方同家族（重叠：{'+'.join(sorted(overlap))}），须跨模型家族独立复核{nlp_hint}"
                         )
     a017_issues = [*a017_hard_issues, *a017_warn_issues]
     a017_advisory = not bool(a017_hard_issues)
@@ -1336,11 +1363,12 @@ def role_checks(root: Path, cfg: hl.HandoffConfig, role: str, card_arg: Optional
     h005_ok, h005_detail = check_status_h005(status, today)
     add("H005", "STATUS.md 存在且非模板", h005_ok, h005_detail, False)
 
+    max_handoff_chars = cfg.handoff_max_chars
     blocks = hl.handoff_blocks(status)
     if not blocks:
         add(
             "A011",
-            "STATUS 最近交接段 ≤800 字且四节齐",
+            f"STATUS 最近交接段 ≤{max_handoff_chars} 字且四节齐",
             False,
             "未找到交接段（仅认 ## 或 ### 标题，#### 及更深标题不算；须含 Handoff/交接，或以日期 / T<卡号>+日期 开头；“交回说明”等不算交接）",
             False,
@@ -1358,19 +1386,19 @@ def role_checks(root: Path, cfg: hl.HandoffConfig, role: str, card_arg: Optional
         )
         seg_len = len(latest_seg.strip())
         missing_secs = hl.missing_handoff_sections(latest_seg)
-        if seg_len > 800 or missing_secs:
-            seg_issues = [f"{seg_len} 字" + ("（超 800 字）" if seg_len > 800 else "")]
+        if seg_len > max_handoff_chars or missing_secs:
+            seg_issues = [f"{seg_len} 字" + (f"（超 {max_handoff_chars} 字）" if seg_len > max_handoff_chars else "")]
             if missing_secs:
                 seg_issues.append("缺节：" + "、".join(missing_secs))
             add(
                 "A011",
-                "STATUS 最近交接段 ≤800 字且四节齐",
+                f"STATUS 最近交接段 ≤{max_handoff_chars} 字且四节齐",
                 False,
-                f"「{seg_title}」" + "，".join(seg_issues) + "；须含“改了什么 / 怎么验证的 / 没做什么 / 不确定处”四节且 ≤800 字",
+                f"「{seg_title}」" + "，".join(seg_issues) + f"；须含“改了什么 / 怎么验证的 / 没做什么 / 不确定处”四节且 ≤{max_handoff_chars} 字",
                 False,
             )
         else:
-            add("A011", "STATUS 最近交接段 ≤800 字且四节齐", True, f"最新段合规（{seg_len} 字，四节齐）", False)
+            add("A011", f"STATUS 最近交接段 ≤{max_handoff_chars} 字且四节齐", True, f"最新段合规（{seg_len} 字，四节齐）", False)
 
     if card_arg:
         target_id = card_arg.strip()

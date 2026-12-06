@@ -25,7 +25,7 @@ from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 
 DATE_RE = re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
 FLEX_DATE_TOKEN_RE = re.compile(
@@ -156,7 +156,10 @@ DEFAULT_DOCS_DIR = "文档"
 DEFAULT_CARDS_DIR = "文档/任务卡"
 DEFAULT_INDEX_FILE = "文档/任务卡_README.md"
 DEFAULT_REVIEW_DIRS: tuple[str, ...] = ("文档", "reports")
-ALLOWED_CONFIG_KEYS = frozenset({"docs_dir", "cards_dir", "index_file", "review_dirs"})
+DEFAULT_HANDOFF_MAX_CHARS = 800
+HANDOFF_MAX_CHARS_MIN = 200
+HANDOFF_MAX_CHARS_MAX = 5000
+ALLOWED_CONFIG_KEYS = frozenset({"docs_dir", "cards_dir", "index_file", "review_dirs", "handoff_max_chars"})
 
 
 @dataclass(frozen=True)
@@ -165,6 +168,7 @@ class HandoffConfig:
     cards_dir: str = DEFAULT_CARDS_DIR
     index_file: str = DEFAULT_INDEX_FILE
     review_dirs: tuple[str, ...] = DEFAULT_REVIEW_DIRS
+    handoff_max_chars: int = DEFAULT_HANDOFF_MAX_CHARS
     warnings: tuple[str, ...] = ()
 
 
@@ -210,7 +214,7 @@ def load_handoff_config(root: Path) -> HandoffConfig:
     unknown = sorted(set(data.keys()) - ALLOWED_CONFIG_KEYS)
     if unknown:
         warns.append(
-            f"{CONFIG_FILENAME} 含未识别的键 {', '.join(unknown)}（仅支持 docs_dir、cards_dir、index_file、review_dirs），已忽略并用默认值。"
+            f"{CONFIG_FILENAME} 含未识别的键 {', '.join(unknown)}（仅支持 docs_dir、cards_dir、index_file、review_dirs、handoff_max_chars），已忽略并用默认值。"
         )
 
     docs_dir = DEFAULT_DOCS_DIR
@@ -258,11 +262,22 @@ def load_handoff_config(root: Path) -> HandoffConfig:
             else:
                 review_dirs = tuple(cleaned_rv)
 
+    handoff_max_chars = DEFAULT_HANDOFF_MAX_CHARS
+    if "handoff_max_chars" in data:
+        hmc = data["handoff_max_chars"]
+        if isinstance(hmc, bool) or not isinstance(hmc, int) or not (HANDOFF_MAX_CHARS_MIN <= hmc <= HANDOFF_MAX_CHARS_MAX):
+            warns.append(
+                f"{CONFIG_FILENAME} 键 handoff_max_chars 须为 {HANDOFF_MAX_CHARS_MIN}–{HANDOFF_MAX_CHARS_MAX} 之间的整数，已使用默认值 {DEFAULT_HANDOFF_MAX_CHARS}。"
+            )
+        else:
+            handoff_max_chars = hmc
+
     return HandoffConfig(
         docs_dir=docs_dir,
         cards_dir=cards_dir,
         index_file=index_file,
         review_dirs=review_dirs,
+        handoff_max_chars=handoff_max_chars,
         warnings=tuple(warns),
     )
 
@@ -1148,6 +1163,36 @@ class CardHeaderInfo:
     h1_task_name: str = ""
     h1_card_id: str = ""
     cid_mismatch: bool = False
+    review_requirement: str = ""
+
+
+_REVIEW_REQ_ALIASES: dict[str, str] = {
+    "跨家族": "跨家族",
+    "跨模型家族": "跨家族",
+    "异家族": "跨家族",
+    "不同模型家族": "跨家族",
+    "跨家族复核": "跨家族",
+    "跨家族独立复核": "跨家族",
+    "跨模型家族复核": "跨家族",
+    "跨模型家族独立复核": "跨家族",
+    "独立": "独立",
+    "独立复核": "独立",
+    "可选": "可选",
+    "无需": "可选",
+    "无须": "可选",
+    "无需复核": "可选",
+    "无须复核": "可选",
+    "免": "可选",
+    "无": "可选",
+}
+
+
+def _clean_review_requirement(raw: str) -> str:
+    s = _clean_header_choice(raw)
+    if not s:
+        return ""
+    compact = re.sub(r"[\s\u3000]+", "", s)
+    return _REVIEW_REQ_ALIASES.get(compact, s)
 
 
 def _clean_header_choice(raw: str) -> str:
@@ -1214,6 +1259,7 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
     explicit_task_name = ""
     artifact_type = ""
     audience = ""
+    review_requirement = ""
     has_dep_line = False
     has_type_line = False
 
@@ -1227,7 +1273,7 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
             m_dep = re.search(r"(?:^|[\s\u3000；;|｜,，])\**依赖\**\s*[:：]\s*(.*)$", s)
             if m_dep and not has_dep_line:
                 dep_raw = re.split(
-                    r"(?:[\s\u3000；;]+|\s*[|｜]\s*)(?=\**(?:任务名|产物类型|成品给谁看)\**\s*[:：])",
+                    r"(?:[\s\u3000；;]+|\s*[|｜]\s*)(?=\**(?:任务名|产物类型|复核要求|成品给谁看)\**\s*[:：])",
                     m_dep.group(1),
                 )[0]
                 is_tpl_dep = bool(
@@ -1239,7 +1285,7 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
                     dep_clean = strip_placeholder_spans(dep_raw).strip(" \t\u3000；;。")
                     depends = dep_clean if dep_clean else "—"
             m_tname = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])\**任务名\**\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;]+|\s*[|｜]\s*)\**(?:依赖|产物类型|成品给谁看)\**\s*[:：]|$)",
+                r"(?:^|[\s\u3000；;|｜,，])\**任务名\**\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;]+|\s*[|｜]\s*)\**(?:依赖|产物类型|复核要求|成品给谁看)\**\s*[:：]|$)",
                 s,
             )
             if m_tname and not explicit_task_name:
@@ -1247,13 +1293,22 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
                 if tname_raw and not PLACEHOLDER_RE.search(tname_raw) and not (tname_raw.startswith("【") and tname_raw.endswith("】")):
                     explicit_task_name = tname_raw
             m_art = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])\**产物类型\**\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?\**(?:任务名|依赖|成品给谁看)\**\s*[:：]|$)",
+                r"(?:^|[\s\u3000；;|｜,，])\**产物类型\**\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?\**(?:任务名|依赖|复核要求|成品给谁看)\**\s*[:：]|$)",
                 s,
             )
             if m_art and not has_type_line:
                 has_type_line = True
                 artifact_type = _clean_header_choice(m_art.group(1))
-            m_aud = re.search(r"\**成品给谁看\**\s*[:：]\s*(.*?)$", s)
+            m_rev = re.search(
+                r"(?:^|[\s\u3000；;|｜,，])\**复核要求\**\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?\**(?:任务名|依赖|产物类型|成品给谁看)\**\s*[:：]|$)",
+                s,
+            )
+            if m_rev and not review_requirement:
+                review_requirement = _clean_review_requirement(m_rev.group(1))
+            m_aud = re.search(
+                r"(?:^|[\s\u3000；;|｜,，])\**成品给谁看\**\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?\**(?:任务名|依赖|产物类型|复核要求)\**\s*[:：]|$)",
+                s,
+            )
             if m_aud and not audience:
                 audience = _clean_header_choice(m_aud.group(1))
 
@@ -1271,6 +1326,7 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
         h1_task_name=h1_task_name,
         h1_card_id=h1_cid,
         cid_mismatch=cid_mismatch,
+        review_requirement=review_requirement,
     )
 
 
@@ -2408,7 +2464,7 @@ def _cli_main(argv: Optional[list[str]] = None) -> int:
 
     parser = argparse.ArgumentParser(description="handoff_lib 维护工具（生成或校验 协作规矩.md 首行哈希）")
     parser.add_argument("--stamp-rules", metavar="FILE", help="计算正文 SHA-256 并写入 FILE 第一行（UTF-8 LF）")
-    parser.add_argument("--rules-version", default="0.5.3", help="写入首行的规矩版本号（默认 0.5.3）")
+    parser.add_argument("--rules-version", default="0.5.4", help="写入首行的规矩版本号（默认 0.5.4）")
     parser.add_argument("--verify-rules", metavar="FILE", help="校验 FILE 的首行版本与正文 SHA-256")
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)

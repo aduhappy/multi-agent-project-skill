@@ -5,6 +5,7 @@
 用法：
     python <skill>/assets/upgrade.py [PATH]                       # 默认只预览（同 --dry-run），不写盘
     python <skill>/assets/upgrade.py [PATH] --apply               # 执行升级（写盘前自动备份原有文件及 AGENTS.md 至 文档/_作废/升级前_<日期>/）
+    python <skill>/assets/upgrade.py [ROOT] --all-lines [--apply] # 在多线课题根索引目录一次预览/升级全部工作线
     python <skill>/assets/upgrade.py [PATH] --migrate-card-heads  # 可选：只预览每张旧卡待插入的两行卡头（默认升级不调用）
     python <skill>/assets/upgrade.py [PATH] --migrate-card-heads --apply  # 备份原卡后仅插入两行卡头，其余字节不动
     python scripts/upgrade.py [PATH] --skill-dir DIR              # 从项目内调用时可显式指定技能仓库或 assets 目录
@@ -36,7 +37,7 @@ from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -241,6 +242,98 @@ def _is_already_rules_pointer(sec_lines: list[str]) -> bool:
     return not any(kw in joined for kw in ("谁改卡面哪里", "别让卡越写越大", "停止条件分两类"))
 
 
+def _index_has_rules_pointer(doc: hl.ParsedDoc) -> bool:
+    """Return True when the index body already points to 协作规矩.md outside code/comments without legacy rules text."""
+    vis_parts = [
+        b.visible_text(include_code=True)
+        for b in doc.blocks
+        if b.kind not in ("fenced_code", "indented_code", "html_comment")
+    ]
+    joined = "\n".join(vis_parts)
+    if hl.RULES_FILENAME not in joined:
+        return False
+    return not any(kw in joined for kw in ("谁改卡面哪里", "别让卡越写越大", "停止条件分两类"))
+
+
+def discover_root_index_lines(root: Path) -> tuple[bool, list[tuple[str, Path]], list[str]]:
+    """Inspect root/AGENTS.md as a Scope: index root and return (is_root_index, existing_lines, missing_rels)."""
+    ag_fp = root / "AGENTS.md"
+    if not ag_fp.is_file():
+        return False, [], []
+    text = hl.read_utf8(ag_fp)
+    if not text.strip():
+        return False, [], []
+    doc = hl.parse_markdown(text)
+    has_scope_idx = any(
+        re.match(r"^>\s*\*\*Scope[:：]\s*index\*\*", ln, re.I)
+        for b in doc.blocks
+        if b.kind == "paragraph"
+        for ln in b.lines
+    )
+    is_root_idx = has_scope_idx or bool(
+        re.search(r"根索引|课题总索引|本文件只是索引|root\s+index", text, re.I)
+        and not hl.find_section_range(doc, "3", {"现在在哪"})
+    )
+    if not is_root_idx:
+        return False, [], []
+
+    root_res = root.resolve()
+    raw_matches: set[str] = set()
+    for b in doc.blocks:
+        if b.kind in ("fenced_code", "indented_code", "html_comment"):
+            continue
+        raw = b.raw_text
+        for m in re.finditer(r"\]\(([^)\r\n]+/AGENTS\.md)\)", raw):
+            raw_matches.add(m.group(1).strip())
+        for m in re.finditer(r"`([^`\r\n]+/AGENTS\.md)`", raw):
+            raw_matches.add(m.group(1).strip())
+        for m in re.finditer(r"([\w.\-\u4e00-\u9fff/\\]+/AGENTS\.md)", raw):
+            raw_matches.add(m.group(1).strip())
+
+    existing: list[tuple[str, Path]] = []
+    missing: list[str] = []
+    seen_dirs: set[Path] = set()
+    for raw_p in sorted(raw_matches):
+        norm_p = raw_p.replace("\\", "/").lstrip("./")
+        if not norm_p or any(ch in norm_p for ch in ("【", "】", "<", ">")):
+            continue
+        if norm_p.startswith("/") or re.match(r"^[A-Za-z]:", norm_p):
+            continue
+        parts = [seg for seg in norm_p.split("/") if seg and seg != "."]
+        if not parts or ".." in parts:
+            continue
+        cand_ag = (root_res / "/".join(parts)).resolve()
+        try:
+            rel_ag = cand_ag.relative_to(root_res)
+        except ValueError:
+            continue
+        line_dir = cand_ag.parent
+        if line_dir == root_res or line_dir in seen_dirs:
+            continue
+        seen_dirs.add(line_dir)
+        rel_dir = rel_ag.parent.as_posix()
+        if cand_ag.is_file():
+            existing.append((rel_dir, line_dir))
+        else:
+            missing.append(rel_ag.as_posix())
+    return True, existing, missing
+
+
+def _format_handoff_draft(today: date, version: str, writes_count: int, backup_rel: str, scope_note: str = "") -> str:
+    extra = f"（{scope_note}）" if scope_note else ""
+    bak_txt = f"，旧件备份于 `{backup_rel}`" if backup_rel else ""
+    return "\n".join(
+        [
+            f"## Handoff（{today.isoformat()}，协同骨架升级至 v{version}{extra}）",
+            "- **谁做的**：主控（`upgrade.py --apply`）",
+            f"- **改了什么**：将协同脚本与 `文档/协作规矩.md` 升级至 v{version}（变更 {writes_count} 项{bak_txt}）。",
+            "- **怎么验证的**：待跑 `python scripts/check_handoff.py --scope line`（确认 0 FAIL 且 `[A016] ✅`）。",
+            "- **没做什么**：未修改 `AGENTS.md`、已有任务卡与历史交接段；未做无关业务清理。",
+            "- **不确定处**：无。",
+        ]
+    )
+
+
 def _collect_suspected_rules_headings(doc: hl.ParsedDoc, lines: list[str]) -> tuple[str, ...]:
     """Find H1+ headings suspected to be renamed/demoted rules sections when `## 卡面规矩` is absent."""
     suspects: list[str] = []
@@ -391,8 +484,15 @@ def _transform_index_file(
             )
             changes.append(f"将旧“卡面规矩”节迁出至 {cfg.docs_dir}/_作废/卡面规矩_旧.md 并留指针")
     else:
-        rules_status = "not_found"
         suspected_headings = _collect_suspected_rules_headings(doc, lines)
+        if (
+            not suspected_headings
+            and not hl.has_legacy_rules_table_in_index("\n".join(lines))
+            and _index_has_rules_pointer(doc)
+        ):
+            rules_status = "already_pointer"
+        else:
+            rules_status = "not_found"
 
     # Step B: Wrap card checklist table (must contain '编号', '任务名', '状态') with <!-- cards:start/end -->
     current_bytes_probe = ("\n".join(lines) + ("\n" if trailing_nl else "")).encode("utf-8")
@@ -759,6 +859,7 @@ def plan_and_run_upgrade(
     apply: bool = False,
     skill_assets: Optional[Path] = None,
     today: Optional[date] = None,
+    include_scripts: bool = True,
 ) -> UpgradeReport:
     cfg = hl.load_handoff_config(root)
     for w in cfg.warnings:
@@ -769,28 +870,29 @@ def plan_and_run_upgrade(
     planned: list[PlannedWrite] = []
 
     # 1. Scripts in scripts/
-    scripts_dir = root / "scripts"
-    for fn in _SKILL_SCRIPT_NAMES:
-        src_fp = assets_dir / fn
-        if not src_fp.is_file():
-            continue
-        dst_fp = scripts_dir / fn
-        _assert_never_protected(dst_fp, root, cfg)
-        src_bytes = src_fp.read_bytes()
-        existed = dst_fp.is_file()
-        if existed and dst_fp.read_bytes() == src_bytes:
-            continue
-        rel = dst_fp.relative_to(root).as_posix()
-        planned.append(
-            PlannedWrite(
-                rel_path=rel,
-                abs_path=dst_fp,
-                new_bytes=src_bytes,
-                existed=existed,
-                summary=("更新脚本 " if existed else "新增脚本 ") + rel,
-                backup_needed=existed,
+    if include_scripts:
+        scripts_dir = root / "scripts"
+        for fn in _SKILL_SCRIPT_NAMES:
+            src_fp = assets_dir / fn
+            if not src_fp.is_file():
+                continue
+            dst_fp = scripts_dir / fn
+            _assert_never_protected(dst_fp, root, cfg)
+            src_bytes = src_fp.read_bytes()
+            existed = dst_fp.is_file()
+            if existed and dst_fp.read_bytes() == src_bytes:
+                continue
+            rel = dst_fp.relative_to(root).as_posix()
+            planned.append(
+                PlannedWrite(
+                    rel_path=rel,
+                    abs_path=dst_fp,
+                    new_bytes=src_bytes,
+                    existed=existed,
+                    summary=("更新脚本 " if existed else "新增脚本 ") + rel,
+                    backup_needed=existed,
+                )
             )
-        )
 
     # 2. <docs_dir>/协作规矩.md
     rules_src = assets_dir / hl.RULES_FILENAME
@@ -910,6 +1012,58 @@ def plan_and_run_upgrade(
     )
 
 
+def _has_skill_scripts(dir_path: Path) -> bool:
+    sdir = dir_path / "scripts"
+    return sdir.is_dir() and any((sdir / fn).is_file() for fn in _SKILL_SCRIPT_NAMES)
+
+
+def _plan_and_run_root_scripts_only(
+    root: Path,
+    apply: bool,
+    assets_dir: Path,
+    cur_day: date,
+) -> tuple[list[PlannedWrite], Optional[Path]]:
+    """Upgrade shared root/scripts/ in multi-line workspaces without creating root 协作规矩.md."""
+    cfg = hl.load_handoff_config(root)
+    scripts_dir = root / "scripts"
+    planned: list[PlannedWrite] = []
+    for fn in _SKILL_SCRIPT_NAMES:
+        src_fp = assets_dir / fn
+        if not src_fp.is_file():
+            continue
+        dst_fp = scripts_dir / fn
+        _assert_never_protected(dst_fp, root, cfg)
+        src_bytes = src_fp.read_bytes()
+        existed = dst_fp.is_file()
+        if existed and dst_fp.read_bytes() == src_bytes:
+            continue
+        rel = dst_fp.relative_to(root).as_posix()
+        planned.append(
+            PlannedWrite(
+                rel_path=rel,
+                abs_path=dst_fp,
+                new_bytes=src_bytes,
+                existed=existed,
+                summary=("更新脚本 " if existed else "新增脚本 ") + rel,
+                backup_needed=existed,
+            )
+        )
+    backup_dir: Optional[Path] = None
+    if apply and planned:
+        backup_dir = root / cfg.docs_dir / "_作废" / f"升级前_{cur_day.isoformat()}"
+        _assert_never_protected(backup_dir, root, cfg)
+        for pw in planned:
+            if pw.existed and pw.backup_needed:
+                b_dst = backup_dir / pw.rel_path
+                _assert_never_protected(b_dst, root, cfg)
+                if not b_dst.exists():
+                    _atomic_write_bytes(b_dst, pw.abs_path.read_bytes())
+        for pw in planned:
+            _assert_never_protected(pw.abs_path, root, cfg)
+            _atomic_write_bytes(pw.abs_path, pw.new_bytes)
+    return planned, backup_dir
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="将已有 multi-agent-project 项目升级到当前布局（默认只预览，--apply 才写盘；默认流程绝不写 AGENTS.md / 任务卡 / STATUS.md）"
@@ -917,6 +1071,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("path", nargs="?", default=".", help="待升级的项目或线级根目录（默认当前目录）")
     parser.add_argument("--apply", action="store_true", help="实际写盘执行（默认仅预览）")
     parser.add_argument("--dry-run", action="store_true", help="只预览不写盘（默认行为）")
+    parser.add_argument(
+        "--all-lines",
+        action="store_true",
+        help="多线课题模式：从根索引 AGENTS.md 解析全部线目录并批量预览/升级（不可与 --migrate-card-heads 同用）",
+    )
     parser.add_argument(
         "--migrate-card-heads",
         action="store_true",
@@ -929,6 +1088,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.apply and args.dry_run:
         print("错误：--apply 与 --dry-run 不能同时指定。", file=sys.stderr)
+        return 2
+    if args.all_lines and args.migrate_card_heads:
+        print("错误：--all-lines 与 --migrate-card-heads 不能同时指定。", file=sys.stderr)
         return 2
 
     root = Path(args.path).resolve()
@@ -971,6 +1133,71 @@ def main(argv: Optional[list[str]] = None) -> int:
     except FileNotFoundError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
+
+    if args.all_lines:
+        is_idx, found_lines, missing_lines = discover_root_index_lines(root)
+        if not is_idx:
+            print(f"错误：{root / 'AGENTS.md'} 不是多线课题根索引（缺少 Scope: index 声明或含线级 §3），无法使用 --all-lines。", file=sys.stderr)
+            return 2
+        if not found_lines and not missing_lines:
+            print(f"错误：{root / 'AGENTS.md'} 中未列出任何线级 AGENTS.md，无法使用 --all-lines。", file=sys.stderr)
+            return 2
+
+        batch_mode = "多线批量升级已执行（--all-lines --apply）" if args.apply else "多线批量升级预览（默认只读，加 --apply 才写盘）"
+        print(f"=== {batch_mode} | 根索引：{root}（共 {len(found_lines)} 条有效线） ===")
+        print("受保护不写文件：各线 AGENTS.md、STATUS.md、已有任务卡（均未触碰；--apply 仅将各线 AGENTS.md 复制进备份目录）")
+        print("| 线目录 | 文件变更 | 规矩迁移 | 卡清单标记 | 提示/告警 |")
+        print("|---|---|---|---|---|")
+
+        total_writes = 0
+        changed_lines: list[str] = []
+        warn_details: list[str] = []
+        has_shared_root_scripts = _has_skill_scripts(root)
+        if has_shared_root_scripts:
+            root_writes, _ = _plan_and_run_root_scripts_only(root, apply=args.apply, assets_dir=assets_dir, cur_day=cur_day)
+            total_writes += len(root_writes)
+            if root_writes:
+                changed_lines.append("scripts/(根共享)")
+            print(f"| `scripts/`（根共享） | {len(root_writes)} 项 | — | — | 无 |")
+        for rel_dir, line_dir in found_lines:
+            inc_scripts = (not has_shared_root_scripts) or _has_skill_scripts(line_dir)
+            lrep = plan_and_run_upgrade(
+                line_dir, apply=args.apply, skill_assets=assets_dir, today=cur_day, include_scripts=inc_scripts
+            )
+            total_writes += len(lrep.writes)
+            if lrep.writes:
+                changed_lines.append(rel_dir)
+            r_map = {"migrated": "已迁出" if lrep.applied else "待迁出", "already_pointer": "已完成", "not_found": "未做", "no_index": "无索引"}
+            c_map = {"added": "待加标记" if not lrep.applied else "已加标记", "already_marked": "已有标记", "not_found": "未找到", "malformed": "格式有误", "no_index": "无索引"}
+            alerts: list[str] = []
+            if lrep.rules_status == "not_found":
+                alerts.append("⚠️旧规矩未迁出")
+                warn_details.append(f"[{rel_dir}] 旧规矩未迁出（{lrep.index_rel} 未找到 `## 卡面规矩` 且无有效规矩指针）")
+            if lrep.cards_status == "malformed":
+                alerts.append("⚠️cards标记有误")
+                warn_details.append(f"[{rel_dir}] {lrep.index_rel} 的 cards 标记格式有误")
+            if lrep.agents_board_state == "malformed":
+                alerts.append("⚠️board标记有误")
+                warn_details.append(f"[{rel_dir}] AGENTS.md 的 board 标记格式有误")
+            alert_cell = "、".join(alerts) if alerts else "无"
+            print(f"| `{rel_dir}` | {len(lrep.writes)} 项 | {r_map.get(lrep.rules_status, lrep.rules_status)} | {c_map.get(lrep.cards_status, lrep.cards_status)} | {alert_cell} |")
+
+        if missing_lines:
+            print("\n⚠️ 根索引列出的以下线入口文件不存在（已跳过）：" + "、".join(missing_lines))
+        if warn_details:
+            print("\n需人工关注项：")
+            for wd in warn_details:
+                print(f"  - {wd}")
+        print(f"\n多线汇总：扫描 {len(found_lines)} 条线，累计文件变更 {total_writes} 项" + (f"（涉及：{'、'.join(changed_lines)}）" if changed_lines else "（全部已是最新状态）") + "。")
+        if args.apply and total_writes > 0:
+            print("\n--- 可直接粘贴的 STATUS.md 交接段草稿（各变更线按需微调贴入） ---")
+            print(_format_handoff_draft(cur_day, __version__, total_writes, f"各线 <docs_dir>/_作废/升级前_{cur_day.isoformat()}/", f"共 {len(changed_lines)} 条线"))
+        return 0
+
+    is_idx_hint, hint_lines, _ = discover_root_index_lines(root)
+    if is_idx_hint and hint_lines and not (root / "STATUS.md").is_file():
+        line_names = "、".join(rel for rel, _ in hint_lines[:6]) + ("…" if len(hint_lines) > 6 else "")
+        print(f"ℹ️ 提示：检测到 {root / 'AGENTS.md'} 为多线课题根索引（含 {len(hint_lines)} 条线：{line_names}），如需一次预览/升级全部工作线可加 `--all-lines`。")
 
     rep = plan_and_run_upgrade(root, apply=args.apply, skill_assets=assets_dir, today=cur_day)
     mode_str = "已执行升级（--apply）" if rep.applied else "升级预览（默认只读，加 --apply 才写盘）"
@@ -1075,6 +1302,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
     print("注：第 1 条仅按字面短语匹配，§5 中措辞相近的重复条目请主控自查。")
     print("提示：如需为旧卡补写两行卡头可另跑 `upgrade.py --migrate-card-heads`（注意：状态备注只存在索引表里，回写卡头不带它）。")
+    if rep.applied and rep.writes:
+        bak_rel = (rep.backup_dir.relative_to(root).as_posix() + "/") if rep.backup_dir is not None else ""
+        print("\n--- 可直接粘贴的 STATUS.md 交接段草稿 ---")
+        print(_format_handoff_draft(cur_day, __version__, len(rep.writes), bak_rel))
     return 0
 
 

@@ -1200,10 +1200,10 @@ def test_041_d2_no_assets_pycache() -> None:
 
 
 def test_041_d3_versions_and_changelog() -> None:
-    """D3: All six scripts expose __version__ == '0.5.3' and --version; CHANGELOG.md documents 0.5.3 and upgrade guide."""
-    check(getattr(hl_mod, "__version__", None) == "0.5.3", "handoff_lib.__version__ must be '0.5.3'")
-    check(getattr(checker_mod, "__version__", None) == "0.5.3", "check_handoff.__version__ must be '0.5.3'")
-    check(getattr(archiver_mod, "__version__", None) == "0.5.3", "archive_status.__version__ must be '0.5.3'")
+    """D3: All six scripts expose __version__ == '0.5.4' and --version; CHANGELOG.md documents 0.5.4 and upgrade guide."""
+    check(getattr(hl_mod, "__version__", None) == "0.5.4", "handoff_lib.__version__ must be '0.5.4'")
+    check(getattr(checker_mod, "__version__", None) == "0.5.4", "check_handoff.__version__ must be '0.5.4'")
+    check(getattr(archiver_mod, "__version__", None) == "0.5.4", "archive_status.__version__ must be '0.5.4'")
 
     for sname in ("check_handoff.py", "archive_status.py", "sync_board.py", "upgrade.py", "fingerprint.py"):
         script = ASSETS_DIR / sname
@@ -1212,10 +1212,11 @@ def test_041_d3_versions_and_changelog() -> None:
             capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
         )
         combined = (res.stdout + res.stderr).strip()
-        check(res.returncode == 0 and "0.5.3" in combined, f"{script.name} --version must output 0.5.3, got: {combined}")
+        check(res.returncode == 0 and "0.5.4" in combined, f"{script.name} --version must output 0.5.4, got: {combined}")
 
     changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
-    check(bool(re.search(r"(?m)^##\s+0\.5\.3\b", changelog)), "CHANGELOG.md must have a ## 0.5.3 section")
+    check(bool(re.search(r"(?m)^##\s+0\.5\.4\b", changelog)), "CHANGELOG.md must have a ## 0.5.4 section")
+    check(bool(re.search(r"(?m)^##\s+0\.5\.3\b", changelog)), "CHANGELOG.md must preserve ## 0.5.3 section")
     check(bool(re.search(r"(?m)^##\s+0\.5\.2\b", changelog)), "CHANGELOG.md must preserve ## 0.5.2 section")
     check(bool(re.search(r"(?m)^##\s+0\.5\.1\b", changelog)), "CHANGELOG.md must preserve ## 0.5.1 section")
     check(bool(re.search(r"(?m)^##\s+0\.5\.0\b", changelog)), "CHANGELOG.md must preserve ## 0.5.0 section")
@@ -2639,7 +2640,7 @@ def test_050_conv1_collab_rules() -> None:
     m = hl_mod.RULES_HEADER_RE.match(first_ln)
     check(bool(m and sep), f"assets/协作规矩.md line 1 must match fixed header format, got: {first_ln!r}")
     decl_ver, decl_sha = m.group(1), m.group(2).lower()
-    check(decl_ver == "0.5.3", f"assets/协作规矩.md line 1 version must be 0.5.3, got: {decl_ver}")
+    check(decl_ver == "0.5.4", f"assets/协作规矩.md line 1 version must be 0.5.4, got: {decl_ver}")
     actual_sha = hl_mod.compute_rules_body_sha256(raw_rules)
     check(actual_sha == decl_sha, f"assets/协作规矩.md body sha256 mismatch: header={decl_sha}, actual={actual_sha}")
 
@@ -3509,7 +3510,7 @@ def test_050_r1_suggestions_1_to_7() -> None:
     rules_txt = (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8")
     check("其他项目删掉" in rules_txt, "Suggestion 4 ('其他项目删掉') missing in 协作规矩.md")
     check("任务卡文件名不得含“复核”" in rules_txt, "Suggestion 5 ('任务卡文件名不得含“复核”') missing in 协作规矩.md")
-    ok_sha, msg_sha = hl_mod.verify_rules_file(ASSETS_DIR / "协作规矩.md", "0.5.3")
+    ok_sha, msg_sha = hl_mod.verify_rules_file(ASSETS_DIR / "协作规矩.md", "0.5.4")
     check(ok_sha, f"协作规矩.md SHA-256 header invalid after R1 edits: {msg_sha}")
 
     # Suggestion 6
@@ -4464,6 +4465,10 @@ def main(argv: list[str] | None = None) -> int:
     test_053_r2_a017_hard_block_and_negation_matrix()
     test_053_r3_a017_clause_polarity_adversarial()
 
+    test_054_upgrade_pointer_fix_all_lines_and_handoff_draft()
+    test_054_structured_review_req_a017_and_double_neg()
+    test_054_handoff_max_chars_and_rules_dedup_changelog()
+
     check(not (ASSETS_DIR / "__pycache__").exists(), "assets/__pycache__ must not exist at end of test suite")
     print("All skill self-tests passed.")
     return 0
@@ -4641,7 +4646,7 @@ def test_053_multifamily_parsing_and_a017_precision() -> None:
         rc, out = run(line)
         check(rc == 0 and "[A017] ✅" in out, f"disjoint multi-family vs Cognition must pass A017:\n{out}")
 
-        # 6. Custom long artifact_type with explicit cross-family declaration ('须跨模型家族独立复核') -> MUST hard-block overlap
+        # 6. Custom long artifact_type with natural-language cross-family declaration (no structured 复核要求) -> 0.5.4 advisory WARN (rc==0)
         write(
             c1,
             "# T1 评估报告\n> 依赖：无\n> 产物类型：全工作区只读盘点与评估报告（须跨模型家族独立复核）\n\n"
@@ -4650,7 +4655,10 @@ def test_053_multifamily_parsing_and_a017_precision() -> None:
             "- 复核方：工具【CLI】/ 模型【Gemini】/ 家族：【Google】\n",
         )
         rc, out = run(line)
-        check(rc == 1 and "[A017] ❌" in out and "同家族" in out and "Google" in out, f"custom long artifact_type with explicit cross-family must hard-block overlap (rc==1):\n{out}")
+        check(
+            rc == 0 and "[A017] ⚠️" in out and "同家族" in out and "Google" in out and "自然语言探测仅提示" in out,
+            f"natural-language-only cross-family declaration must warn A017 (rc==0) in 0.5.4:\n{out}",
+        )
 
         # 7. Explicit '须独立复核' (non-cross-family) & '参数选定': empty reviewer warns (rc==0), same family allowed
         write(
@@ -5080,8 +5088,333 @@ def test_053_r3_a017_clause_polarity_adversarial() -> None:
             )
             rc_f, out_f = run(line)
             check(
-                rc_f == 1 and "[A017] ❌" in out_f and "UNKNOWN" in out_f,
-                f"end-to-end UNKNOWN reviewer on {phrase!r} must hard-block A017 (rc==1):\n{out_f}",
+                rc_f == 0 and "[A017] ⚠️" in out_f and "UNKNOWN" in out_f and "自然语言探测仅提示" in out_f,
+                f"end-to-end NLP-only UNKNOWN reviewer on {phrase!r} must advise WARN A017 (rc==0) in 0.5.4:\n{out_f}",
+            )
+
+
+def test_054_upgrade_pointer_fix_all_lines_and_handoff_draft() -> None:
+    """0.5.4 (#1 & #5): upgrade.py eliminates false-positive missing-rules warning when index already points to 协作规矩.md, supports root --all-lines, and prints STATUS handoff draft."""
+    upg_script = ASSETS_DIR / "upgrade.py"
+
+    def run_upg(target: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-B", str(upg_script), str(target), "--skill-dir", str(ASSETS_DIR), "--today", TODAY, *extra],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+
+    # 1. Index without `## 卡面规矩` section, but with top-level pointer under H1 -> already_pointer (NO false positive!)
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "任务卡" / "T1_初稿.md", "# T1 初稿\n> 依赖：无\n\n## 进度回写\n- 状态：✅已收口\n")
+        write(
+            line / "文档" / "任务卡_README.md",
+            "# 任务卡目录索引\n\n"
+            "> 卡面规矩、通用铁律与各角色须知统一见 `文档/协作规矩.md`（唯一出处）。\n\n"
+            "## 任务卡清单\n\n"
+            "<!-- cards:start -->\n"
+            "| 编号 | 任务名 | 状态 | 依赖 | 文件 |\n"
+            "|---|---|---|---|---|\n"
+            "| T1 | 初稿 | ✅已收口 | 无 | `任务卡/T1_初稿.md` |\n"
+            "<!-- cards:end -->\n",
+        )
+        r_prev = run_upg(line)
+        check(
+            r_prev.returncode == 0 and "旧规矩未迁出" not in r_prev.stdout and "规矩迁移：已完成" in r_prev.stdout,
+            f"top-level pointer without ## 卡面规矩 must NOT false-positive:\n{r_prev.stdout}",
+        )
+        check("STATUS.md 交接段草稿" not in r_prev.stdout, "preview mode must NOT print handoff draft")
+
+        # Apply prints a valid ready-to-paste STATUS.md handoff draft; 2nd run is idempotent and omits draft
+        r_app = run_upg(line, "--apply")
+        check(r_app.returncode == 0 and "STATUS.md 交接段草稿" in r_app.stdout, f"apply with writes must print handoff draft:\n{r_app.stdout}")
+        draft_part = r_app.stdout.split("--- 可直接粘贴的 STATUS.md 交接段草稿 ---\n", 1)[1].strip()
+        check(not hl_mod.missing_handoff_sections(draft_part) and len(draft_part) <= 800, f"generated handoff draft must pass A011:\n{draft_part}")
+        r_app2 = run_upg(line, "--apply")
+        check(r_app2.returncode == 0 and "文件变更：0 项" in r_app2.stdout and "STATUS.md 交接段草稿" not in r_app2.stdout, f"idempotent 2nd apply must omit draft:\n{r_app2.stdout}")
+
+        # Pointer ONLY inside fenced code block or HTML comment -> still warns 旧规矩未迁出!
+        write(
+            line / "文档" / "任务卡_README.md",
+            "# 任务卡目录索引\n\n"
+            "<!-- 协作规矩.md -->\n\n"
+            "```markdown\n见 文档/协作规矩.md\n```\n\n"
+            "## 任务卡清单\n\n"
+            "<!-- cards:start -->\n"
+            "| 编号 | 任务名 | 状态 | 依赖 | 文件 |\n|---|---|---|---|---|\n| T1 | 初稿 | ✅已收口 | 无 | `任务卡/T1_初稿.md` |\n"
+            "<!-- cards:end -->\n",
+        )
+        r_code_only = run_upg(line)
+        check("旧规矩未迁出" in r_code_only.stdout and "规矩迁移：未做" in r_code_only.stdout, f"pointer only in code/comment must still warn:\n{r_code_only.stdout}")
+
+        # Top-level pointer + residual renamed legacy rules section -> STILL warns 旧规矩未迁出!
+        write(
+            line / "文档" / "任务卡_README.md",
+            "# 任务卡目录索引\n\n"
+            "> 卡面规矩见 `文档/协作规矩.md`。\n\n"
+            "## 任务卡清单\n\n"
+            "<!-- cards:start -->\n"
+            "| 编号 | 任务名 | 状态 | 依赖 | 文件 |\n|---|---|---|---|---|\n| T1 | 初稿 | ✅已收口 | 无 | `任务卡/T1_初稿.md` |\n"
+            "<!-- cards:end -->\n\n"
+            "## 卡面规范\n\n**谁改卡面哪里**\n\n| 位置 | 执行方 | 复核方 |\n|---|---|---|\n| 进度回写 | 改 | 改 |\n",
+        )
+        r_resid = run_upg(line)
+        check("旧规矩未迁出" in r_resid.stdout and "规矩迁移：未做" in r_resid.stdout, f"top-level pointer with residual legacy rules must STILL warn:\n{r_resid.stdout}")
+
+    # 2. Multi-line root index --all-lines preview, apply, idempotency, missing line, and error guards
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        line_a = root / "01_线A"
+        line_b = root / "02_线B"
+        for ldir in (line_a, line_b):
+            write(
+                ldir / "AGENTS.md",
+                "# AGENTS\n\n> **Scope: line**\n\n## 3. 现在在哪\n- 2026-09-15：初稿\n\n## 4. 任务看板\n- [x] T1 初稿\n",
+            )
+            write(ldir / "STATUS.md", "# STATUS\n\n## Handoff（2026-09-15）\n- **改了什么**：初稿。\n- **怎么验证的**：通过。\n- **没做什么**：无。\n- **不确定处**：无。\n")
+            write(ldir / "文档" / "任务卡_README.md", (ASSETS_DIR / "任务卡_README.md").read_text(encoding="utf-8"))
+        write(
+            root / "AGENTS.md",
+            "# AGENTS.md — 课题根索引\n\n"
+            "> **Scope: index**。本文件只做跨线导航。\n\n"
+            "## 线目录索引\n\n"
+            "| 线 | 目录 | 线级入口 |\n"
+            "|---|---|---|\n"
+            "| 线A | `01_线A/` | [`01_线A/AGENTS.md`](01_线A/AGENTS.md) |\n"
+            "| 线B | `02_线B/` | [`02_线B/AGENTS.md`](02_线B/AGENTS.md) |\n"
+            "| 缺失线 | `03_缺失/` | [`03_缺失/AGENTS.md`](03_缺失/AGENTS.md) |\n",
+        )
+
+        # Single-line preview on root index prints --all-lines hint
+        r_hint = run_upg(root)
+        check(r_hint.returncode == 0 and "--all-lines" in r_hint.stdout, f"running on root index without --all-lines must print hint:\n{r_hint.stdout}")
+
+        # --all-lines preview touches 0 files and lists both lines + missing line
+        r_bp = run_upg(root, "--all-lines")
+        check(
+            r_bp.returncode == 0
+            and "`01_线A`" in r_bp.stdout
+            and "`02_线B`" in r_bp.stdout
+            and "03_缺失/AGENTS.md" in r_bp.stdout
+            and not (line_a / "文档" / "协作规矩.md").exists()
+            and not (line_b / "文档" / "协作规矩.md").exists(),
+            f"--all-lines preview must report all lines without writing:\n{r_bp.stdout}",
+        )
+
+        # --all-lines --apply upgrades both lines and prints handoff draft
+        r_ba = run_upg(root, "--all-lines", "--apply")
+        check(
+            r_ba.returncode == 0
+            and (line_a / "文档" / "协作规矩.md").is_file()
+            and (line_b / "文档" / "协作规矩.md").is_file()
+            and "STATUS.md 交接段草稿" in r_ba.stdout,
+            f"--all-lines --apply must upgrade all existing lines and print draft:\n{r_ba.stdout}",
+        )
+        # 2nd run is idempotent (0 writes, no draft)
+        r_ba2 = run_upg(root, "--all-lines", "--apply")
+        check(
+            r_ba2.returncode == 0 and "累计文件变更 0 项" in r_ba2.stdout and "STATUS.md 交接段草稿" not in r_ba2.stdout,
+            f"2nd --all-lines --apply must be idempotent:\n{r_ba2.stdout}",
+        )
+
+        # Error guards: --all-lines on non-index dir or combined with --migrate-card-heads -> rc == 2
+        r_bad_dir = run_upg(line_a, "--all-lines")
+        check(r_bad_dir.returncode == 2, f"--all-lines on line dir must fail rc==2, got {r_bad_dir.returncode}")
+        r_bad_combo = run_upg(root, "--all-lines", "--migrate-card-heads")
+        check(r_bad_combo.returncode == 2, f"--all-lines + --migrate-card-heads must fail rc==2, got {r_bad_combo.returncode}")
+
+    # 3. Multi-line Layout B: shared root/scripts/ -> upgrades root/scripts/ and each line's 协作规矩.md WITHOUT creating duplicate line/scripts/
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        write(root / "scripts" / "check_handoff.py", "# old shared script\n")
+        line_x = root / "01_线X"
+        write(line_x / "AGENTS.md", "# AGENTS\n\n> **Scope: line**\n\n## 3. 现在在哪\n- 2026-09-15：初稿\n")
+        write(line_x / "文档" / "任务卡_README.md", (ASSETS_DIR / "任务卡_README.md").read_text(encoding="utf-8"))
+        write(
+            root / "AGENTS.md",
+            "# AGENTS\n\n> **Scope: index**\n\n| 线 | 入口 |\n|---|---|\n| X | [`01_线X/AGENTS.md`](01_线X/AGENTS.md) |\n",
+        )
+        r_sh = run_upg(root, "--all-lines", "--apply")
+        check(
+            r_sh.returncode == 0
+            and "`scripts/`（根共享）" in r_sh.stdout
+            and (root / "scripts" / "handoff_lib.py").is_file()
+            and (line_x / "文档" / "协作规矩.md").is_file()
+            and not (line_x / "scripts").exists()
+            and not (root / "文档" / "协作规矩.md").exists(),
+            f"shared root/scripts/ layout must upgrade root scripts without duplicating line/scripts/:\n{r_sh.stdout}",
+        )
+
+
+def test_054_structured_review_req_a017_and_double_neg() -> None:
+    """0.5.4 (#2): Structured card-header `复核要求` drives A017 hard-block & A005; NLP fallback is WARN-only and handles double negations."""
+    # 1. Header parsing for 复核要求 & template placeholder safety
+    tpl_txt = (ASSETS_DIR / "任务卡_模板.md").read_text(encoding="utf-8")
+    check("复核要求：" in tpl_txt.splitlines()[2], "任务卡_模板.md line 3 must include 复核要求：")
+    hdr_tpl = hl_mod.parse_card_header(tpl_txt, "T1_示例")
+    check(hdr_tpl.artifact_type == "" and hdr_tpl.review_requirement == "" and hdr_tpl.audience == "", f"unfilled template must parse empty choices: {hdr_tpl}")
+
+    hdr_cf = hl_mod.parse_card_header(
+        "# T9 数据图件\n> 依赖：T1\n> 产物类型：数据与出图　复核要求：跨家族　成品给谁看：对外\n\n## 进度回写\n- 状态：⬜可派\n",
+        "T9_数据图件",
+    )
+    check(
+        hdr_cf.artifact_type == "数据与出图" and hdr_cf.review_requirement == "跨家族" and hdr_cf.audience == "对外",
+        f"structured 复核要求 parse mismatch: {hdr_cf}",
+    )
+    for raw_val, exp_norm in (("跨模型家族", "跨家族"), ("独立复核", "独立"), ("无需复核", "可选"), ("可选", "可选")):
+        h = hl_mod.parse_card_header(f"# T1 卡\n> 依赖：无\n> 产物类型：格式整理　复核要求：{raw_val}\n", "T1_卡")
+        check(h.review_requirement == exp_norm, f"review_requirement alias {raw_val!r} -> {h.review_requirement!r}, expected {exp_norm!r}")
+
+    # 2. Double-negation polarity fix in _eval_a017_clause_polarity
+    for phrase, exp in (
+        ("不得跳过跨家族复核", (True, False)),
+        ("不能不做跨家族复核", (True, False)),
+        ("不可省略跨家族复核", (True, False)),
+        ("不得省略独立复核", (False, True)),
+        ("不得跨家族复核", (False, False)),
+        ("建议不得跳过跨家族复核", (False, False)),
+        ("无需跨家族，但不得跳过独立复核", (False, True)),
+    ):
+        got = checker_mod._eval_a017_clause_polarity(phrase)
+        check(got == exp, f"double-neg polarity mismatch for {phrase!r}: got {got}, expected {exp}")
+
+    # 3. End-to-end A005 + A017 hard-block vs advisory WARN
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+        c2 = line / "文档" / "任务卡" / "T2_方法.md"
+
+        # 3a. Active card: 数据与出图 + 复核要求：跨家族 WITHOUT reviewer prompt -> A005 warns!
+        write(
+            c2,
+            "# T2 方法\n> 依赖：无\n> 产物类型：数据与出图　复核要求：跨家族　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：⬜可派\n\n## 📋 执行方派发提示词\n做。\n",
+        )
+        rc_a5, out_a5 = run(line)
+        check(rc_a5 == 0 and "[A005] ⚠️" in out_a5 and "T2_方法.md" in out_a5, f"A005 must require reviewer prompt when 复核要求：跨家族:\n{out_a5}")
+
+        # Active card: 自定义报告 + 复核要求：可选 with ONLY executor prompt -> A005 passes!
+        write(
+            c2,
+            "# T2 方法\n> 依赖：无\n> 产物类型：自定义报告　复核要求：可选　成品给谁看：内部\n\n"
+            "## 进度回写\n- 状态：⬜可派\n\n## 📋 执行方派发提示词\n做。\n",
+        )
+        rc_a5_ok, out_a5_ok = run(line)
+        check(rc_a5_ok == 0 and "[A005] ✅" in out_a5_ok, f"A005 must allow single executor prompt when 复核要求：可选:\n{out_a5_ok}")
+
+        # 3b. Closed card: 数据与出图 + 复核要求：跨家族 + same-family -> HARD BLOCK (rc==1, ❌ FAIL)
+        write(
+            c1,
+            "# T1 出图\n> 依赖：无\n> 产物类型：数据与出图　复核要求：跨家族　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n",
+        )
+        rc_hb, out_hb = run(line)
+        check(rc_hb == 1 and "[A017] ❌" in out_hb and "同家族" in out_hb, f"structured 复核要求：跨家族 same-family must hard-block rc==1:\n{out_hb}")
+
+        # Cross-family reviewer -> PASS (rc==0)
+        write(
+            c1,
+            "# T1 出图\n> 依赖：无\n> 产物类型：数据与出图　复核要求：跨家族　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【Cognition】\n",
+        )
+        rc_ok, out_ok = run(line)
+        check(rc_ok == 0 and "[A017] ✅" in out_ok, f"structured 复核要求：跨家族 disjoint must pass:\n{out_ok}")
+
+        # 3c. Closed card: 格式整理 + 复核要求：独立 + UNKNOWN -> HARD BLOCK (rc==1)
+        write(
+            c1,
+            "# T1 排版\n> 依赖：无\n> 产物类型：格式整理　复核要求：独立　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【UNKNOWN】\n",
+        )
+        rc_ind_u, out_ind_u = run(line)
+        check(rc_ind_u == 1 and "[A017] ❌" in out_ind_u and "UNKNOWN" in out_ind_u, f"structured 复核要求：独立 UNKNOWN must hard-block rc==1:\n{out_ind_u}")
+
+        # 3d. Redline enum 头条数字 CANNOT be weakened by 复核要求：可选 -> still HARD BLOCK (rc==1)
+        write(
+            c1,
+            "# T1 头条\n> 依赖：无\n> 产物类型：头条数字　复核要求：可选　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n",
+        )
+        rc_red, out_red = run(line)
+        check(rc_red == 1 and "[A017] ❌" in out_red and "同家族" in out_red, f"头条数字 must not be weakened by 复核要求：可选:\n{out_red}")
+
+        # 3e. Non-enum card with 复核要求：可选 silences NLP fallback -> PASS (rc==0)
+        write(
+            c1,
+            "# T1 说明\n> 依赖：无\n> 产物类型：自定义说明　复核要求：可选\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n\n"
+            "## 🔒 说明\n不得跳过跨家族复核（示例引述）\n",
+        )
+        rc_opt, out_opt = run(line)
+        check(rc_opt == 0 and "[A017] ✅" in out_opt, f"复核要求：可选 on non-enum card must silence NLP fallback:\n{out_opt}")
+
+        # 3f. NLP-only double-negation card (no structured field) -> WARN only (rc==0), never hard-block
+        write(
+            c1,
+            "# T1 运维\n> 依赖：无\n> 产物类型：自定义运维（不得跳过跨家族复核）\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n",
+        )
+        rc_nlp, out_nlp = run(line)
+        check(
+            rc_nlp == 0 and "[A017] ⚠️" in out_nlp and "同家族" in out_nlp and "自然语言探测仅提示" in out_nlp,
+            f"NLP-only double-negation must advise WARN (rc==0):\n{out_nlp}",
+        )
+
+
+def test_054_handoff_max_chars_and_rules_dedup_changelog() -> None:
+    """0.5.4 (#4, #6, #7): handoff_config.json handoff_max_chars (default 800, custom 1200, invalid fallback), deduped self-contained 协作规矩.md <=16KB, and CHANGELOG 升级速览."""
+    import json as _json
+
+    # 1. 协作规矩.md slimmed & 100% self-contained
+    rules_bytes = (ASSETS_DIR / "协作规矩.md").read_bytes()
+    check(len(rules_bytes) <= 16_000, f"0.5.4 deduplicated 协作规矩.md must be <=16000B, got {len(rules_bytes)}B")
+    rules_txt = rules_bytes.decode("utf-8")
+    check("references/" not in rules_txt, "协作规矩.md must remain self-contained without links to skill references/")
+
+    # 2. CHANGELOG.md has 升级速览 for both 0.5.4 and 0.5.3
+    cl_txt = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
+    sec_054 = cl_txt.split("## 0.5.4", 1)[1].split("## 0.5.3", 1)[0]
+    sec_053 = cl_txt.split("## 0.5.3", 1)[1].split("## 0.5.2", 1)[0]
+    check("升级速览" in sec_054 and "升级速览" in sec_053, "CHANGELOG 0.5.4 and 0.5.3 must both have 升级速览")
+
+    # 3. handoff_max_chars in handoff_config.json (line mode + role mode + invalid fallback)
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", rules_txt)
+        long_body = "详细运维核对记录。" * 95  # ~950 chars total (>800, <=1200)
+        write(
+            line / "STATUS.md",
+            f"# STATUS\n\n## Handoff（{TODAY}，T1）\n"
+            f"- **谁做的**：主控\n- **改了什么**：{long_body}\n- **怎么验证的**：通过。\n- **没做什么**：无。\n- **不确定处**：无。\n",
+        )
+        # Default 800 -> warns in line mode & fails in role mode
+        rc_def, out_def = run(line)
+        check(rc_def == 0 and "[A011] ⚠️" in out_def and "超 800 字" in out_def, f"default 800 must warn on 950-char handoff:\n{out_def}")
+        res_role_def = subprocess.run(
+            [sys.executable, "-B", str(ASSETS_DIR / "check_handoff.py"), str(line), "--role", "executor", "--today", TODAY],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+        check(res_role_def.returncode == 1 and "[A011] ❌" in res_role_def.stdout, f"role mode default 800 must fail on 950-char handoff:\n{res_role_def.stdout}")
+
+        # Custom 1200 -> passes both line mode and role mode!
+        (line / "handoff_config.json").write_text(_json.dumps({"handoff_max_chars": 1200}), encoding="utf-8")
+        rc_1200, out_1200 = run(line)
+        check(rc_1200 == 0 and "[A011] ✅" in out_1200 and "≤1200 字" in out_1200, f"handoff_max_chars=1200 must pass A011:\n{out_1200}")
+        res_role_1200 = subprocess.run(
+            [sys.executable, "-B", str(ASSETS_DIR / "check_handoff.py"), str(line), "--role", "executor", "--today", TODAY],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+        check(res_role_1200.returncode == 0 and "[A011] ✅" in res_role_1200.stdout, f"role mode handoff_max_chars=1200 must pass A011:\n{res_role_1200.stdout}")
+
+        # Invalid values (bool True, out-of-range 50 / 99999, string) -> warn & fallback to 800
+        for bad_val in (True, 50, 99999, "1200"):
+            (line / "handoff_config.json").write_text(_json.dumps({"handoff_max_chars": bad_val}), encoding="utf-8")
+            rc_inv, out_inv = run(line)
+            check(
+                rc_inv == 0 and "handoff_max_chars" in out_inv and "[A011] ⚠️" in out_inv and "超 800 字" in out_inv,
+                f"invalid handoff_max_chars={bad_val!r} must warn and fallback to 800:\n{out_inv}",
             )
 
 
