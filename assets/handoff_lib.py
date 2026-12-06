@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import sys
@@ -1191,31 +1192,164 @@ _REVIEW_REQ_ALIASES: dict[str, str] = {
 }
 
 
+def _strip_asterisk_emphasis(s: str) -> str:
+    """Resolve CommonMark '*' delimiter runs (including nested/overlapping *** and **) to plain visible text."""
+    if "*" not in s:
+        return s
+    n = len(s)
+    runs: list[list[object]] = []  # [start, orig_len, rem_len, can_open, can_close]
+    i = 0
+    while i < n:
+        if s[i] == "*":
+            j = i
+            while j < n and s[j] == "*":
+                j += 1
+            before = s[i - 1] if i > 0 else " "
+            after = s[j] if j < n else " "
+            b_ws = before.isspace()
+            a_ws = after.isspace()
+            b_punct = (not b_ws) and (not before.isalnum())
+            a_punct = (not a_ws) and (not after.isalnum())
+            left_flank = (not a_ws) and ((not a_punct) or b_ws or b_punct)
+            right_flank = (not b_ws) and ((not b_punct) or a_ws or a_punct)
+            runs.append([i, j - i, j - i, left_flank, right_flank])
+            i = j
+        else:
+            i += 1
+    if len(runs) < 2:
+        return s
+
+    remove_mask = [False] * n
+    # CommonMark delimiter matching: scan closers left-to-right, find nearest valid opener right-to-left
+    open_stack: list[int] = []
+    for idx, run in enumerate(runs):
+        can_close = bool(run[4])
+        if can_close:
+            while int(run[2]) > 0:
+                matched_pos = -1
+                for k in range(len(open_stack) - 1, -1, -1):
+                    op = runs[open_stack[k]]
+                    if int(op[2]) <= 0:
+                        continue
+                    # Rule of 3 when either delimiter can both open and close
+                    if (bool(op[3]) and bool(op[4])) or (bool(run[3]) and bool(run[4])):
+                        tot = int(op[1]) + int(run[1])
+                        if tot % 3 == 0 and (int(op[1]) % 3 != 0 or int(run[1]) % 3 != 0):
+                            continue
+                    matched_pos = k
+                    break
+                if matched_pos == -1:
+                    break
+                op_idx = open_stack[matched_pos]
+                op = runs[op_idx]
+                use = 2 if (int(op[2]) >= 2 and int(run[2]) >= 2) else 1
+                # Remove innermost characters of opener (right end) and closer (left end)
+                op_end = int(op[0]) + int(op[2])
+                for p in range(op_end - use, op_end):
+                    remove_mask[p] = True
+                cl_start = int(run[0]) + (int(run[1]) - int(run[2]))
+                for p in range(cl_start, cl_start + use):
+                    remove_mask[p] = True
+                op[2] = int(op[2]) - use
+                run[2] = int(run[2]) - use
+                # Discard any intervening openers between matched opener and this closer
+                del open_stack[matched_pos + 1 :]
+                if int(op[2]) == 0:
+                    del open_stack[matched_pos]
+        if bool(run[3]) and int(run[2]) > 0:
+            open_stack.append(idx)
+    return "".join(ch for idx, ch in enumerate(s) if not remove_mask[idx])
+
+
+def _strip_underscore_emphasis(s: str) -> str:
+    """Resolve CommonMark '_' / '__' emphasis while strictly preserving intraword underscores (including CJK like 头_条_数字)."""
+    if "_" not in s:
+        return s
+    for _ in range(4):
+        prev = s
+        # Match __...__ then _..._ only when outer boundaries are NOT alphanumeric (Unicode-aware: CJK + ASCII)
+        out: list[str] = []
+        i = 0
+        n = len(s)
+        while i < n:
+            if s[i] == "_":
+                j = i
+                while j < n and s[j] == "_":
+                    j += 1
+                run_len = j - i
+                before = s[i - 1] if i > 0 else " "
+                if run_len in (1, 2) and not before.isalnum():
+                    delim = "_" * run_len
+                    # Search for matching closing delim not followed by alnum
+                    pos = j
+                    found = -1
+                    while pos < n:
+                        k = s.find(delim, pos)
+                        if k == -1:
+                            break
+                        end_k = k + run_len
+                        # Ensure exact run length (not part of longer ___ run) and not intraword on right
+                        left_ok = (k == j) or (s[k - 1] != "_")
+                        right_ok = (end_k == n) or (s[end_k] != "_" and not s[end_k].isalnum())
+                        if left_ok and right_ok and k > j and "\n" not in s[j:k]:
+                            found = k
+                            break
+                        pos = k + 1
+                    if found != -1:
+                        out.append(s[j:found])
+                        i = found + run_len
+                        continue
+                out.append(s[i:j])
+                i = j
+            else:
+                out.append(s[i])
+                i += 1
+        s = "".join(out)
+        if s == prev:
+            break
+    return s
+
+
 def _render_header_visible_text(line: str) -> str:
-    """Render Markdown inline code spans and emphasis (**/*/__/_) to visible text for controlled header parsing,
-    preserving literal punctuation inside code spans and snake_case identifiers."""
-    # Tokenize inline spans so inline HTML comments are dropped and literal */_ inside code spans are shielded
-    _STAR_SHIELD = "\ue001"
-    _UND_SHIELD = "\ue002"
+    """Render Markdown inline code spans, links, simple HTML tags, entities, and CommonMark emphasis (**/*/__/_)
+    to plain visible text for controlled header & role-family parsing, preserving literal punctuation inside code spans."""
+    _SHIELD = {
+        "*": "\ue001",
+        "_": "\ue002",
+        "<": "\ue003",
+        "&": "\ue004",
+        "[": "\ue005",
+        "]": "\ue006",
+    }
+    # Strip HTML comments with zero width (CommonMark/HTML rendering) BEFORE inline parsing
+    cleaned = re.sub(r"<!--.*?-->", "", line, flags=re.S)
     parts: list[str] = []
-    for sp in parse_inlines(line):
+    for sp in parse_inlines(cleaned):
         if sp.kind == "comment":
             continue
         if sp.kind == "code":
-            parts.append(sp.content.replace("*", _STAR_SHIELD).replace("_", _UND_SHIELD))
+            c = sp.content
+            for ch, tok in _SHIELD.items():
+                c = c.replace(ch, tok)
+            parts.append(c)
         else:
-            parts.append(sp.raw)
+            t = sp.raw
+            # Unwrap inline Markdown links [label](dest) -> label (non-code text only)
+            t = re.sub(r"\[([^\]\r\n]+)\]\([^)\r\n]*\)", r"\1", t)
+            # Strip simple inline HTML tags (e.g. <u>, </u>, <b>, <span>)
+            t = re.sub(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>\r\n]*)?/?>", "", t)
+            # Decode HTML character entities (e.g. &#22411; -> 型)
+            if "&" in t:
+                t = html.unescape(t)
+            parts.append(t)
     s = "".join(parts)
-    # Iteratively unwrap paired Markdown emphasis markers on non-code characters (never breaks ASCII snake_case)
-    for _ in range(4):
-        prev = s
-        s = re.sub(r"\*\*([^*\r\n]+?)\*\*", r"\1", s)
-        s = re.sub(r"(?<![A-Za-z0-9])__([^_\r\n]+?)__(?![A-Za-z0-9])", r"\1", s)
-        s = re.sub(r"(?<!\*)\*([^*\r\n]+?)\*(?!\*)", r"\1", s)
-        s = re.sub(r"(?<![A-Za-z0-9_])_([^_\r\n]+?)_(?![A-Za-z0-9_])", r"\1", s)
-        if s == prev:
-            break
-    return s.replace(_STAR_SHIELD, "*").replace(_UND_SHIELD, "_")
+    s = _strip_asterisk_emphasis(s)
+    # Also unwrap common Chinese bold-colon labels like `**产物类型：**头条数字` (punct before CJK alnum)
+    s = re.sub(r"\*\*([^*\r\n]+?[:：])\*\*", r"\1", s)
+    s = _strip_underscore_emphasis(s)
+    for ch, tok in _SHIELD.items():
+        s = s.replace(tok, ch)
+    return s
 
 
 def _clean_review_requirement(raw: str) -> str:
@@ -1300,7 +1434,7 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
     for b in header_blocks:
         if b.kind not in ("paragraph", "list_item"):
             continue
-        for ln in b.visible_lines(include_code=True):
+        for ln in b.lines:
             s = re.sub(r"^(?:>\s*)+", "", ln).strip()
             if not s:
                 continue
@@ -1475,12 +1609,13 @@ def _extract_progress_role_rest(text: str, role: str) -> str:
     doc = parse_markdown(text, strip_comments=True)
     for b in extract_progress_blocks(doc):
         if b.kind == "list_item" and b.indent == 0:
-            cands = b.visible_lines(include_code=True)[:1]
+            cands = b.lines[:1]
         elif b.kind == "paragraph":
-            cands = [ln for ln in b.visible_lines(include_code=True) if ln and ln[0] not in (" ", "\t", ">")]
+            cands = [ln for ln in b.lines if ln and ln[0] not in (" ", "\t", ">")]
         else:
             continue
-        for ln in cands:
+        for raw_ln in cands:
+            ln = re.sub(r"<!--.*?-->", "", raw_ln)
             m = line_re.match(ln.strip())
             if m:
                 return m.group(1).strip()
@@ -1510,6 +1645,8 @@ def _extract_role_family_raw_slot(role_rest: str) -> str:
     if not role_rest:
         return ""
 
+    norm_rest = _render_header_visible_text(role_rest)
+
     # 1. Explicit 家族 / 模型家族 tag (prefer the last non-empty explicit tag for multi-round rows)
     explicit_pat = re.compile(
         r"(?:模型家族|家族)\s*(?:"
@@ -1520,7 +1657,7 @@ def _extract_role_family_raw_slot(role_rest: str) -> str:
         r"|\s+(?P<sp>[^\s|｜；;）)/]+)"
         r")"
     )
-    matches = list(explicit_pat.finditer(role_rest))
+    matches = list(explicit_pat.finditer(norm_rest))
     if matches:
         last_val = ""
         for m in matches:

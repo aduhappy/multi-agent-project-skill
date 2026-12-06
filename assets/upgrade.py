@@ -237,10 +237,10 @@ _PURE_DELETE_NOTE_RE = re.compile(
     r"(?:已删除|已删|已移除|已移走|已移出|已迁移|已迁出|已迁入)"
 )
 _PURE_REDIRECT_NOTE_RE = re.compile(
-    r"(?:统一见|已迁入|迁入|改见|见)\s*`?[^。\n;；]*协作规矩\.md"
+    r"(?:统一见|均见|已迁入|迁入|改见|请见)\s*`?[^。\n;；]*协作规矩\.md"
 )
 _LIVE_RULE_ACTION_RE = re.compile(
-    r"(?:不得|禁止|严禁|必须|只改|停下|继续|返工|会出错|NEEDS_FIX|\bPASS\b|只是补充|仍按|照旧|保留原)"
+    r"(?:不得|禁止|严禁|必须|只改|停下|继续|返工|会出错|NEEDS_FIX|\bPASS\b|只是补充|仍按|照旧|保留原|有模板|模板在)"
 )
 
 
@@ -249,13 +249,13 @@ def _line_has_live_legacy_rules_sig(line: str) -> bool:
     hit_sigs = [sig for sig in _LEGACY_RULES_SIGNATURES if sig in line]
     if not hit_sigs:
         return False
-    # Any actionable rule language or definition colon immediately after a signature is ALWAYS live
+    # Any actionable rule language or definition structure (colon / parenthesized enum / copula) is ALWAYS live
     if _LIVE_RULE_ACTION_RE.search(line):
         return True
     for sig in hit_sigs:
-        if re.search(rf"{re.escape(sig)}[ \t\u3000]*[:：]", line):
+        if re.search(rf"{re.escape(sig)}[ \t\u3000]*(?:[:：]|[（(]|为|是|指|即)", line):
             return True
-    # Otherwise exempt ONLY short pure deletion/migration notes or direct redirect pointers to 协作规矩.md
+    # Otherwise exempt ONLY short pure deletion/migration notes or explicit redirect pointers to 协作规矩.md
     if len(line.strip()) <= 100 and (
         bool(_PURE_DELETE_NOTE_RE.search(line)) or bool(_PURE_REDIRECT_NOTE_RE.search(line))
     ):
@@ -313,12 +313,33 @@ def _sanitize_root_line_relpath(raw_p: str, *, url_decode: bool = False) -> Opti
 
 
 def _extract_and_blank_md_links(text: str) -> tuple[list[str], str]:
-    """Parse CommonMark inline link spans `](...)` (supporting `<dest>`, balanced parens, and `\"...\"`/`'...'`/`(...)` titles),
-    returning (destinations_ending_with_agents_md, text_with_all_link_spans_blanked)."""
+    """Parse CommonMark inline link spans `](...)` (supporting `<dest>`, balanced parens, single-newline whitespace,
+    and `\"...\"`/`'...'`/`(...)` titles), returning (destinations_ending_with_agents_md, text_with_all_link_spans_blanked)."""
     dests: list[str] = []
     chars = list(text)
     n = len(text)
     i = 0
+
+    def _skip_opt_ws_one_nl(pos: int) -> int:
+        seen_nl = False
+        while pos < n:
+            ch = text[pos]
+            if ch in (" ", "\t"):
+                pos += 1
+            elif ch == "\r":
+                if seen_nl:
+                    break
+                seen_nl = True
+                pos += 2 if (pos + 1 < n and text[pos + 1] == "\n") else 1
+            elif ch == "\n":
+                if seen_nl:
+                    break
+                seen_nl = True
+                pos += 1
+            else:
+                break
+        return pos
+
     while i < n - 1:
         # Skip inline code spans so we don't misparse `](...)` inside code
         if text[i] == "`":
@@ -332,9 +353,7 @@ def _extract_and_blank_md_links(text: str) -> tuple[list[str], str]:
                 continue
         if text[i] == "]" and text[i + 1] == "(":
             span_start = i
-            p = i + 2
-            while p < n and text[p] in " \t":
-                p += 1
+            p = _skip_opt_ws_one_nl(i + 2)
             dest = ""
             ok = False
             if p < n and text[p] == "<":
@@ -368,21 +387,21 @@ def _extract_and_blank_md_links(text: str) -> tuple[list[str], str]:
                     p = q
                     ok = True
             if ok:
-                while p < n and text[p] in " \t":
-                    p += 1
-                # Optional CommonMark title: "...", '...', or (...)
+                p = _skip_opt_ws_one_nl(p)
+                # Optional CommonMark title: "...", '...', or (...) (may span lines without blank line)
                 if p < n and text[p] in ('"', "'", "("):
                     closer = ")" if text[p] == "(" else text[p]
                     p += 1
-                    while p < n and text[p] not in (closer, "\r", "\n"):
+                    while p < n and text[p] != closer:
+                        if text[p] == "\n" and p + 1 < n and text[p + 1] == "\n":
+                            break
                         if text[p] == "\\" and p + 1 < n:
                             p += 2
                             continue
                         p += 1
                     if p < n and text[p] == closer:
                         p += 1
-                        while p < n and text[p] in " \t":
-                            p += 1
+                        p = _skip_opt_ws_one_nl(p)
                     else:
                         ok = False
                 if ok and p < n and text[p] == ")":
@@ -394,19 +413,28 @@ def _extract_and_blank_md_links(text: str) -> tuple[list[str], str]:
                             chars[k] = " "
                     i = span_end
                     continue
-            # Fail-closed: blank unparsed `](...)` up to closing `)` on same line so bare-text fallback never slices inside it
+            # Fail-closed: blank unparsed/unterminated `](...` to closing `)` or end-of-line so bare fallback never slices inside it
             line_end = text.find("\n", i + 2)
             if line_end == -1:
                 line_end = n
             close_p = text.find(")", i + 2, line_end)
-            if close_p != -1:
-                for k in range(span_start, close_p + 1):
-                    if chars[k] not in ("\r", "\n"):
-                        chars[k] = " "
-                i = close_p + 1
-                continue
+            blank_end = (close_p + 1) if close_p != -1 else line_end
+            for k in range(span_start, blank_end):
+                if chars[k] not in ("\r", "\n"):
+                    chars[k] = " "
+            i = blank_end
+            continue
         i += 1
     return dests, "".join(chars)
+
+
+_REF_DEF_LINE_RE = re.compile(
+    r"^[ \t]{0,3}\[([^\]\r\n]+)\]:[ \t]*(?:<([^>\r\n]+)>|([^\s\r\n]+))(?:[ \t]+(?:\"[^\r\n]*\"|'[^\r\n]*'|\([^\r\n]*\)))?[ \t]*$"
+)
+
+
+def _norm_ref_label(label: str) -> str:
+    return re.sub(r"\s+", " ", label.strip()).casefold()
 
 
 def discover_root_index_lines(root: Path) -> tuple[bool, list[tuple[str, Path]], list[str]]:
@@ -449,18 +477,49 @@ def discover_root_index_lines(root: Path) -> tuple[bool, list[tuple[str, Path]],
 
         return re.sub(pattern, _repl, buf)
 
+    # Pass 0: collect CommonMark link reference definitions `[label]: <dest>` and strip those lines from visible block texts
+    ref_defs: dict[str, str] = {}
+    cleaned_blocks: list[str] = []
     for b in doc.blocks:
         if b.kind in ("fenced_code", "indented_code", "html_comment"):
             continue
-        # Strip inline HTML comments (via parsed line_inlines) while keeping raw backticks and Markdown links
-        work = b.visible_text(include_code=True)
-        # 1) CommonMark inline links `](...)` (handles <space>, balanced parens, "..."/'...'/(...) titles, fail-closed blanking)
+        kept_lines: list[str] = []
+        for ln in b.visible_lines(include_code=True):
+            m_ref = _REF_DEF_LINE_RE.match(ln)
+            if m_ref:
+                lbl = _norm_ref_label(m_ref.group(1))
+                dest = (m_ref.group(2) or m_ref.group(3) or "").strip()
+                if lbl and lbl not in ref_defs and dest:
+                    ref_defs[lbl] = dest
+                continue
+            kept_lines.append(ln)
+        if kept_lines:
+            cleaned_blocks.append("\n".join(kept_lines))
+
+    # Resolve referenced [text][label], [label][], and shortcut [label] links against ref_defs
+    if ref_defs:
+        all_vis = "\n".join(cleaned_blocks)
+        for m in re.finditer(r"\[([^\]\r\n]+)\](?:\[([^\]\r\n]*)\])?", all_vis):
+            # Ignore inline links `[text](...)`
+            if m.end() < len(all_vis) and all_vis[m.end()] == "(":
+                continue
+            lbl_raw = m.group(2) if (m.group(2) is not None and m.group(2).strip()) else m.group(1)
+            norm_lbl = _norm_ref_label(lbl_raw)
+            if norm_lbl in ref_defs:
+                dest = ref_defs[norm_lbl]
+                if re.search(r"[/\\]AGENTS\.md$", dest):
+                    _add_match(dest, True)
+
+    for work in cleaned_blocks:
+        # 1) CommonMark inline links `](...)` (handles <space>, multiline titles, "..."/'...'/(...) titles, fail-closed blanking)
         link_dests, work = _extract_and_blank_md_links(work)
         for ld in link_dests:
             _add_match(ld, True)
         # 2) Inline backtick code spans: `path/AGENTS.md`
         work = _consume(r"`([^`\r\n]+[/\\]AGENTS\.md)`", work, is_link=False)
-        # 3) Whole bare non-whitespace token (preserves leading /, ../, C:/ so unsafe paths are rejected, never sliced)
+        # 3) Blank any remaining `<...>` spans so bare fallback never slices suffixes from angle-bracketed paths
+        work = re.sub(r"<[^>\r\n]+>", lambda m: " " * (m.end() - m.start()), work)
+        # 4) Whole bare non-whitespace token (preserves leading /, ../, C:/ so unsafe paths are rejected, never sliced)
         _consume(r"(?:^|(?<=[\s(\[<>`'\"|，,；;]))([^\s()\[\]<>`'\"|，,；;]+[/\\]AGENTS\.md)(?=$|[\s)\[<>`'\"|，,；;。])", work, is_link=False)
 
     existing: list[tuple[str, Path]] = []

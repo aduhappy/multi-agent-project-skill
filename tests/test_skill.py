@@ -4470,6 +4470,7 @@ def main(argv: list[str] | None = None) -> int:
     test_054_handoff_max_chars_and_rules_dedup_changelog()
     test_054_r2_adversarial_fixes()
     test_054_r3_adversarial_fixes()
+    test_054_r4_practical_and_commonmark_guards()
 
     check(not (ASSETS_DIR / "__pycache__").exists(), "assets/__pycache__ must not exist at end of test suite")
     print("All skill self-tests passed.")
@@ -5728,6 +5729,111 @@ def test_054_r3_adversarial_fixes() -> None:
     for neg_phrase in ("不得不跳过跨家族复核", "不得不放弃跨家族复核", "不能不跳过跨家族复核", "非得跳过跨家族复核"):
         got_neg = checker_mod._eval_a017_clause_polarity(neg_phrase)
         check(got_neg == (False, False), f"negative-verb phrase must stay (False, False): {neg_phrase!r} -> {got_neg}")
+
+
+def test_054_r4_practical_and_commonmark_guards() -> None:
+    """0.5.4 r4: Close all r3 audit findings (formatted role family labels, overlapping emphasis/zero-width comments/entities/links/HTML in headers, intraword CJK underscore preservation, multiline/reference/unterminated root links, strict legacy rules guard, and explicit pos/neg verb polarity)."""
+    upg_script = ASSETS_DIR / "upgrade.py"
+
+    def run_upg(target: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-B", str(upg_script), str(target), "--skill-dir", str(ASSETS_DIR), "--today", TODAY, *extra],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+
+    # 1 & 2. Formatted role family labels + overlapping emphasis / zero-width comments / entities / links / HTML in card headers
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+
+        for fam_label in ("**家族**", "_家族_", "`家族`", "***家族***", "家<!--x-->族", "家&#26063;", "[家族](x)"):
+            write(
+                c1,
+                "# T1 格式化家族\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+                f"## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：{fam_label}：【Google】\n",
+            )
+            rc_f, out_f = run(line)
+            check(rc_f == 1 and "[A017] ❌" in out_f and "同家族" in out_f, f"formatted family label {fam_label!r} must hard-block:\n{out_f}")
+
+        for cname, hdr_line in (
+            ("overlap_val", "> 产物类型：头***条*数字**　复核要求：可选　成品给谁看：对外"),
+            ("overlap_lbl", "> 产***物*类型**：头条数字　复核要求：可选　成品给谁看：对外"),
+            ("dup_overlap", "> 产物类型：格式整理　成品给谁看：内部　产***物*类型**：头条数字　复核要求：可选"),
+            ("zw_comment", "> 产<!--x-->物类型：头条数字　复核要求：可选"),
+            ("entity_lbl", "> 产物类&#22411;：头条数字　复核要求：可选"),
+            ("link_lbl", "> [产物类型](x)：头条数字　复核要求：可选"),
+            ("link_val", "> 产物类型：[头条数字](x)　复核要求：可选"),
+            ("html_lbl", "> <u>产物类型</u>：头条数字　复核要求：可选"),
+        ):
+            write(
+                c1,
+                f"# T1 {cname}\n> 依赖：无\n{hdr_line}\n\n"
+                "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n",
+            )
+            rc_h, out_h = run(line)
+            check(rc_h == 1 and "[A017] ❌" in out_h, f"r4 header case {cname} must hard-block rc==1:\n{out_h}")
+
+        # Intraword CJK underscores MUST remain literal (not over-normalized into 头条数字)
+        hdr_uw = hl_mod.parse_card_header("# T1 词内下划线\n> 依赖：无\n> 产物类型：头_条_数字\n", "T1_词内下划线")
+        check(hdr_uw.artifact_type == "头_条_数字", f"intraword CJK underscore must stay literal, got {hdr_uw.artifact_type!r}")
+
+    # 3. Multiline link title, reference-style, shortcut reference, and unterminated malformed link (never hit decoy 线A)
+    for case_name, link_body, expect_real in (
+        ("multiline_title", "[sp](<01 线A/AGENTS.md>\n (标题))\n", True),
+        ("reference_style", "[sp][r]\n\n[r]: <01 线A/AGENTS.md>\n", True),
+        ("shortcut_ref", "[sp]\n\n[sp]: <01 线A/AGENTS.md>\n", True),
+        ("unterminated_title", "[sp](<01 线A/AGENTS.md> (标题\n", False),
+    ):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            real_l = root / "01 线A"
+            decoy_l = root / "线A"
+            for d in (real_l, decoy_l):
+                write(d / "AGENTS.md", "# AGENTS\n> **Scope: line**\n## 3. 现在在哪\n- 2026-09-15：ok\n")
+                write(d / "文档" / "任务卡_README.md", (ASSETS_DIR / "任务卡_README.md").read_text(encoding="utf-8"))
+            write(root / "AGENTS.md", f"# Root\n> **Scope: index**\n\n{link_body}")
+            r_l = run_upg(root, "--all-lines", "--apply")
+            if expect_real:
+                check(
+                    r_l.returncode == 0 and (real_l / "文档" / "协作规矩.md").is_file() and not (decoy_l / "文档" / "协作规矩.md").exists(),
+                    f"root link case {case_name} must hit real line and never decoy:\n{r_l.stdout}\n{r_l.stderr}",
+                )
+            else:
+                check(
+                    not (decoy_l / "文档" / "协作规矩.md").exists() and not (real_l / "文档" / "协作规矩.md").exists(),
+                    f"malformed link {case_name} must touch neither real nor decoy:\n{r_l.stdout}",
+                )
+
+    # 4. Strict legacy rules guard: parenthesized/copula definitions & bare 见 inside 复核意见 must STILL warn
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "任务卡" / "T1_初稿.md", "# T1\n> 依赖：无\n\n## 进度回写\n- 状态：✅已收口\n")
+        for tricky_live in (
+            "停止条件分两类（执行方跑完、复核报告出来），详见 `文档/协作规矩.md`。",
+            "停止条件分两类为执行方跑完与复核报告出来，详见 `文档/协作规矩.md`。",
+            "复核意见分两节（问题、建议），`文档/协作规矩.md` 有模板。",
+        ):
+            write(
+                line / "文档" / "任务卡_README.md",
+                f"# 索引\n\n> 卡面规矩见 `文档/协作规矩.md`。\n\n{tricky_live}\n\n## 任务卡清单\n\n"
+                "<!-- cards:start -->\n| 编号 | 任务名 | 状态 | 依赖 | 文件 |\n|---|---|---|---|---|\n| T1 | 初稿 | ✅已收口 | 无 | `任务卡/T1_初稿.md` |\n<!-- cards:end -->\n",
+            )
+            r_lv = run_upg(line)
+            check("旧规矩未迁出" in r_lv.stdout and "规矩迁移：未做" in r_lv.stdout, f"tricky live rule must warn:\n{tricky_live}\n{r_lv.stdout}")
+
+    # 5. Explicit positive/negative verb double-negation polarity matrix
+    for phrase, exp in (
+        ("不能不取消跨家族复核", (False, False)),
+        ("不能不忽略跨家族复核", (False, False)),
+        ("不能不省去跨家族复核", (False, False)),
+        ("非得进行跨家族复核", (True, False)),
+        ("不得放弃跨家族复核", (True, False)),
+        ("不应放弃跨家族复核", (True, False)),
+        ("非得跳过跨家族复核", (False, False)),
+    ):
+        got = checker_mod._eval_a017_clause_polarity(phrase)
+        check(got == exp, f"r4 verb polarity mismatch for {phrase!r}: got {got}, expected {exp}")
 
 
 if __name__ == "__main__":
