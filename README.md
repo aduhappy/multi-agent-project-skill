@@ -64,6 +64,7 @@ git clone https://github.com/aduhappy/multi-agent-project-skill.git .agents/skil
 - **路径约定（§5.5）**——大文件进工作盘、小产物回仓库（防云同步爆炸 / 多 agent 撞车）
 - **数据集 `来源.txt`**——DOI/URL/日期/口径/单位，换人换 agent 都能溯源
 - **自包含任务卡与独立协作规矩**——一个任务一张卡（执行 + 独立复核同卡双提示词），通用规矩独立为 `文档/协作规矩.md`（升级时可直接整份覆盖），`文档/任务卡_README.md` 只管依赖链与任务卡清单（由 `sync_board.py` 从卡面自动同步）
+- **智能双轨＋逐题决策树对齐（[`references/interview.md`](references/interview.md)）**——开干前先静默读盘，信息齐备走快路径，模糊开题或建 `写死` 型 🔒 卡遇未决边界时一次只问 1 题＋给推荐项（交互提问工具可选、纯终端自动回落纯文本编号选项），拍板直落 `AGENTS.md` / `D-xx` / 卡面 🔒 节，不留冗余访谈文件
 - **决策登记表（§3.5）+ 决策记录 + 词汇表**——`ACTIVE`/`SUPERSEDED` 双向链防静默覆盖，避免下个 agent 重新踩坑
 - **跨模型家族独立复核阀门**——分析建模必独立复核、论文头条数字必跨模型家族复核，重开最终交付物本身核对
 - **关键数字与口径参数防漂移**——同一数字只在一处写定，口径抽进唯一 `config`，计数与派生数一律由脚本算出
@@ -84,7 +85,7 @@ git clone https://github.com/aduhappy/multi-agent-project-skill.git .agents/skil
 |---|---|---|
 | Claude Code | `CLAUDE.md`（含 `@AGENTS.md` 自动导入）→ `AGENTS.md` | ✅ |
 | Cursor | `.cursor/rules/*.mdc` / `.cursorrules` | ✅（推荐 `.cursor/rules/*.mdc`，`.cursorrules` 为 legacy）|
-| Gemini CLI | `GEMINI.md` → `AGENTS.md` | ✅ |
+| Gemini CLI / Antigravity | `GEMINI.md` → `AGENTS.md` | ✅ |
 | GitHub Copilot（IDE） | `.github/copilot-instructions.md` → `AGENTS.md` | ✅ |
 | GitHub Copilot CLI | `AGENTS.md`、`.github/copilot-instructions.md`、`CLAUDE.md`、`GEMINI.md` | ✅（原生发现仓库根、当前目录及路径各层上述文件）|
 | OpenAI Codex | `AGENTS.md` | ✅ |
@@ -106,7 +107,7 @@ git clone https://github.com/aduhappy/multi-agent-project-skill.git .agents/skil
 
 - **生成的文件骨架**：`AGENTS.md` + `STATUS.md` + 薄指针 + `文档/`（`协作规矩.md`、`任务卡/`、`任务卡_README.md`、`关键数字.md`、`对外名称对照.md`、可选 `环境坑.md`/`决策记录/`/`词汇表.md`）+ `<数据集>/来源.txt` + `scripts/`（`handoff_lib.py`、`check_handoff.py`、`archive_status.py`、`sync_board.py`、`upgrade.py`、`fingerprint.py`）。完整目录树见 [`SKILL.md` §文件骨架](SKILL.md#文件骨架)。
 - **`AGENTS.md` 板块与边界**：顶部 `TL;DR` + `§1–§7`（含 `§3.5` 决策登记表、`§5` 行为铁律与 `§5.5` 路径约定分离）。各节职责见 [`SKILL.md` §AGENTS.md 板块与边界](SKILL.md#agentsmd-板块与边界照-assetsagentsmd-填)，填好完整样例见 [`references/example_filled_AGENTS.md`](references/example_filled_AGENTS.md)。
-- **跨软件能续的 10 条硬要求与 5 步工作流**：纯 Markdown、数据带 `来源.txt`、角色与 scope 收工纪律、工作盘分流、进门先读并 grep 决策表、数字口径单一来源、坏产物退役隔离、工具/模型/家族留痕、双源交叉测量、按需记哈希。逐条说明见 [`SKILL.md` §跨软件能续的 10 条硬要求](SKILL.md#跨软件能续的-10-条硬要求)，按需进阶模块见 [`references/advanced.md`](references/advanced.md)。
+- **跨软件能续的 10 条硬要求与 5 步工作流**：纯 Markdown、数据带 `来源.txt`、角色与 scope 收工纪律、工作盘分流、进门先读并 grep 决策表、数字口径单一来源、坏产物退役隔离、工具/模型/家族留痕、双源交叉测量、按需记哈希。逐条说明见 [`SKILL.md` §跨软件能续的 10 条硬要求](SKILL.md#跨软件能续的-10-条硬要求)，需求对齐逐题拷问协议见 [`references/interview.md`](references/interview.md)，按需进阶模块见 [`references/advanced.md`](references/advanced.md)。
 
 ## 两层续接（缺一不可）
 

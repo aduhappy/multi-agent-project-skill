@@ -9,7 +9,7 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 
 ## 这技能干嘛
 
-在项目根目录生成一套**软件无关的纯 Markdown 协同骨架**——唯一权威入口 `AGENTS.md` + 薄指针 + 自包含任务卡 + 脚本自检与归档。换 Claude / Cursor / Gemini / ZCode / Codex / Copilot 任何一个，agent 进门读同一份入口即可续接前任工作，不丢上下文、不互相覆盖。
+在项目根生成**软件无关的纯 Markdown 协同骨架**（唯一入口 `AGENTS.md` + 薄指针 + 自包含任务卡 + 脚本自检归档）；跨 Claude / Cursor / Gemini / ZCode / Codex / Copilot 续接，不丢上下文、不互相覆盖。
 
 核心原则四条：
 1. **真相只有一份**：`AGENTS.md` 是唯一权威入口；`CLAUDE.md` / `GEMINI.md` / `.cursorrules` / `copilot-instructions.md` 全是 3 行薄指针。
@@ -17,17 +17,17 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 3. **纯 Markdown + 相对路径 + 标准库脚本**：不依赖软件专属语法或第三方包。
 4. **信任但验证**：关键产物按分级独立复核通过才放行下游；复核通过前标“待验，下游不得启用”。
 
-**何时触发**：开新项目/新课题、建立多 AI 协同文档、现有项目上下文丢失或互相覆盖、把协同经验固化成可复用结构。**不适用**：单文件小脚本、已有完善 `AGENTS.md` 且无需改动的项目、纯翻译或问答。
+**触发**：开新项目/课题、建多 AI 协同文档、上下文丢失或互相覆盖。**不适用**：单文件小脚本、已有完善 `AGENTS.md` 且无需改动、纯翻译或问答。
 
 ## 怎么用（三种模式）
 
 ### 模式 A：从零生成骨架
 
 0. **预置决策登记表**：在线级 `AGENTS.md` §3.5 预置空表（模板已带），建模/取数前先 grep 此表。
-1. **先读后问**：先读项目已有 README、目录、文档与代码；能推断的给默认值并标“默认值，可改”，一次性问用户特有且无法推断的信息（项目根、是否多线、一句话目标、兼容工具、是否云同步盘、数据源）。
-2. **问清“不可混用的维度”**：把本领域绝不能混用的口径/单位/坐标系/分辨率/时期写成 §5 硬规则。
+1. **先读后问（双轨）**：先读已有 README/目录/代码；信息齐备走快路径（给默认值一次确认）；**模糊开题或关键边界未决走逐题拷问**（一次 1 题＋推荐项，见 [`references/interview.md`](references/interview.md)），拍板直落入口与 `D-01`。
+2. **锁死“不可混用的维度”**：把本领域绝不能混用的口径/单位/坐标系/分辨率/时期写成 §5 硬规则。
 3. **建入口**：**单线项目**拷 `assets/AGENTS.md`；**多线项目**拷 `assets/ROOT_AGENTS.md` 作根索引，并为每条线拷 `assets/AGENTS.md`（冷启动与四条规矩见 [`references/multi_line.md`](references/multi_line.md)）。未知项留 `【待填】`，已知项直接填入（填完前检查器 A014 有【待填】提示属正常）。
-4. **复制薄指针**：按勾选工具复制 `assets/CLAUDE.md`、`assets/GEMINI.md`、`assets/multi-agent.mdc` → `.cursor/rules/multi-agent.mdc` 或 `assets/copilot-instructions.md` → `.github/copilot-instructions.md`，统一指向当前 scope 根 `AGENTS.md`（子目录配置仍指向上级 scope 根）。未勾选不生成。
+4. **薄指针**：按勾选复制 `assets/CLAUDE.md`、`GEMINI.md`、`multi-agent.mdc`（→ `.cursor/rules/`）、`copilot-instructions.md`（→ `.github/`），均指当前 scope 根 `AGENTS.md`；未选不生成。
 5. **建规矩、任务卡与索引**：拷 `assets/协作规矩.md` → `文档/协作规矩.md`（唯一出处，项目不改；例外写 `AGENTS.md` §5“本项目例外”）、`assets/任务卡_README.md` → `文档/任务卡_README.md`，照 `assets/任务卡_模板.md` 建 `文档/任务卡/T1_<主题>.md`（一个任务一张卡，执行与独立复核同卡双提示词）。多树/迁移另拷 `assets/迁移协议.md`、`assets/经验教训.md`。
 6. **权威层与可选专题文件**：拷 `assets/关键数字.md` → `文档/关键数字.md`（与 §3.5 决策表同为权威层）、`assets/对外名称对照.md` → `文档/对外名称对照.md`；按需拷 `assets/环境坑.md` → `文档/环境坑.md`，或建 `文档/决策记录/`、`文档/词汇表.md`（见 [`references/advanced.md`](references/advanced.md)）。
 7. **数据集溯源**：每类数据目录放 `来源.txt`（拷 `assets/来源.txt`）；无明确数据源可跳过。
@@ -41,7 +41,7 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 
 ### 模式 B：诊断已有项目
 
-- **B1 烂项目修补（零文档或协同混乱）**：对照下文骨架列出缺项清单，经用户确认后增量补齐，**绝不覆盖已有文件**。
+- **B1 烂项目修补（零文档或协同混乱）**：对照骨架列缺项清单，模糊边界按 [`references/interview.md`](references/interview.md) 逐题对齐后增量补齐，**绝不覆盖已有文件**。
 - **B2 好项目增强（已有完善文档，只缺入口发现）**：不动已有文档，只加 3 行 `AGENTS.md` 薄指针指向现有主文档，按需加 `CLAUDE.md` 等薄指针。
 
 ### 模式 C：升级已有骨架（0.3.x / 0.4.x → 当前版本）
@@ -105,7 +105,7 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 | 论文结论/头条数字 | 端点均值、百分比变化、方向判定 | **必须跨模型家族独立复核** |
 | 数据整理/可视化 | CSV 清洗、图表生成 | 有自动化闸门并重开交付物核对时自检够 |
 
-- **① 委派**：主控默认探查、出卡、答疑、收口，不亲自跑重活（单句小改或基于已验表零新算重排沟通稿/用户点名直办除外，见 `文档/协作规矩.md` §六）；仅 `⬜可派` 可派，未裁定标 `🟠`、挂起标 `⏸️`。日常建卡/常规收口不新开 `D-xx`。分析任务在出结果前写死判据，产出先落候选文件。
+- **① 委派**：主控探查、出卡、答疑、收口，不跑重活（小改/零新算重排/用户点名直办除外，见 `文档/协作规矩.md` §六）；仅 `⬜可派` 可派，未裁定标 `🟠`、挂起标 `⏸️`。开新 `D-xx` 或写死 🔒 卡遇未决口径时，先按 [`references/interview.md`](references/interview.md) 逐题拍板直落 `⬜可派`；常规建卡不新开 `D-xx`。分析任务先写死判据，产出先落候选文件。
 - **② 执行 + 自检**：开工改 `⏳执行中`；过闸门须**用脚本重开最终交付物本身**核对（导出图和日志不算）；对外成品按“主发现→适用边界与基线并置”组织；发现卡面实质有错有权停下质疑，程序性出入记“偏离”继续。
 - **③ 独立复核**：复核结论同样需可证伪证据；先查身份（头条数字同家族即停），再**先冷读成品**（核查类先用脚本自列清单），后独立重算；报告分 `## 会出错`（含数值算错及违背北极星/受众/已否决决定的方向跑偏）与 `## 建议`，末行单独 `PASS` 或 `NEEDS_FIX`；**只按“会出错”返工**，最多 3 轮。
 - **④ 接收入库 & ⑤ handoff 落盘**：主控执行“收口三查”（读“没做什么”与“会出错” → 脚本重开核交付物 → 同步入口与索引），更新 `来源.txt` / `scripts/README.md`；推翻或暂停结论时同步在 TL;DR 和故事段挂红旗。
@@ -113,6 +113,6 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 
 ## 参考文档与自定义提醒
 
-- **参考文档**：[`references/install.md`](references/install.md)（各工具安装路径） · [`references/multi_line.md`](references/multi_line.md)（并列多线课题） · [`references/advanced.md`](references/advanced.md)（标准委派话术、模型战绩表 `模型战绩.csv`、卡头任务契约四行、ADR/config/环境锁/数字审计等） · [`references/example_filled_AGENTS.md`](references/example_filled_AGENTS.md)（完整填好范例）。
-- **自定义裁剪**：模板占位符统一为 `【待填】`；纯前端项目可简化 §5.5 工作盘，小项目跳过可选文件；薄指针内容保持统一，勿覆盖用户已有 `AGENTS.md`。
-- **宿主扩展**：仅 Mirasim（`mirasim` MCP 或 `~/.mirasim/bin/mirasim`）按需读 [`references/mirasim.md`](references/mirasim.md)；其他工具跳过，零依赖零激活。
+- **参考**：[`interview.md`](references/interview.md)（拷问协议） · [`install.md`](references/install.md)（安装） · [`multi_line.md`](references/multi_line.md)（多线） · [`advanced.md`](references/advanced.md)（委派话术/`模型战绩.csv`/契约/ADR 等） · [`example_filled_AGENTS.md`](references/example_filled_AGENTS.md)（范例）。
+- **裁剪**：占位符统一 `【待填】`；纯前端简化 §5.5，小项目跳过可选件；薄指针统一，勿覆盖已有 `AGENTS.md`。
+- **宿主扩展**：仅 Mirasim（`mirasim` MCP 或 `~/.mirasim/bin/mirasim`）按需读 [`references/mirasim.md`](references/mirasim.md)；其他工具跳过。

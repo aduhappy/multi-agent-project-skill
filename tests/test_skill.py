@@ -4471,6 +4471,7 @@ def main(argv: list[str] | None = None) -> int:
     test_054_r2_adversarial_fixes()
     test_054_r3_adversarial_fixes()
     test_054_r4_practical_and_commonmark_guards()
+    test_054_grill_interview_compat_and_legacy_054_upgrade()
 
     check(not (ASSETS_DIR / "__pycache__").exists(), "assets/__pycache__ must not exist at end of test suite")
     print("All skill self-tests passed.")
@@ -5896,6 +5897,241 @@ def test_054_r4_practical_and_commonmark_guards() -> None:
     ):
         got = checker_mod._eval_a017_clause_polarity(phrase)
         check(got == exp, f"r4 verb polarity mismatch for {phrase!r}: got {got}, expected {exp}")
+
+
+def test_054_grill_interview_compat_and_legacy_054_upgrade() -> None:
+    """0.5.4 revision: cross-tool Grill interview protocol checks, doc links/EOL hygiene, and self-contained legacy 0.5.4 zero-break + byte-level upgrade (single-line & --all-lines)."""
+    upg_script = ASSETS_DIR / "upgrade.py"
+
+    def run_upg(target: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-B", str(upg_script), str(target), "--skill-dir", str(ASSETS_DIR), "--today", TODAY, *extra],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+
+    # 1. File existence, UTF-8 without BOM, pure LF, size limits, cross-tool neutrality, and relative links
+    checked_rels = (
+        "SKILL.md",
+        "references/interview.md",
+        "assets/协作规矩.md",
+        "README.md",
+        "README.en.md",
+        "CHANGELOG.md",
+    )
+    texts: dict[str, str] = {}
+    for rel in checked_rels:
+        fp = REPO / rel
+        check(fp.is_file(), f"required file missing: {rel}")
+        raw = fp.read_bytes()
+        check(not raw.startswith(b"\xef\xbb\xbf"), f"{rel} must be UTF-8 without BOM")
+        check(b"\r\n" not in raw, f"{rel} must use pure LF (found CRLF)")
+        texts[rel] = raw.decode("utf-8")
+
+    check(len((REPO / "SKILL.md").read_bytes()) <= 15_000, "SKILL.md must stay <= 15000B")
+    check(len((ASSETS_DIR / "协作规矩.md").read_bytes()) <= 16_000, "assets/协作规矩.md must stay <= 16000B")
+
+    iv_txt = texts["references/interview.md"]
+    check("/grill-me" not in iv_txt, "references/interview.md must not bind to /grill-me")
+    for kw in (
+        "Claude Code",
+        "Codex",
+        "Cursor",
+        "Copilot",
+        "ZCode",
+        "Antigravity",
+        "AskUserQuestion",
+        "ask_question",
+        "纯文本编号选项",
+        "快路径",
+        "逐题拷问",
+        "一次只问 1 个关键决策",
+    ):
+        check(kw in iv_txt, f"references/interview.md missing cross-tool/protocol clause: {kw!r}")
+
+    skill_txt = texts["SKILL.md"]
+    check("/grill-me" not in skill_txt, "SKILL.md must not bind to /grill-me")
+    for kw in ("references/interview.md", "先读后问（双轨）", "逐题拷问", "逐题对齐", "逐题拍板"):
+        check(kw in skill_txt, f"SKILL.md missing interview integration clause: {kw!r}")
+
+    rules_txt = texts["assets/协作规矩.md"]
+    check("references/" not in rules_txt, "assets/协作规矩.md must remain 100% self-contained without references/ links")
+    check("/grill-me" not in rules_txt, "assets/协作规矩.md must not bind to /grill-me")
+    for kw in ("模糊需求与写死卡先逐题拍板", "一次 1 题＋推荐项", "纯文本编号选项", "不另建访谈文件"):
+        check(kw in rules_txt, f"assets/协作规矩.md missing clause: {kw!r}")
+    ok_rules, detail_rules = hl_mod.verify_rules_file(ASSETS_DIR / "协作规矩.md", "0.5.4")
+    check(ok_rules and "v0.5.4" in detail_rules, f"assets/协作规矩.md verify_rules_file failed: {detail_rules}")
+
+    for doc_rel in ("README.md", "README.en.md"):
+        check("(references/interview.md)" in texts[doc_rel], f"{doc_rel} must link to references/interview.md")
+    sec_054 = texts["CHANGELOG.md"].split("## 0.5.4", 1)[1].split("## 0.5.3", 1)[0]
+    check("references/interview.md" in sec_054, "CHANGELOG.md 0.5.4 section must document references/interview.md")
+    check("## 0.5.5" not in texts["CHANGELOG.md"], "version must stay 0.5.4 (no 0.5.5 section)")
+
+    # 2. Construct a strictly self-contained legacy 0.5.4 协作规矩.md (same version v0.5.4, different valid body+sha256)
+    legacy_lines = [ln for ln in rules_txt.splitlines() if "模糊需求与写死卡先逐题拍板" not in ln]
+    check(len(legacy_lines) == len(rules_txt.splitlines()) - 1, "failed to derive legacy 0.5.4 rules body")
+    legacy_rules_txt = hl_mod.stamp_rules_header("\n".join(legacy_lines) + "\n", "0.5.4")
+    legacy_rules_bytes = legacy_rules_txt.encode("utf-8")
+    current_rules_bytes = (ASSETS_DIR / "协作规矩.md").read_bytes()
+    check(legacy_rules_bytes != current_rules_bytes, "legacy 0.5.4 rules bytes must differ from current 0.5.4 bytes")
+    legacy_sha = hl_mod.compute_rules_body_sha256(legacy_rules_txt)
+    current_sha = hl_mod.compute_rules_body_sha256(rules_txt)
+    check(legacy_sha != current_sha, "legacy and current 0.5.4 rules body sha256 must differ")
+
+    def _install_current_scripts(target_dir: Path) -> None:
+        for fn in ("handoff_lib.py", "check_handoff.py", "archive_status.py", "sync_board.py", "upgrade.py", "fingerprint.py"):
+            dst = target_dir / "scripts" / fn
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes((ASSETS_DIR / fn).read_bytes())
+
+    def _make_clean_line(line_dir: Path, *, with_scripts: bool = True) -> None:
+        write(
+            line_dir / "AGENTS.md",
+            "# AGENTS\n\n> **Scope: line**\n\n> ⚡ **TL;DR**\n> - **当前阶段**：初稿（2026-09-15）\n> - **下一步**：继续\n> - **阻塞**：无\n\n"
+            "## 3. 现在在哪\n- 2026-09-15：初稿完成\n\n## 3.5 决策登记表\n| ID | 决策 |\n|---|---|\n\n"
+            "## 4. 任务看板\n<!-- board:start -->\n- [x] **T1 初稿** —— ✅已收口\n<!-- board:end -->\n\n"
+            "## 5. 铁律 / 约定\n### 本项目例外\n- 无\n",
+        )
+        write(
+            line_dir / "STATUS.md",
+            "# STATUS\n\n## Handoff（2026-09-15，T1）\n"
+            "- **谁做的**：工具 Antigravity / 模型 Gemini / 家族 Google；角色：主控\n"
+            "- **改了什么**：初稿。\n- **怎么验证的**：通过。\n- **没做什么**：无。\n- **不确定处**：无。\n",
+        )
+        write(line_dir / "文档" / "任务卡" / "T1_初稿.md", "# T1 初稿\n> 依赖：无\n> 产物类型：格式整理　成品给谁看：内部\n\n## 进度回写\n- 状态：✅已收口\n")
+        write(
+            line_dir / "文档" / "任务卡_README.md",
+            "# 任务卡目录索引\n\n> 卡面规矩见 `文档/协作规矩.md`。\n\n## 任务卡清单\n\n"
+            "<!-- cards:start -->\n| 编号 | 任务名 | 状态 | 依赖 | 文件 |\n|---|---|---|---|---|\n"
+            "| T1 | 初稿 | ✅已收口 | 无 | `任务卡/T1_初稿.md` |\n<!-- cards:end -->\n",
+        )
+        write(line_dir / "文档" / "关键数字.md", "# 关键数字\n")
+        write(line_dir / "文档" / "对外名称对照.md", "# 对外名称对照\n")
+        (line_dir / "文档" / "协作规矩.md").write_bytes(legacy_rules_bytes)
+        if with_scripts:
+            _install_current_scripts(line_dir)
+
+    # 3. Single-line project: zero-break without upgrade + preview + --apply backup/replace + idempotent 2nd run + post-upgrade check
+    with tempfile.TemporaryDirectory() as temp:
+        line = Path(temp) / "single_proj"
+        _make_clean_line(line, with_scripts=True)
+        agents_before = (line / "AGENTS.md").read_bytes()
+        status_before = (line / "STATUS.md").read_bytes()
+        card_before = (line / "文档" / "任务卡" / "T1_初稿.md").read_bytes()
+
+        # 3a. Without upgrading: check_handoff.py --scope line passes rc==0 and A016 PASS
+        rc_pre, out_pre = run(line, "--scope", "line")
+        check(
+            rc_pre == 0 and "[A016] ✅" in out_pre and legacy_sha[:12] in out_pre and "❌" not in out_pre,
+            f"legacy 0.5.4 project without upgrade must pass check_handoff and A016:\n{out_pre}",
+        )
+
+        # 3b. upgrade.py preview detects exact 1 change (协作规矩.md) without writing
+        r_prev = run_upg(line)
+        check(
+            r_prev.returncode == 0
+            and "文件变更（共 1 项）" in r_prev.stdout
+            and "更新规矩文件 文档/协作规矩.md" in r_prev.stdout
+            and (line / "文档" / "协作规矩.md").read_bytes() == legacy_rules_bytes,
+            f"upgrade.py preview must detect legacy 0.5.4 协作规矩.md without writing:\n{r_prev.stdout}",
+        )
+
+        # 3c. upgrade.py --apply backs up legacy file, writes current bytes, leaves protected files untouched
+        r_app = run_upg(line, "--apply")
+        bak_fp = line / "文档" / "_作废" / f"升级前_{TODAY}" / "文档" / "协作规矩.md"
+        check(
+            r_app.returncode == 0
+            and bak_fp.is_file()
+            and bak_fp.read_bytes() == legacy_rules_bytes
+            and (line / "文档" / "协作规矩.md").read_bytes() == current_rules_bytes
+            and (line / "AGENTS.md").read_bytes() == agents_before
+            and (line / "STATUS.md").read_bytes() == status_before
+            and (line / "文档" / "任务卡" / "T1_初稿.md").read_bytes() == card_before,
+            f"upgrade.py --apply failed to backup/replace cleanly:\n{r_app.stdout}\n{r_app.stderr}",
+        )
+
+        # 3d. Second upgrade.py --apply is idempotent (0 pending writes)
+        r_app2 = run_upg(line, "--apply")
+        check(
+            r_app2.returncode == 0 and "文件变更：0 项" in r_app2.stdout,
+            f"second upgrade.py --apply must be idempotent (0 writes):\n{r_app2.stdout}",
+        )
+
+        # 3e. Post-upgrade check_handoff.py passes all checks with new sha256
+        rc_post, out_post = run(line, "--scope", "line")
+        check(
+            rc_post == 0 and "[A016] ✅" in out_post and current_sha[:12] in out_post and "❌" not in out_post and "⚠️" not in out_post,
+            f"post-upgrade single-line project must be completely green:\n{out_post}",
+        )
+
+    # 4. Multi-line --all-lines scenario: upgrades both lines from legacy 0.5.4 to current 0.5.4 without touching root index
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp) / "multi_proj"
+        line_a = root / "01_线A"
+        line_b = root / "02_线B"
+        _install_current_scripts(root)
+        _make_clean_line(line_a, with_scripts=False)
+        _make_clean_line(line_b, with_scripts=False)
+        write(
+            root / "AGENTS.md",
+            "# AGENTS.md — 课题根索引\n\n> **Scope: index**。本文件只做跨线导航。\n\n"
+            "## 线目录索引\n\n| 线 | 目录 | 入口 |\n|---|---|---|\n"
+            "| 线A | `01_线A/` | [`01_线A/AGENTS.md`](01_线A/AGENTS.md) |\n"
+            "| 线B | `02_线B/` | [`02_线B/AGENTS.md`](02_线B/AGENTS.md) |\n",
+        )
+        root_agents_before = (root / "AGENTS.md").read_bytes()
+
+        # Pre-upgrade: root index and both legacy 0.5.4 lines pass
+        rc_ri, out_ri = run(root, "--scope", "index")
+        check(rc_ri == 0 and "❌" not in out_ri, f"multi-line root index pre-upgrade failed:\n{out_ri}")
+        for ld in (line_a, line_b):
+            rc_l, out_l = run(ld, "--scope", "line")
+            check(rc_l == 0 and "[A016] ✅" in out_l and legacy_sha[:12] in out_l, f"legacy line {ld.name} pre-upgrade failed:\n{out_l}")
+
+        # Preview --all-lines detects 2 changes without writing
+        r_mp = run_upg(root, "--all-lines")
+        check(
+            r_mp.returncode == 0
+            and "累计文件变更 2 项" in r_mp.stdout
+            and (line_a / "文档" / "协作规矩.md").read_bytes() == legacy_rules_bytes
+            and (line_b / "文档" / "协作规矩.md").read_bytes() == legacy_rules_bytes,
+            f"multi-line --all-lines preview failed:\n{r_mp.stdout}",
+        )
+
+        # Apply --all-lines upgrades both lines, preserves root AGENTS.md, never creates root 协作规矩.md
+        r_ma = run_upg(root, "--all-lines", "--apply")
+        check(
+            r_ma.returncode == 0
+            and "累计文件变更 2 项" in r_ma.stdout
+            and (root / "AGENTS.md").read_bytes() == root_agents_before
+            and not (root / "文档" / "协作规矩.md").exists(),
+            f"multi-line --all-lines --apply failed or touched root:\n{r_ma.stdout}\n{r_ma.stderr}",
+        )
+        for ld in (line_a, line_b):
+            bak_l = ld / "文档" / "_作废" / f"升级前_{TODAY}" / "文档" / "协作规矩.md"
+            check(
+                bak_l.is_file()
+                and bak_l.read_bytes() == legacy_rules_bytes
+                and (ld / "文档" / "协作规矩.md").read_bytes() == current_rules_bytes,
+                f"multi-line upgrade did not backup/replace {ld.name} cleanly",
+            )
+
+        # Idempotent 2nd run
+        r_ma2 = run_upg(root, "--all-lines", "--apply")
+        check(
+            r_ma2.returncode == 0 and "累计文件变更 0 项" in r_ma2.stdout and "全部已是最新状态" in r_ma2.stdout,
+            f"multi-line second --all-lines --apply must be idempotent:\n{r_ma2.stdout}",
+        )
+
+        # Post-upgrade root index and both lines pass with new sha256
+        rc_ri2, out_ri2 = run(root, "--scope", "index")
+        check(rc_ri2 == 0 and "❌" not in out_ri2, f"multi-line root index post-upgrade failed:\n{out_ri2}")
+        for ld in (line_a, line_b):
+            rc_l2, out_l2 = run(ld, "--scope", "line")
+            check(
+                rc_l2 == 0 and "[A016] ✅" in out_l2 and current_sha[:12] in out_l2 and "❌" not in out_l2 and "⚠️" not in out_l2,
+                f"multi-line {ld.name} post-upgrade check failed:\n{out_l2}",
+            )
 
 
 if __name__ == "__main__":
