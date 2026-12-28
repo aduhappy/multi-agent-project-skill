@@ -54,6 +54,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -67,20 +68,57 @@ for _stream in (sys.stdout, sys.stderr):
 DEFAULT_CONFIG_PATH = Path.home() / ".mirasim" / "review-assistants.json"
 DEFAULT_STATE_PATH = Path.home() / ".mirasim" / "review-dispatcher-state.json"
 
+CANONICAL_FAMILIES: tuple[str, ...] = (
+    "Google",
+    "Anthropic",
+    "OpenAI",
+    "Cognition",
+    "DeepSeek",
+    "GLM",
+    "Moonshot",
+    "Alibaba",
+    "xAI",
+    "MiniMax",
+    "Xiaomi",
+    "Mistral",
+    "Meta",
+    "Cohere",
+)
+
+_BUILTIN_FAMILY_CASEFOLD: dict[str, str] = {c.casefold(): c for c in CANONICAL_FAMILIES}
+
+FAMILY_ALIAS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("DeepSeek", re.compile(r"(?:deepseek|深度求索)", re.I)),
+    ("Anthropic", re.compile(r"(?:anthropic|claude|\bopus\b|\bsonnet\b|\bhaiku\b)", re.I)),
+    ("Google", re.compile(r"(?:google|deepmind|gemini|gemma|\bpalm\b)", re.I)),
+    ("OpenAI", re.compile(r"(?:openai|chatgpt|codex|\bgpt(?:[-_.\s]?\d|\b)|\bo[134](?:[-_.\s]|$|\b))", re.I)),
+    ("Cognition", re.compile(r"(?:cognition|devin|\bswe(?:[-_.]?\d|\b))", re.I)),
+    ("GLM", re.compile(r"(?:\bglm\b|glm[-_.\s]?\d|智谱|zhipu|chatglm|bigmodel)", re.I)),
+    ("Moonshot", re.compile(r"(?:moonshot|kimi|月之暗面)", re.I)),
+    ("Alibaba", re.compile(r"(?:alibaba|qwen|通义|千问|阿里|aliyun|dashscope)", re.I)),
+    ("xAI", re.compile(r"(?:\bxai\b|\bx\.ai\b|grok)", re.I)),
+    ("MiniMax", re.compile(r"(?:minimax|稀宇|海螺|hailuo|\babab(?:[-_.\s]?\d|\b))", re.I)),
+    ("Xiaomi", re.compile(r"(?:xiaomi|\bmimo(?:[-_.\s]?\d|\b)|小米)", re.I)),
+    ("Mistral", re.compile(r"(?:mistral|mixtral|codestral|pixtral|ministral)", re.I)),
+    ("Meta", re.compile(r"(?:meta[-_.\s]?llama|\bmeta\b|\bllama(?:[-_.\s]?\d|\b))", re.I)),
+    ("Cohere", re.compile(r"(?:cohere|command[-_.\s]?r)", re.I)),
+)
+
+# Backward-compatible tuple view of built-in family keywords
 FAMILY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Cognition", ("cognition", "swe-2", "swe2", "devin")),
-    ("DeepSeek", ("deepseek",)),
-    ("Google", ("google", "gemini", "antigravity")),
-    ("OpenAI", ("openai", "codex", "gpt-", "gpt4", "gpt5", "gpt6", "o1-", "o3-", "o4-")),
-    ("Anthropic", ("anthropic", "claude")),
-    ("GLM", ("glm", "zhipu", "智谱", "zcode")),
-    ("Moonshot", ("kimi", "moonshot")),
-    ("Alibaba", ("qwen", "通义", "alibaba")),
-    ("xAI", ("grok", "xai")),
-    ("MiniMax", ("minimax",)),
-    ("Xiaomi", ("mimo", "xiaomi")),
-    ("Mistral", ("mistral", "mixtral")),
-    ("Meta", ("llama", "meta-llama")),
+    ("DeepSeek", ("deepseek", "深度求索")),
+    ("Google", ("google", "deepmind", "gemini", "gemma", "palm")),
+    ("OpenAI", ("openai", "chatgpt", "codex", "gpt-", "gpt4", "gpt5", "gpt6", "o1-", "o3-", "o4-")),
+    ("Anthropic", ("anthropic", "claude", "opus", "sonnet", "haiku")),
+    ("GLM", ("glm", "zhipu", "智谱", "chatglm", "bigmodel")),
+    ("Moonshot", ("kimi", "moonshot", "月之暗面")),
+    ("Alibaba", ("qwen", "通义", "千问", "阿里", "alibaba", "aliyun", "dashscope")),
+    ("xAI", ("grok", "xai", "x.ai")),
+    ("MiniMax", ("minimax", "稀宇", "海螺", "hailuo", "abab")),
+    ("Xiaomi", ("mimo", "xiaomi", "小米")),
+    ("Mistral", ("mistral", "mixtral", "codestral", "pixtral", "ministral")),
+    ("Meta", ("llama", "meta-llama", "meta")),
     ("Cohere", ("cohere", "command-r")),
 )
 
@@ -88,17 +126,473 @@ UNKNOWN_TOKENS: frozenset[str] = frozenset({
     "unknown",
     "unk",
     "未知",
+    "不明",
     "待填",
+    "未填",
     "tbd",
+    "todo",
     "none",
     "null",
     "n/a",
     "na",
     "?",
     "空",
+    "无",
+    "略",
     "-",
+    "—",
     "--",
 })
+
+_FAMILY_STRIP_CHARS = " \t\u3000—–-:：;；,，。/|.·()（）[]【】<>`'\""
+_FAMILY_FORBIDDEN_CHARS_RE = re.compile(r"[+＋、,，/;；&|｜()（）\[\]【】<>`'\"\r\n]")
+_V1_PAREN_FAMILY_RE = re.compile(r"^([^()]+?)[ \t]*\(([^()]+)\)$")
+_FAMILY_PLACEHOLDER_RE = re.compile(
+    r"【待填|【TODO|TODO】|\[TODO\b|<TODO\b|YYYY-MM-DD|<fill|\[fill|<待填|\[待填",
+    re.I,
+)
+
+_META_FIELD_KEYWORDS = (
+    r"工具|模型|家族|模型家族|开工|交回|日期|时间|产物|结论|报告|结果|一句话结果|"
+    r"Swarm\s*快照|成员快照|子代理快照|模型快照|swarm_snapshot|member_snapshot|snapshot|"
+    r"偏离|状态|说明|备注|来源|date|started|finished|status|model|tool|report|artifact"
+)
+_UNBRACKETED_FAMILY_STOP_RE = re.compile(
+    r"[｜|；;\r\n）\)]"
+    r"|(?:[ \t]*[/,，、][ \t]*(?:"
+    rf"(?:{_META_FIELD_KEYWORDS})(?=[：:\s]|$)"
+    r"|[\u4e00-\u9fffA-Za-z_]+[ \t]*[：:]"
+    r"|20\d{2}[-/.年]\d{1,2}"
+    r"))"
+    rf"|(?:[ \t]+(?:{_META_FIELD_KEYWORDS})(?=[：:\s]))",
+    re.IGNORECASE,
+)
+
+_REVIEWER_PROGRESS_LINE_RE = re.compile(
+    r"^[-*+][ \t]+\*{0,2}复核方\*{0,2}"
+    r"(?:[ \t]*(?:（[^（）\n]{1,24}）|\([^()\n]{1,24}\)|【[^【】\n]{1,24}】|\[[^\[\]\n]{1,24}\]|[RrvV]?\d{1,2}))?"
+    r"\*{0,2}[ \t]*[：:][ \t]*(.*)$"
+)
+
+
+def display_path(p: str | Path, *, expand_unc: bool = False) -> Path:
+    """Return external display Path preserving Windows mapped drive letters unless expand_unc=True."""
+    expanded = os.path.expanduser(str(p))
+    if expand_unc:
+        try:
+            return Path(expanded).resolve()
+        except OSError:
+            return Path(os.path.abspath(expanded))
+    return Path(os.path.abspath(expanded))
+
+
+def canonical_path(p: str | Path) -> str:
+    """Return canonical resolved path string (with abspath fallback) for internal fingerprinting & matching."""
+    expanded = os.path.expanduser(str(p))
+    try:
+        return str(Path(expanded).resolve())
+    except OSError:
+        return os.path.abspath(expanded)
+
+
+def norm_canonical_path(p: str | Path) -> str:
+    """Return normcase(normpath(canonical_path(p))) for cross-platform path equality."""
+    raw = str(p).strip()
+    if not raw:
+        return ""
+    return os.path.normcase(os.path.normpath(canonical_path(raw)))
+
+
+def _has_unicode_cf(raw: str) -> bool:
+    """Return True if raw (or its NFKC form) contains any Unicode Cf format-control char (e.g. ZWSP, SHY, BOM)."""
+    if any(unicodedata.category(ch) == "Cf" for ch in raw):
+        return True
+    nfkc = unicodedata.normalize("NFKC", raw)
+    return any(unicodedata.category(ch) == "Cf" for ch in nfkc)
+
+
+def _strip_unicode_cf(raw: str) -> str:
+    """Remove all Unicode Cf format-control characters."""
+    return "".join(ch for ch in raw if unicodedata.category(ch) != "Cf")
+
+
+def _nfkc_strip(raw: str) -> str:
+    """Normalize compatibility/fullwidth homoglyphs via NFKC, strip Cf format controls, and trim whitespace."""
+    return _strip_unicode_cf(unicodedata.normalize("NFKC", raw)).strip()
+
+
+def _is_reserved_unknown(raw: str) -> bool:
+    norm = _nfkc_strip(raw)
+    if not norm:
+        return True
+    if norm.casefold() in UNKNOWN_TOKENS:
+        return True
+    if _FAMILY_PLACEHOLDER_RE.search(norm):
+        return True
+    return False
+
+
+_ALIAS_WRAPPER_CHARS = "`\"'“”()（）[]【】 \t\r\n"
+
+
+def _unwrap_alias_token(tok: str) -> str:
+    """Iteratively strip outer wrapper punctuation, whitespace, and leading `@` until stable."""
+    cur = tok
+    while True:
+        nxt = cur.strip(_ALIAS_WRAPPER_CHARS).lstrip("@").strip(_ALIAS_WRAPPER_CHARS)
+        if nxt == cur:
+            return cur
+        cur = nxt
+
+
+def _validate_clean_str_field(
+    raw: Any,
+    field_label: str,
+    *,
+    required: bool = False,
+    forbid_unknown: bool = False,
+    forbid_internal_whitespace: bool = False,
+) -> str | None:
+    """Validate a config/delivery string field fail-closed.
+
+    1. Reject non-str values (when not None).
+    2. Reject Unicode Cf characters in the RAW string BEFORE normalization.
+    3. Reject whitespace-only strings (even on optional fields).
+    4. Normalize via NFKC + strip and optionally reject internal whitespace.
+    5. Optionally reject empty-after-unwrap and UNKNOWN/placeholder tokens (raw or unwrapped).
+    """
+    if raw is None:
+        if required:
+            raise SystemExit(f"[BLOCKED] {field_label} 缺失（不能为空）。")
+        return None
+    if not isinstance(raw, str):
+        raise SystemExit(
+            f"[BLOCKED] {field_label} 须为字符串（实际类型：{type(raw).__name__}）。"
+        )
+    if _has_unicode_cf(raw):
+        raise SystemExit(
+            f"[BLOCKED] {field_label} 禁止包含零宽/不可见格式控制字符（Unicode Cf）：{raw!r}"
+        )
+    if raw == "":
+        if required:
+            raise SystemExit(f"[BLOCKED] {field_label} 不能为空字符串。")
+        return None
+    norm = _nfkc_strip(raw)
+    if not norm:
+        raise SystemExit(f"[BLOCKED] {field_label} 不能为空白字符串：{raw!r}")
+    if forbid_internal_whitespace and (re.search(r"\s", raw.strip()) or re.search(r"\s", norm)):
+        raise SystemExit(f"[BLOCKED] {field_label} 不能包含内部空白字符：{raw!r}")
+    if forbid_unknown:
+        unwrapped = _unwrap_alias_token(norm)
+        if not unwrapped or _is_reserved_unknown(norm) or _is_reserved_unknown(unwrapped):
+            raise SystemExit(f"[BLOCKED] {field_label} 禁止使用空、纯包装或 UNKNOWN 保留词：{raw!r}")
+    return norm
+
+
+def _match_all_builtin_families(token: str) -> set[str]:
+    """Non-short-circuit match of a token against all 14 canonical built-in families."""
+    norm = _nfkc_strip(token)
+    if not norm:
+        return set()
+    found: set[str] = set()
+    canon = _BUILTIN_FAMILY_CASEFOLD.get(norm.casefold())
+    if canon is not None:
+        found.add(canon)
+    for fam, pat in FAMILY_ALIAS_PATTERNS:
+        if pat.search(norm):
+            found.add(fam)
+    return found
+
+
+def _match_builtin_family(token: str) -> tuple[str | None, bool]:
+    """Match a token against the 14 canonical built-in families. Returns (canon, is_exact)."""
+    norm = _nfkc_strip(token)
+    if not norm:
+        return None, False
+    canon = _BUILTIN_FAMILY_CASEFOLD.get(norm.casefold())
+    if canon is not None:
+        return canon, True
+    for fam, pat in FAMILY_ALIAS_PATTERNS:
+        if pat.fullmatch(norm):
+            return fam, True
+    matched = _match_all_builtin_families(norm)
+    if len(matched) == 1:
+        return next(iter(matched)), False
+    return None, False
+
+
+def _custom_token_pattern(tok: str) -> str:
+    esc = re.escape(tok)
+    ch0, ch1 = tok[0], tok[-1]
+    left = r"(?<![A-Za-z0-9_])" if (ch0.isascii() and (ch0.isalnum() or ch0 == "_")) else ""
+    right = r"(?![A-Za-z0-9_])" if (ch1.isascii() and (ch1.isalnum() or ch1 == "_")) else ""
+    return f"{left}{esc}{right}"
+
+
+def _validate_custom_family_key(
+    raw: Any,
+    *,
+    allow_builtin_extend: bool = False,
+) -> tuple[str | None, str]:
+    if not isinstance(raw, str):
+        return None, "家族名须为字符串"
+    if _has_unicode_cf(raw):
+        return None, f"家族名 {raw!r} 禁止包含零宽/不可见格式控制字符（Unicode Cf）"
+    s = _nfkc_strip(raw)
+    if not s:
+        return None, "家族名不能为空"
+    if _FAMILY_PLACEHOLDER_RE.search(s):
+        return None, "家族名不能为占位符"
+    if s.casefold() in UNKNOWN_TOKENS:
+        return None, f"禁止使用空/未知保留词 {s!r}"
+    if _FAMILY_FORBIDDEN_CHARS_RE.search(s):
+        return None, "家族名不能包含切分符、括号、引号或换行"
+    if s[0] in _FAMILY_STRIP_CHARS or s[-1] in _FAMILY_STRIP_CHARS:
+        return None, "家族名首尾不能包含会被归一化剥离的标点符号"
+    builtin_all = _match_all_builtin_families(s)
+    if len(builtin_all) > 1:
+        return None, f"家族名 {s!r} 同时命中多个内置家族 {sorted(builtin_all)}"
+    builtin_canon, is_exact = _match_builtin_family(s)
+    if builtin_canon is not None:
+        if allow_builtin_extend and is_exact:
+            return builtin_canon, ""
+        return None, f"家族名 {s!r} 与内置家族 {builtin_canon!r} 冲突"
+    return s, ""
+
+
+def _validate_custom_family_alias(
+    raw: Any,
+    *,
+    target_canon: str | None = None,
+) -> tuple[str | None, str]:
+    if not isinstance(raw, str):
+        return None, "别名须为字符串"
+    if _has_unicode_cf(raw):
+        return None, f"别名 {raw!r} 禁止包含零宽/不可见格式控制字符（Unicode Cf）"
+    s = _nfkc_strip(raw)
+    if not s:
+        return None, "别名不能为空"
+    if _FAMILY_PLACEHOLDER_RE.search(s):
+        return None, "别名不能为占位符"
+    if s.casefold() in UNKNOWN_TOKENS:
+        return None, f"禁止使用空/未知保留词 {s!r}"
+    if _FAMILY_FORBIDDEN_CHARS_RE.search(s):
+        return None, "别名不能包含切分符、括号、引号或换行"
+    if s[0] in _FAMILY_STRIP_CHARS or s[-1] in _FAMILY_STRIP_CHARS:
+        return None, "别名首尾不能包含会被归一化剥离的标点符号"
+    builtin_all = _match_all_builtin_families(s)
+    if len(builtin_all) > 1:
+        return None, f"别名 {s!r} 同时命中多个内置家族 {sorted(builtin_all)}"
+    if len(builtin_all) == 1:
+        builtin_canon = next(iter(builtin_all))
+        if builtin_canon != target_canon:
+            return None, f"别名 {s!r} 命中内置家族 {builtin_canon!r}，与目标家族 {target_canon!r} 冲突"
+    return s, ""
+
+
+def _parse_custom_families_dict(
+    raw_cf: Any,
+    *,
+    strict: bool,
+    allow_builtin_extend: bool = False,
+    source_label: str = "custom_families",
+) -> dict[str, list[str]]:
+    """Validate and normalize a `{FamilyName: [alias1, ...]}` mapping.
+
+    Always fails closed (`CUSTOM_FAMILY_ALIAS_CONFLICT`) on any intra-source cross-family
+    name/alias collision (case-insensitive after NFKC, rejecting Cf).
+    """
+    if raw_cf is None:
+        return {}
+    if not isinstance(raw_cf, dict):
+        if strict:
+            raise SystemExit(f"[ERROR] {source_label} 须为 JSON 对象（规范家族名 -> 别名列表）。")
+        return {}
+
+    result: dict[str, list[str]] = {}
+    canon_map: dict[str, str] = {}
+    owner_map: dict[str, str] = {}
+    for raw_k, raw_aliases in raw_cf.items():
+        canon_k, k_err = _validate_custom_family_key(raw_k, allow_builtin_extend=allow_builtin_extend)
+        if canon_k is None:
+            if strict:
+                raise SystemExit(f"[BLOCKED] {source_label} 键 {raw_k!r} 无效：{k_err}")
+            continue
+        ck = canon_k.casefold()
+        if ck in canon_map:
+            target_canon = canon_map[ck]
+        elif ck in owner_map:
+            prev_owner = owner_map[ck]
+            raise SystemExit(
+                f"[BLOCKED] CUSTOM_FAMILY_ALIAS_CONFLICT：{source_label} 家族名 {canon_k!r} "
+                f"已被另一规范家族 {prev_owner!r} 占用为别名，拒绝派审。"
+            )
+        else:
+            target_canon = canon_k
+            canon_map[ck] = target_canon
+            owner_map[ck] = target_canon
+
+        if not isinstance(raw_aliases, list):
+            if strict:
+                raise SystemExit(f"[BLOCKED] {source_label}[{target_canon!r}] 须为字符串列表。")
+            continue
+        if len(raw_aliases) == 0:
+            # Ignore empty alias lists during regex compilation/matching without failing load
+            continue
+        valid_aliases: list[str] = []
+        seen_cf: set[str] = set()
+        for raw_a in raw_aliases:
+            clean_a, a_err = _validate_custom_family_alias(raw_a, target_canon=target_canon)
+            if clean_a is None:
+                if strict:
+                    raise SystemExit(f"[BLOCKED] {source_label}[{target_canon!r}] 别名 {raw_a!r} 无效：{a_err}")
+                continue
+            ak = clean_a.casefold()
+            prev_owner = owner_map.get(ak)
+            if prev_owner is not None and prev_owner.casefold() != target_canon.casefold():
+                raise SystemExit(
+                    f"[BLOCKED] CUSTOM_FAMILY_ALIAS_CONFLICT：{source_label} 别名 {clean_a!r} "
+                    f"在 {prev_owner!r} 与 {target_canon!r} 间冲突，拒绝派审。"
+                )
+            if ak not in seen_cf:
+                seen_cf.add(ak)
+                owner_map[ak] = target_canon
+                valid_aliases.append(clean_a)
+        if not valid_aliases:
+            if strict:
+                raise SystemExit(f"[BLOCKED] {source_label}[{target_canon!r}] 至少需要 1 个有效别名。")
+            continue
+        if target_canon in result:
+            existing_cf = {x.casefold() for x in result[target_canon]}
+            for a in valid_aliases:
+                if a.casefold() not in existing_cf:
+                    result[target_canon].append(a)
+                    existing_cf.add(a.casefold())
+        else:
+            result[target_canon] = valid_aliases
+    return result
+
+
+def load_workspace_custom_families(ws: Path) -> dict[str, list[str]]:
+    """Load validated `custom_families` from `<workspace>/handoff_config.json` (fail-closed on invalid/Cf/UNKNOWN/conflicts)."""
+    hc_path = ws / "handoff_config.json"
+    if not hc_path.is_file():
+        return {}
+    try:
+        raw = json.loads(hc_path.read_bytes().decode("utf-8-sig"))
+    except Exception as exc:
+        raise SystemExit(f"[BLOCKED] 工作区 {hc_path} JSON 解析失败：{exc}") from exc
+    if not isinstance(raw, dict):
+        raise SystemExit(f"[BLOCKED] 工作区 {hc_path} 顶层须为 JSON 对象。")
+    if "custom_families" not in raw or raw.get("custom_families") is None:
+        return {}
+    return _parse_custom_families_dict(
+        raw.get("custom_families"),
+        strict=True,
+        allow_builtin_extend=True,
+        source_label=f"{hc_path.name}.custom_families",
+    )
+
+
+def merge_custom_families(
+    primary: dict[str, list[str]],
+    secondary: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    """Merge two custom_families maps with order-independent fail-closed cross-family conflict detection.
+
+    Matches `--sync-handoff-config`'s criterion: builds a case-insensitive ownership map across
+    canonical family names AND all aliases (NFKC-normalized, rejecting Cf). Any token claimed by
+    two distinct canonical families (within either source or across sources) immediately raises
+    `[BLOCKED] CUSTOM_FAMILY_ALIAS_CONFLICT` before reviewer selection or locking.
+    """
+    merged: dict[str, list[str]] = {}
+    canon_map: dict[str, str] = {}
+    owner_map: dict[str, str] = {}
+
+    def _ingest_source(src: dict[str, list[str]], src_label: str) -> None:
+        if not isinstance(src, dict):
+            raise SystemExit(f"[BLOCKED] {src_label} 须为 JSON 对象。")
+        for raw_canon, raw_aliases in src.items():
+            if not isinstance(raw_canon, str) or _has_unicode_cf(raw_canon):
+                raise SystemExit(
+                    f"[BLOCKED] {src_label} 家族名非法或包含零宽/不可见格式控制字符（Unicode Cf）：{raw_canon!r}"
+                )
+            c_norm = _nfkc_strip(raw_canon)
+            if not c_norm or _is_reserved_unknown(c_norm):
+                raise SystemExit(f"[BLOCKED] {src_label} 家族名非法或为 UNKNOWN 保留词：{raw_canon!r}")
+            c_cf = c_norm.casefold()
+            if c_cf in canon_map:
+                target_canon = canon_map[c_cf]
+            elif c_cf in owner_map:
+                prev = owner_map[c_cf]
+                raise SystemExit(
+                    f"[BLOCKED] CUSTOM_FAMILY_ALIAS_CONFLICT：家族名 {c_norm!r}（来自 {src_label}）"
+                    f"已被另一规范家族 {prev!r} 占用为别名，拒绝派审。"
+                )
+            else:
+                target_canon = c_norm
+                canon_map[c_cf] = target_canon
+                owner_map[c_cf] = target_canon
+
+            if not isinstance(raw_aliases, list):
+                raise SystemExit(f"[BLOCKED] {src_label}[{target_canon!r}] 须为别名列表。")
+            target_list = merged.setdefault(target_canon, [])
+            existing_aliases_cf = {x.casefold() for x in target_list}
+            for raw_a in raw_aliases:
+                if not isinstance(raw_a, str) or _has_unicode_cf(raw_a):
+                    raise SystemExit(
+                        f"[BLOCKED] {src_label}[{target_canon!r}] 别名非法或包含零宽/不可见格式控制字符（Unicode Cf）：{raw_a!r}"
+                    )
+                a_norm = _nfkc_strip(raw_a)
+                if not a_norm or _is_reserved_unknown(a_norm):
+                    raise SystemExit(
+                        f"[BLOCKED] {src_label}[{target_canon!r}] 别名非法或为 UNKNOWN 保留词：{raw_a!r}"
+                    )
+                a_cf = a_norm.casefold()
+                prev = owner_map.get(a_cf)
+                if prev is not None and prev.casefold() != target_canon.casefold():
+                    raise SystemExit(
+                        f"[BLOCKED] CUSTOM_FAMILY_ALIAS_CONFLICT：别名 {a_norm!r} 同时归属于规范家族 "
+                        f"{prev!r} 与 {target_canon!r}（与 --sync-handoff-config 同口径硬阻断），拒绝派审。"
+                    )
+                owner_map[a_cf] = target_canon
+                if a_cf not in existing_aliases_cf:
+                    target_list.append(a_norm)
+                    existing_aliases_cf.add(a_cf)
+            if not target_list:
+                merged.pop(target_canon, None)
+
+    _ingest_source(primary, "review-assistants.custom_families")
+    _ingest_source(secondary, "workspace.handoff_config.custom_families")
+    return merged
+
+
+def _coerce_custom_families(
+    extra_families: dict[str, Any] | None,
+) -> dict[str, list[str]]:
+    """Accept both v2 `{Family: [aliases]}` and legacy flat `{alias_lower: Family}` maps."""
+    if not extra_families or not isinstance(extra_families, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for k, v in extra_families.items():
+        if isinstance(v, list):
+            canon = str(k).strip()
+            if not canon or canon.lower() in UNKNOWN_TOKENS:
+                continue
+            vals = [str(x).strip() for x in v if isinstance(x, str) and str(x).strip()]
+            if vals:
+                out.setdefault(canon, []).extend(vals)
+        elif isinstance(v, str):
+            alias = str(k).strip()
+            canon = v.strip()
+            if not canon or canon.lower() in UNKNOWN_TOKENS:
+                continue
+            out.setdefault(canon, [])
+            if alias and alias.lower() not in UNKNOWN_TOKENS:
+                out[canon].append(alias)
+            if not out[canon]:
+                out[canon].append(canon)
+    return out
 
 DEFAULT_PROSE_KEYWORDS: tuple[str, ...] = (
     "纯文本",
@@ -410,37 +904,251 @@ def load_config(config_override: str | None = None) -> dict[str, Any]:
     if not isinstance(raw, dict) or not isinstance(raw.get("assistants"), dict) or not raw["assistants"]:
         raise SystemExit(f"[ERROR] 配置文件缺少有效的 assistants 映射：{cfg_path}")
 
+    raw_version = raw.get("version", 1)
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int) or raw_version not in (1, 2):
+        raise SystemExit(f"[ERROR] 配置文件 version 无效（仅支持 1 或 2）：{raw_version!r}（{cfg_path}）")
+
+    custom_families: dict[str, list[str]] = _parse_custom_families_dict(
+        raw.get("custom_families"),
+        strict=True,
+        allow_builtin_extend=False,
+        source_label=f"{cfg_path.name}.custom_families",
+    )
+
     assistants: dict[str, dict[str, Any]] = {}
     aliases: dict[str, str] = {}
-    custom_families: dict[str, str] = {}
 
     for key, item in raw["assistants"].items():
         if not isinstance(item, dict):
             continue
-        aid = str(item.get("id") or key).strip()
-        uid = str(item.get("uid") or f"ai-{aid}").strip()
-        name = str(item.get("name") or aid).strip()
-        family_raw = str(item.get("family") or "").strip()
+        aid = _validate_clean_str_field(
+            item.get("id") if item.get("id") is not None else key,
+            f"助手配置 {key!r} 的 id",
+            required=True,
+            forbid_unknown=True,
+        )
+        assert aid is not None
+        uid = _validate_clean_str_field(
+            item.get("uid") if item.get("uid") is not None else f"ai-{aid}",
+            f"助手配置 {key!r} 的 uid",
+            required=True,
+            forbid_unknown=True,
+        )
+        assert uid is not None
+        name = _validate_clean_str_field(
+            item.get("name") if item.get("name") is not None else aid,
+            f"助手配置 {key!r} 的 name",
+            required=True,
+            forbid_unknown=True,
+        )
+        assert name is not None
+        family_raw_orig = item.get("family")
+        if not isinstance(family_raw_orig, str):
+            raise SystemExit(f"[ERROR] 助手配置 {key!r} 缺少有效的字符串 family 字段。")
+        if _has_unicode_cf(family_raw_orig):
+            raise SystemExit(
+                f"[ERROR] 助手配置 {key!r} 的 family 禁止包含零宽/不可见格式控制字符（Unicode Cf）：{family_raw_orig!r}"
+            )
+        family_raw = _nfkc_strip(family_raw_orig)
+        family_unwrapped = _unwrap_alias_token(family_raw)
         if not aid or not family_raw:
             raise SystemExit(f"[ERROR] 助手配置 {key!r} 缺少 id 或 family 字段。")
-        family = normalize_family_token(family_raw, extra_families={family_raw.lower(): family_raw})
-        if family == "UNKNOWN":
-            raise SystemExit(f"[ERROR] 助手配置 {key!r} 的 family 无效：{family_raw!r}")
-        custom_families[family.lower()] = family
+        if (
+            _is_reserved_unknown(family_raw)
+            or not family_unwrapped
+            or _is_reserved_unknown(family_unwrapped)
+        ):
+            raise SystemExit(f"[ERROR] 助手配置 {key!r} 的 family 无效：{family_raw_orig!r}")
+
+        # Support legacy v1 parenthetical labels like "OpenAI (GPT)" / "智谱 (GLM)" ONLY when unambiguous
+        paren_canon, paren_err = _resolve_v1_parenthetical_family(family_raw, custom_families)
+        if paren_err:
+            raise SystemExit(f"[ERROR] 助手配置 {key!r} 的 family 无效：{family_raw_orig!r}（{paren_err}）")
+        if paren_canon is not None:
+            family = paren_canon
+        else:
+            if _FAMILY_FORBIDDEN_CHARS_RE.search(family_raw):
+                raise SystemExit(f"[ERROR] 助手配置 {key!r} 的 family 无效：{family_raw_orig!r}")
+            all_fams = detect_all_families_in_text(family_raw, extra_families=custom_families)
+            if len(all_fams) > 1:
+                raise SystemExit(
+                    f"[ERROR] 助手配置 {key!r} 的 family {family_raw_orig!r} 同时命中多个冲突家族 {sorted(all_fams)}。"
+                )
+            if len(all_fams) == 1:
+                family = next(iter(all_fams))
+            else:
+                # v1 backward compatibility: accept a clean undeclared custom family name on an assistant entry
+                clean_k, k_err = _validate_custom_family_key(family_raw, allow_builtin_extend=True)
+                if clean_k is None:
+                    raise SystemExit(f"[ERROR] 助手配置 {key!r} 的 family 无效：{family_raw_orig!r}（{k_err}）")
+                family = clean_k
+                custom_families.setdefault(family, [family])
+
+        raw_pf = item.get("prompt_fallback")
+        pf: dict[str, Any] = dict(raw_pf) if isinstance(raw_pf, dict) else {}
+        pf_source_clean = _validate_clean_str_field(
+            pf.get("source"),
+            f"助手配置 {key!r} 的 prompt_fallback.source",
+            required=False,
+            forbid_unknown=True,
+        )
+        item_source_clean = _validate_clean_str_field(
+            item.get("source"),
+            f"助手配置 {key!r} 的 source",
+            required=False,
+            forbid_unknown=True,
+        )
+        primary_source = pf_source_clean or item_source_clean
+        if primary_source:
+            pf["source"] = primary_source
+
+        raw_fallbacks = item.get("fallbacks")
+        raw_sources = item.get("sources")
+        fallbacks: list[dict[str, Any]] = []
+        if raw_fallbacks is not None and not isinstance(raw_fallbacks, list):
+            raise SystemExit(
+                f"[ERROR] 助手配置 {key!r} 的 fallbacks 须为列表。"
+            )
+        if isinstance(raw_fallbacks, list) and len(raw_fallbacks) > 0:
+            for idx, fb_item in enumerate(raw_fallbacks):
+                if not isinstance(fb_item, dict):
+                    raise SystemExit(
+                        f"[ERROR] 助手配置 {key!r} 的 fallbacks[{idx}] 须为 JSON 对象。"
+                    )
+                fb_copy = dict(fb_item)
+                if fb_copy.get("source") is None or (isinstance(fb_copy.get("source"), str) and fb_copy["source"] == ""):
+                    fb_copy["source"] = f"fallback-{idx}"
+                fallbacks.append(fb_copy)
+        elif isinstance(raw_sources, list) and len(raw_sources) > 0:
+            source_dicts = [dict(s) for s in raw_sources if isinstance(s, dict)]
+            if source_dicts:
+                def _clean_source_entry_label(s_entry: dict[str, Any], idx_label: int) -> str | None:
+                    s_clean = _validate_clean_str_field(
+                        s_entry.get("source"),
+                        f"助手配置 {key!r} 的 sources[{idx_label}].source",
+                        required=False,
+                        forbid_unknown=True,
+                    )
+                    n_clean = _validate_clean_str_field(
+                        s_entry.get("name"),
+                        f"助手配置 {key!r} 的 sources[{idx_label}].name",
+                        required=False,
+                        forbid_unknown=True,
+                    )
+                    return s_clean or n_clean
+
+                if not pf.get("agent") and not pf.get("assistant"):
+                    first_src = source_dicts[0]
+                    pf.update(first_src)
+                    first_label = _clean_source_entry_label(first_src, 0)
+                    if first_label:
+                        primary_source = first_label
+                        pf["source"] = first_label
+                    for idx, fb_item in enumerate(source_dicts[1:]):
+                        fb_label = _clean_source_entry_label(fb_item, idx + 1)
+                        fb_item["source"] = fb_label or f"fallback-{idx}"
+                        fallbacks.append(fb_item)
+                else:
+                    for idx, fb_item in enumerate(source_dicts):
+                        fb_src = _clean_source_entry_label(fb_item, idx) or ""
+                        if (
+                            primary_source
+                            and fb_src.lower() == primary_source.lower()
+                            and fb_item.get("model") == pf.get("model")
+                            and fb_item.get("agent") == pf.get("agent")
+                        ):
+                            continue
+                        fb_item["source"] = fb_src or f"fallback-{len(fallbacks)}"
+                        fallbacks.append(fb_item)
+
+        # Fail-closed validation of delivery identifiers (agent/model/assistant) on load
+        pf_agent_clean = _validate_clean_str_field(
+            pf.get("agent"),
+            f"助手配置 {key!r} 的 prompt_fallback.agent",
+            required=False,
+            forbid_unknown=True,
+            forbid_internal_whitespace=True,
+        )
+        if pf.get("agent") is not None:
+            pf["agent"] = pf_agent_clean
+        pf_model_clean = _validate_clean_str_field(
+            pf.get("model"),
+            f"助手配置 {key!r} 的 prompt_fallback.model",
+            required=False,
+            forbid_unknown=True,
+            forbid_internal_whitespace=True,
+        )
+        if pf.get("model") is not None:
+            pf["model"] = pf_model_clean
+        pf_asst_clean = _validate_clean_str_field(
+            pf.get("assistant"),
+            f"助手配置 {key!r} 的 prompt_fallback.assistant",
+            required=False,
+            forbid_unknown=True,
+        )
+        if pf.get("assistant") is not None:
+            pf["assistant"] = pf_asst_clean
+
+        for fb_idx, fb_item in enumerate(fallbacks):
+            fb_agent_clean = _validate_clean_str_field(
+                fb_item.get("agent"),
+                f"助手配置 {key!r} 的 fallbacks[{fb_idx}].agent",
+                required=False,
+                forbid_unknown=True,
+                forbid_internal_whitespace=True,
+            )
+            if fb_item.get("agent") is not None:
+                fb_item["agent"] = fb_agent_clean
+            fb_model_clean = _validate_clean_str_field(
+                fb_item.get("model"),
+                f"助手配置 {key!r} 的 fallbacks[{fb_idx}].model",
+                required=False,
+                forbid_unknown=True,
+                forbid_internal_whitespace=True,
+            )
+            if fb_item.get("model") is not None:
+                fb_item["model"] = fb_model_clean
+            fb_asst_clean = _validate_clean_str_field(
+                fb_item.get("assistant"),
+                f"助手配置 {key!r} 的 fallbacks[{fb_idx}].assistant",
+                required=False,
+                forbid_unknown=True,
+            )
+            if fb_item.get("assistant") is not None:
+                fb_item["assistant"] = fb_asst_clean
 
         entry = {
             "id": aid,
             "uid": uid,
             "name": name,
             "family": family,
-            "prompt_fallback": item.get("prompt_fallback") if isinstance(item.get("prompt_fallback"), dict) else {},
+            "source": primary_source,
+            "prompt_fallback": pf,
+            "fallbacks": fallbacks,
         }
         assistants[aid.lower()] = entry
 
-        raw_aliases = list(item.get("aliases") or [])
-        raw_aliases.extend([key, aid, uid, name])
-        for al in raw_aliases:
-            cleaned = clean_alias(str(al))
+        cfg_aliases = item.get("aliases")
+        if cfg_aliases is not None:
+            if not isinstance(cfg_aliases, list):
+                raise SystemExit(f"[BLOCKED] 助手配置 {key!r} 的 aliases 须为字符串列表。")
+            for al in cfg_aliases:
+                if not isinstance(al, str):
+                    raise SystemExit(f"[BLOCKED] 助手配置 {key!r} 的 aliases 元素须为字符串：{al!r}")
+                if _has_unicode_cf(al):
+                    raise SystemExit(
+                        f"[BLOCKED] 助手配置 {key!r} 的 aliases 禁止包含零宽/不可见格式控制字符（Unicode Cf）：{al!r}"
+                    )
+                nfkc_al = _nfkc_strip(al)
+                stripped_al = _unwrap_alias_token(nfkc_al)
+                if not nfkc_al or not stripped_al or _is_reserved_unknown(nfkc_al) or _is_reserved_unknown(stripped_al):
+                    raise SystemExit(
+                        f"[BLOCKED] 助手配置 {key!r} 的 aliases 包含空值、纯空白或 UNKNOWN 保留词：{al!r}"
+                    )
+                aliases.setdefault(stripped_al.casefold(), aid.lower())
+
+        for auto_al in (key, aid, uid, name):
+            cleaned = clean_alias(str(auto_al))
             if cleaned:
                 aliases.setdefault(cleaned, aid.lower())
 
@@ -457,6 +1165,7 @@ def load_config(config_override: str | None = None) -> dict[str, Any]:
     prose_keywords = tuple(raw.get("prose_keywords") or DEFAULT_PROSE_KEYWORDS)
 
     return {
+        "version": raw_version,
         "config_path": str(cfg_path),
         "default_port": int(raw.get("default_port") or 4970),
         "default_room": str(raw.get("default_room") or "general"),
@@ -470,19 +1179,42 @@ def load_config(config_override: str | None = None) -> dict[str, Any]:
 
 
 def clean_alias(raw: str | None) -> str:
-    if not raw:
+    if not raw or not isinstance(raw, str):
         return ""
-    return raw.strip().lstrip("@").strip("`\"'“”()（）[]【】").lower()
+    if _has_unicode_cf(raw):
+        return ""
+    nfkc_raw = _nfkc_strip(raw)
+    if not nfkc_raw:
+        return ""
+    stripped = _unwrap_alias_token(nfkc_raw)
+    if not stripped or _is_reserved_unknown(nfkc_raw) or _is_reserved_unknown(stripped):
+        return ""
+    return stripped.casefold()
 
 
 def norm_reviewer(raw: str | None, cfg: dict[str, Any]) -> str | None:
-    cleaned = clean_alias(raw)
-    if not cleaned:
+    if raw is None:
         return None
-    return cfg["aliases"].get(cleaned)
+    if not isinstance(raw, str):
+        raise SystemExit(f"[BLOCKED] 复核助手标识须为字符串：{raw!r}")
+    if _has_unicode_cf(raw):
+        raise SystemExit(
+            f"[BLOCKED] 复核助手标识禁止包含零宽/不可见格式控制字符（Unicode Cf）：{raw!r}"
+        )
+    if raw == "":
+        return None
+    nfkc_raw = _nfkc_strip(raw)
+    if not nfkc_raw:
+        raise SystemExit(f"[BLOCKED] 复核助手标识不能为空白字符串：{raw!r}")
+    stripped = _unwrap_alias_token(nfkc_raw)
+    if not stripped or _is_reserved_unknown(nfkc_raw) or _is_reserved_unknown(stripped):
+        raise SystemExit(
+            f"[BLOCKED] 复核助手标识非法（空或 UNKNOWN 保留词）：{raw!r}"
+        )
+    return cfg["aliases"].get(stripped.casefold())
 
 
-def find_card(workspace: Path, card_id: str) -> Path:
+def find_card(workspace: Path, card_id: str, *, expand_unc: bool = False) -> Path:
     pattern = re.compile(rf"^{re.escape(card_id)}(?:[_\-\s\.]|$)", re.IGNORECASE)
     candidates: list[Path] = []
     search_dirs: list[Path] = [Path("文档") / "任务卡", Path("任务卡")]
@@ -491,7 +1223,7 @@ def find_card(workspace: Path, card_id: str) -> Path:
     hc_path = workspace / "handoff_config.json"
     if hc_path.is_file():
         try:
-            hc = json.loads(hc_path.read_text(encoding="utf-8"))
+            hc = json.loads(hc_path.read_bytes().decode("utf-8-sig"))
             if isinstance(hc, dict):
                 if hc.get("cards_dir"):
                     search_dirs.insert(0, Path(str(hc["cards_dir"])))
@@ -500,15 +1232,15 @@ def find_card(workspace: Path, card_id: str) -> Path:
         except Exception:
             pass
 
-    seen: set[Path] = set()
+    seen: set[str] = set()
     for rel in search_dirs:
         d = workspace / rel
         if d.is_dir():
             for f in sorted(d.glob("*.md")):
-                rf = f.resolve()
+                rf = norm_canonical_path(f)
                 if rf not in seen and pattern.match(f.stem):
                     seen.add(rf)
-                    candidates.append(f)
+                    candidates.append(display_path(f, expand_unc=expand_unc))
     if not candidates:
         raise SystemExit(f"[ERROR] 未在 {workspace} 下找到卡号 {card_id} 对应的任务卡。")
     if len(candidates) > 1:
@@ -528,48 +1260,229 @@ def resolve_check_handoff(ws: Path) -> tuple[Path | None, str]:
     return None, "missing"
 
 
+def detect_all_families_in_text(
+    text: str,
+    extra_families: dict[str, Any] | None = None,
+) -> set[str]:
+    """Non-short-circuit scan for ALL matching built-in 14 + custom families in a string."""
+    norm = _nfkc_strip(text)
+    if not norm:
+        return set()
+    found: set[str] = _match_all_builtin_families(norm)
+    cf_map = _coerce_custom_families(extra_families)
+    if cf_map:
+        entries: list[tuple[str, int, str]] = []
+        for canon, aliases in cf_map.items():
+            entries.append((canon, 0, canon))
+            for a in aliases:
+                entries.append((a, 1, canon))
+        norm_cf = norm.casefold()
+        scan_text = norm
+        for tok, _, canon in sorted(entries, key=lambda e: (-len(e[0]), e[1])):
+            tok_norm = _nfkc_strip(tok)
+            if not tok_norm:
+                continue
+            if norm_cf == tok_norm.casefold():
+                found.add(canon)
+                continue
+            pat_c = re.compile(_custom_token_pattern(tok_norm), re.I)
+            if pat_c.search(scan_text):
+                found.add(canon)
+                scan_text = pat_c.sub(" ", scan_text)
+    return found
+
+
+def _is_exact_family_token(
+    token: str,
+    extra_families: dict[str, Any] | None = None,
+) -> bool:
+    norm = _nfkc_strip(token)
+    if not norm:
+        return False
+    _, is_exact = _match_builtin_family(norm)
+    if is_exact:
+        return True
+    cf_map = _coerce_custom_families(extra_families)
+    norm_cf = norm.casefold()
+    for canon, aliases in cf_map.items():
+        if norm_cf == _nfkc_strip(canon).casefold():
+            return True
+        for a in aliases:
+            if norm_cf == _nfkc_strip(a).casefold():
+                return True
+    return False
+
+
+def _resolve_v1_parenthetical_family(
+    raw: str,
+    extra_families: dict[str, Any] | None = None,
+) -> tuple[str | None, str]:
+    """Compat for v1 parenthetical family labels like 'OpenAI (GPT)' / '智谱 (GLM)'.
+
+    Returns (canonical_family, error_msg). If input is not parenthetical, returns (None, '').
+    Rejects whenever outer or inner is empty/UNKNOWN/forbidden/unresolvable or they disagree.
+    """
+    norm = _nfkc_strip(raw)
+    if "(" not in norm and ")" not in norm:
+        return None, ""
+    m = _V1_PAREN_FAMILY_RE.match(norm)
+    if not m:
+        return None, "括号格式非法或存在嵌套/多余括号"
+    outer = m.group(1).strip()
+    inner = m.group(2).strip()
+    if _is_reserved_unknown(outer) or _is_reserved_unknown(inner):
+        return None, "括号内外均不允许为空或 UNKNOWN 保留词"
+    if _FAMILY_FORBIDDEN_CHARS_RE.search(outer) or _FAMILY_FORBIDDEN_CHARS_RE.search(inner):
+        return None, "括号内外均不允许包含非法分隔符或嵌套括号"
+    outer_fams = detect_all_families_in_text(outer, extra_families=extra_families)
+    inner_fams = detect_all_families_in_text(inner, extra_families=extra_families)
+    if len(outer_fams) != 1 or len(inner_fams) != 1:
+        return None, f"括号内外无法唯一归属单一已知家族（outer={sorted(outer_fams)}, inner={sorted(inner_fams)}）"
+    outer_fam = next(iter(outer_fams))
+    inner_fam = next(iter(inner_fams))
+    if outer_fam.casefold() != inner_fam.casefold():
+        return None, f"括号内外归属冲突（{outer_fam} != {inner_fam}）"
+    return outer_fam, ""
+
+
+def inspect_model_families(
+    model_name: str,
+    extra_families: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Separate gateway/source prefix from leaf model segment and scan all matching families fail-closed."""
+    norm = _nfkc_strip(model_name)
+    unwrapped_norm = _unwrap_alias_token(norm)
+    if _is_reserved_unknown(norm) or not unwrapped_norm or _is_reserved_unknown(unwrapped_norm):
+        return {
+            "valid_model_str": False,
+            "reason": "empty_or_reserved_unknown",
+            "all_families": set(),
+            "prefix_families": set(),
+            "leaf_families": set(),
+            "derived_family": None,
+            "ambiguous": False,
+        }
+
+    segments = [seg.strip() for seg in norm.split("/") if seg.strip()]
+    if not segments:
+        return {
+            "valid_model_str": False,
+            "reason": "empty_segments",
+            "all_families": set(),
+            "prefix_families": set(),
+            "leaf_families": set(),
+            "derived_family": None,
+            "ambiguous": False,
+        }
+
+    leaf = segments[-1]
+    prefixes = segments[:-1]
+    colon_leaf = leaf.rsplit(":", 1)[-1].strip() if ":" in leaf else leaf
+    unwrapped_leaf = _unwrap_alias_token(leaf)
+    unwrapped_colon_leaf = _unwrap_alias_token(colon_leaf)
+    if (
+        _is_reserved_unknown(leaf)
+        or _is_reserved_unknown(colon_leaf)
+        or not unwrapped_leaf
+        or _is_reserved_unknown(unwrapped_leaf)
+        or not unwrapped_colon_leaf
+        or _is_reserved_unknown(unwrapped_colon_leaf)
+    ):
+        return {
+            "valid_model_str": False,
+            "reason": "leaf_reserved_unknown",
+            "all_families": set(),
+            "prefix_families": set(),
+            "leaf_families": set(),
+            "derived_family": None,
+            "ambiguous": False,
+        }
+
+    full_fams = detect_all_families_in_text(norm, extra_families=extra_families)
+    leaf_fams = detect_all_families_in_text(leaf, extra_families=extra_families)
+    prefix_fams: set[str] = set()
+    for p_seg in prefixes:
+        prefix_fams |= detect_all_families_in_text(p_seg, extra_families=extra_families)
+    all_fams = full_fams | leaf_fams | prefix_fams
+
+    if len(all_fams) > 1:
+        return {
+            "valid_model_str": True,
+            "reason": "multi_family_conflict",
+            "all_families": all_fams,
+            "prefix_families": prefix_fams,
+            "leaf_families": leaf_fams,
+            "derived_family": None,
+            "ambiguous": True,
+        }
+
+    derived: str | None = None
+    if len(leaf_fams) == 1:
+        derived = next(iter(leaf_fams))
+    elif len(all_fams) == 1:
+        if not prefixes:
+            derived = next(iter(all_fams))
+        elif any(_is_exact_family_token(p_seg, extra_families) for p_seg in prefixes):
+            derived = next(iter(all_fams))
+        else:
+            # Gateway/source prefix matched a family token, but leaf model segment is unidentifiable
+            derived = None
+
+    return {
+        "valid_model_str": True,
+        "reason": "ok" if derived is not None else "unidentifiable_model",
+        "all_families": all_fams,
+        "prefix_families": prefix_fams,
+        "leaf_families": leaf_fams,
+        "derived_family": derived,
+        "ambiguous": False,
+    }
+
+
 def normalize_family_token(
     token: str,
-    extra_families: dict[str, str] | None = None,
+    extra_families: dict[str, Any] | None = None,
 ) -> str:
-    cleaned = token.strip().strip("`\"'“”()（）[]【】").strip()
+    cleaned = _nfkc_strip(token).strip(_FAMILY_STRIP_CHARS).strip()
     if not cleaned:
         return "UNKNOWN"
-    low = cleaned.lower()
-    if low in UNKNOWN_TOKENS:
+    low = cleaned.casefold()
+    if low in UNKNOWN_TOKENS or _FAMILY_PLACEHOLDER_RE.search(cleaned):
         return "UNKNOWN"
-    for fam, keys in FAMILY_RULES:
-        if any(k in low for k in keys):
-            return fam
-    if extra_families and low in extra_families:
-        return extra_families[low]
+
+    matched = detect_all_families_in_text(cleaned, extra_families=extra_families)
+    if len(matched) == 1:
+        return next(iter(matched))
     return "UNKNOWN"
 
 
 def model_to_family(
     model_name: str,
-    extra_families: dict[str, str] | None = None,
+    extra_families: dict[str, Any] | None = None,
 ) -> str:
-    if not model_name or not model_name.strip():
+    if not model_name or not _nfkc_strip(model_name):
         return "UNKNOWN"
-    return normalize_family_token(model_name, extra_families=extra_families)
+    info = inspect_model_families(model_name, extra_families=extra_families)
+    if not info["valid_model_str"] or info["ambiguous"] or info["derived_family"] is None:
+        return "UNKNOWN"
+    return str(info["derived_family"])
 
 
 def _split_family_expr(expr: str) -> list[str]:
-    parts = re.split(r"[+＋、,，/;&|]+", expr)
+    parts = re.split(r"[+＋、,，/;&|｜]+", expr)
     return [p.strip() for p in parts if p.strip()]
 
 
 def detect_families(
     executor_line: str,
-    extra_families: dict[str, str] | None = None,
+    extra_families: dict[str, Any] | None = None,
 ) -> set[str]:
     """Extract ALL model families from the executor handoff line without short-circuiting."""
     if not executor_line or not executor_line.strip():
         return set()
 
     # 1. Explicit `家族：【...】` or `家族：[...]`
-    m_br = re.search(r"家族[：:\s]*[【\[]([^】\]]*)[】\]]", executor_line)
+    m_br = re.search(r"(?:模型)?家族[：:\s]*[【\[]([^】\]]*)[】\]]", executor_line)
     if m_br:
         inner = m_br.group(1).strip()
         if not inner:
@@ -577,14 +1490,14 @@ def detect_families(
         tokens = _split_family_expr(inner)
         return {normalize_family_token(tok, extra_families) for tok in tokens} if tokens else set()
 
-    # 2. Explicit `家族：...` or `家族 ...` without brackets (allow `/` inside multi-family exprs,
-    #    stopping only at field separators or `/ <field>:` / `/ YYYY-MM-DD`)
-    m_plain = re.search(
-        r"家族[：:\s]+((?:(?!/\s*(?:[\u4e00-\u9fffA-Za-z_]+\s*[：:]|\d{4}-\d{2}-\d{2}))[^｜|；;\r\n）\)])+)",
-        executor_line,
-    )
+    # 2. Explicit `家族：...` or `家族 ...` without brackets.
+    #    Allow `/` inside multi-family expressions (e.g. `家族：Google/Anthropic`), while stopping
+    #    at pipe/semicolon/closing-paren OR `/ <metadata keyword> [value]` (even without colon!)
+    #    OR `/ YYYY-MM-DD` OR `<space> <metadata keyword>[: ]`.
+    m_plain = re.search(r"(?:模型)?家族[：:\s]+(.+)$", executor_line)
     if m_plain:
-        inner = m_plain.group(1).strip()
+        rest = m_plain.group(1)
+        inner = _UNBRACKETED_FAMILY_STOP_RE.split(rest, maxsplit=1)[0].strip()
         if not inner:
             return set()
         tokens = _split_family_expr(inner)
@@ -607,31 +1520,40 @@ def detect_families(
     if bracket_fams:
         return bracket_fams
 
-    # 4. Fallback: non-short-circuit scan of entire executor line
-    low = executor_line.lower()
+    # 4. Fallback: non-short-circuit scan of entire executor line (token-bounded, longest-first for custom)
     found: set[str] = set()
-    for fam, keys in FAMILY_RULES:
-        if any(k in low for k in keys):
+    for fam, pat in FAMILY_ALIAS_PATTERNS:
+        if pat.search(executor_line):
             found.add(fam)
-    if extra_families:
-        for k, fam in extra_families.items():
-            if k and k in low:
-                found.add(fam)
-    if re.search(r"\bunknown\b|未知|待填", low):
+    cf_map = _coerce_custom_families(extra_families)
+    if cf_map:
+        entries: list[tuple[str, int, str]] = []
+        for canon, aliases in cf_map.items():
+            entries.append((canon, 0, canon))
+            for a in aliases:
+                entries.append((a, 1, canon))
+        scan_text = executor_line
+        for tok, _, canon in sorted(entries, key=lambda e: (-len(e[0]), e[1])):
+            pat_c = re.compile(_custom_token_pattern(tok), re.I)
+            if pat_c.search(scan_text):
+                found.add(canon)
+                scan_text = pat_c.sub(" ", scan_text)
+    if re.search(r"\bunknown\b|未知|待填", executor_line, re.I):
         found.add("UNKNOWN")
     return found
 
 
 def extract_snapshot_ref(executor_line: str) -> str | None:
     m = re.search(
-        r"(?:Swarm快照|成员快照|模型快照|swarm_snapshot|member_snapshot|snapshot)"
+        r"(?:Swarm\s*快照|成员快照|子代理快照|模型快照|swarm_snapshot|member_snapshot|snapshot)"
         r"[：:\s]*[`\"'「【\[]?([^｜|；;）\)\r\n`\"'」】\]]+)[`\"'」】\]]?",
         executor_line,
         flags=re.IGNORECASE,
     )
     if not m:
         return None
-    val = m.group(1).strip().strip("`\"'“”()（）[]【】")
+    val = re.split(r"[ \t]+/[ \t]+", m.group(1), maxsplit=1)[0]
+    val = val.strip().strip("`\"'“”()（）[]【】")
     return val if val else None
 
 
@@ -655,7 +1577,7 @@ def verify_snapshot_evidence(
     card_path: Path,
     executor_line: str,
     declared_fams: set[str],
-    extra_families: dict[str, str] | None = None,
+    extra_families: dict[str, Any] | None = None,
 ) -> tuple[set[str], dict[str, Any]]:
     """Verify member/swarm snapshot if registered or required by `/swarm`.
 
@@ -765,78 +1687,371 @@ def verify_snapshot_evidence(
     }
 
 
-def _lex_markdown_lines(text: str, *, keep_fences: bool) -> list[str]:
-    """Finite-state lexer stripping HTML comments, type-1 raw HTML blocks, and optionally fenced code blocks (1:1 lines).
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)|^ {0,3}#{2,3}进度回写")
+_THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+_LINK_REF_DEF_RE = re.compile(r'^ {0,3}\[[^\]\n]+\]:[ \t]*(?:<[^>\n]*>|[^\s<>]+)(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\)))?[ \t]*$')
+_LINK_REF_TITLE_ONLY_RE = re.compile(r'^ {0,3}(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\))[ \t]*$')
+_HTML1_OPEN_RE = re.compile(r"^ {0,3}<(script|style|pre|textarea)(?:[ \t>]|$)", flags=re.IGNORECASE)
+_HTML3_OPEN_RE = re.compile(r"^ {0,3}<\?")
+_HTML4_OPEN_RE = re.compile(r"^ {0,3}<![A-Za-z]")
+_HTML5_OPEN_RE = re.compile(r"^ {0,3}<!\[CDATA\[")
+_EMPTY_LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+(?:[-+*]|\d{1,9}[.)]))*[ \t]*$")
+_NON_EMPTY_LIST_INTERRUPT_RE = re.compile(r"^ {0,3}(?:[-+*]|1[.)])[ \t]+")
+_PROGRESS_HEADING_TITLE_RE = re.compile(r"^进度回写(?:\b|\s|$|[（(：:—–\-\[【])")
 
-    Handles:
-      - CommonMark fenced code blocks (backtick 3+ / tilde 3+, max 3 leading spaces `^ {0,3}` for open/close):
-        `<!--`, `-->`, and `<script>` inside fences are plain code text and NEVER toggle comment/HTML block state.
-      - CommonMark type-1 raw HTML blocks (`<script>`, `<style>`, `<pre>`, `<textarea>`, max 3 leading spaces)
-        through matching closing tag `</tag>` or EOF.
-      - Single-line, multi-line, cross-section, and unclosed (to-EOF) `<!-- ... -->` HTML comments outside fences.
-      - Inline backtick code spans (e.g. `` `<!--` ``) respecting odd-backslash escapes (`\\`` is literal, not a code span).
-      - Always returns the exact same number of lines as `text.splitlines()` to preserve line alignment.
+
+class _MarkdownCommentFenceAmbiguityError(ValueError):
+    """Raised when an open multi-line HTML comment contains a Markdown code fence delimiter."""
+
+
+def _has_4_col_indent(line: str) -> bool:
+    """Return True if a non-blank line has >= 4 columns of leading indentation (CommonMark 4-column tab stop)."""
+    col = 0
+    for ch in line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            return col >= 4
+    return False
+
+
+def _parse_bq_prefix(line: str, max_depth: int | None = None) -> tuple[int, str]:
+    """Strip up to `max_depth` CommonMark blockquote markers (`^ {0,3}>[ \\t]?`) with 4-col tab stops.
+
+    Returns `(depth, inner)` where leading spaces/tabs of `inner` are materialized into exact spaces
+    relative to the inner container's column 0 so `^ {0,3}` and `_has_4_col_indent` stay CommonMark-exact.
+    """
+    n = len(line)
+    pos = 0
+    col = 0
+    pending_spaces = 0
+    depth = 0
+    while max_depth is None or depth < max_depth:
+        indent = pending_spaces
+        scan_pos = pos
+        scan_col = col + pending_spaces
+        while indent < 4 and scan_pos < n and line[scan_pos] in (" ", "\t"):
+            w = 1 if line[scan_pos] == " " else (4 - (scan_col % 4))
+            if indent + w >= 4:
+                indent += w
+                break
+            indent += w
+            scan_col += w
+            scan_pos += 1
+        if indent <= 3 and scan_pos < n and line[scan_pos] == ">":
+            depth += 1
+            pos = scan_pos + 1
+            col = scan_col + 1
+            pending_spaces = 0
+            if pos < n and line[pos] == " ":
+                pos += 1
+                col += 1
+            elif pos < n and line[pos] == "\t":
+                tab_w = 4 - (col % 4)
+                pos += 1
+                col += 1
+                pending_spaces = tab_w - 1
+        else:
+            break
+
+    lead_spaces = pending_spaces
+    cur_col = col + pending_spaces
+    k = pos
+    while k < n and line[k] in (" ", "\t"):
+        if line[k] == " ":
+            lead_spaces += 1
+            cur_col += 1
+        else:
+            w = 4 - (cur_col % 4)
+            lead_spaces += w
+            cur_col += w
+        k += 1
+    return depth, (" " * lead_spaces) + line[k:]
+
+
+def _has_closing_backticks_in_paragraph(
+    lines: list[str],
+    start_idx: int,
+    tick_len: int,
+    para_depth: int,
+) -> bool:
+    """Look ahead within the same paragraph (including blockquote lazy continuations) for exact `tick_len` backticks."""
+    for nxt_line in lines[start_idx + 1 :]:
+        nxt_depth, nxt_inner = _parse_bq_prefix(nxt_line)
+        if nxt_inner.strip() == "":
+            return False
+        if nxt_depth > para_depth:
+            return False
+        if nxt_depth == para_depth and _SETEXT_UNDERLINE_RE.match(nxt_inner):
+            return False
+        if _ATX_HEADING_RE.match(nxt_inner) or _THEMATIC_BREAK_RE.match(nxt_inner):
+            return False
+        m_fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", nxt_inner)
+        if m_fence:
+            f_tok = m_fence.group(1)
+            f_rest = m_fence.group(2)
+            if not (f_tok[0] == "`" and "`" in f_rest):
+                return False
+        if (
+            _HTML1_OPEN_RE.match(nxt_inner)
+            or _HTML3_OPEN_RE.match(nxt_inner)
+            or _HTML4_OPEN_RE.match(nxt_inner)
+            or _HTML5_OPEN_RE.match(nxt_inner)
+            or re.match(r"^ {0,3}<!--", nxt_inner)
+        ):
+            return False
+        if _NON_EMPTY_LIST_INTERRUPT_RE.match(nxt_inner):
+            return False
+        s_pos = 0
+        m_len = len(nxt_inner)
+        while s_pos < m_len:
+            idx = nxt_inner.find("`", s_pos)
+            if idx == -1:
+                break
+            c_end = idx
+            while c_end < m_len and nxt_inner[c_end] == "`":
+                c_end += 1
+            if c_end - idx == tick_len:
+                return True
+            s_pos = c_end
+    return False
+
+
+def _lex_markdown_lines(
+    text: str,
+    *,
+    keep_fences: bool = False,
+    fail_on_comment_fence_ambiguity: bool = False,
+) -> list[str]:
+    """Finite-state controlled CommonMark-subset lexer (1:1 line alignment, shared across 3 scripts).
+
+    Supports:
+      - Nested blockquotes (`>`, `>>`, `> >`, CommonMark 4-column tab stops) and blockquote lazy
+        paragraph continuation lines (`> foo` / `bar` / `> ===` or `> ---`).
+      - Multi-line backtick inline code spans within paragraphs (including blockquote lazy continuations).
+      - Empty list items (top-level or inside nested blockquotes) resetting paragraph state cleanly.
+      - Fenced code blocks (backtick 3+ / tilde 3+, max 3 leading spaces, top-level or inside
+        blockquotes, auto-closed when enclosing blockquote ends, full block-state reset on close).
+      - 4-space / 4-column-tab indented code blocks (top-level or inside blockquotes like `>     <!--`,
+        starting after blank lines, ATX/Setext headings, thematic breaks, empty list items, link
+        reference definitions, closed fences, closed Type-1/2/3/4/5 HTML blocks, or new deeper
+        blockquote entry; never interrupting an open paragraph at the same or deeper level).
+      - Raw HTML blocks: Type-1 (`<script>`/`<style>`/`<pre>`/`<textarea>`), Type-2 (`<!--`),
+        Type-3 (`<?...?>`), Type-4 (`<![A-Za-z]...>`), Type-5 (`<![CDATA[...]]>`), top-level or
+        inside blockquotes.
+      - Single-line, multi-line, cross-section, and unclosed HTML comments outside code blocks,
+        inline backtick code spans, and odd-backslash escapes (`\\`` / `\\<!--`), with optional
+        fail-closed rejection when an open multi-line HTML comment crosses a code fence delimiter.
+      - Always returns the exact same number of lines as `text.splitlines()`.
     """
     lines = text.splitlines()
     out: list[str] = []
-    in_fence = False
+    leaf_kind: str | None = None
+    leaf_depth = 0
     fence_char = ""
     fence_len = 0
+    html_tag: str | None = None
+    html_close_seq: str | None = None
     in_comment = False
-    in_html_block_tag: str | None = None
+    comment_depth: int | None = None
+    in_code_span_ticks = 0
+    prev_link_ref_depth: int | None = None
 
-    for line in lines:
-        if in_fence:
-            m_close = re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
-            if m_close:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-            out.append(line if keep_fences else "")
-            continue
+    for line_idx, line in enumerate(lines):
+        if leaf_kind == "fence":
+            m_depth, rest = _parse_bq_prefix(line, max_depth=leaf_depth)
+            if m_depth == leaf_depth:
+                if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", rest):
+                    leaf_kind = None
+                    leaf_depth = 0
+                    fence_char = ""
+                    fence_len = 0
+                    prev_link_ref_depth = None
+                out.append(line if keep_fences else "")
+                continue
+            leaf_kind = None
+            leaf_depth = 0
+            fence_char = ""
+            fence_len = 0
+            prev_link_ref_depth = None
 
-        if in_html_block_tag is not None:
-            if re.search(rf"</{in_html_block_tag}[ \t]*>", line, flags=re.IGNORECASE):
-                in_html_block_tag = None
-            out.append("")
-            continue
+        if leaf_kind == "html1":
+            m_depth, rest = _parse_bq_prefix(line, max_depth=leaf_depth)
+            if m_depth == leaf_depth:
+                if re.search(rf"</{html_tag}[ \t]*>", rest, flags=re.IGNORECASE):
+                    leaf_kind = None
+                    leaf_depth = 0
+                    html_tag = None
+                    prev_link_ref_depth = None
+                out.append("")
+                continue
+            leaf_kind = None
+            leaf_depth = 0
+            html_tag = None
+            prev_link_ref_depth = None
 
-        if not in_comment:
-            m_open = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if leaf_kind == "html_seq":
+            m_depth, rest = _parse_bq_prefix(line, max_depth=leaf_depth)
+            if m_depth == leaf_depth:
+                if html_close_seq is not None and html_close_seq in rest:
+                    leaf_kind = None
+                    leaf_depth = 0
+                    html_close_seq = None
+                    prev_link_ref_depth = None
+                out.append("")
+                continue
+            leaf_kind = None
+            leaf_depth = 0
+            html_close_seq = None
+            prev_link_ref_depth = None
+
+        if in_comment and comment_depth is not None:
+            m_depth, _rest = _parse_bq_prefix(line, max_depth=comment_depth)
+            if m_depth < comment_depth:
+                in_comment = False
+                comment_depth = None
+                leaf_kind = None
+                leaf_depth = 0
+                prev_link_ref_depth = None
+
+        if not in_comment and in_code_span_ticks == 0 and leaf_kind == "indented_code":
+            m_depth, rest = _parse_bq_prefix(line, max_depth=leaf_depth)
+            if m_depth == leaf_depth and (rest.strip() == "" or _has_4_col_indent(rest)):
+                prev_link_ref_depth = None
+                out.append(line if keep_fences else "")
+                continue
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+
+        line_depth, inner = _parse_bq_prefix(line)
+
+        if not in_comment and in_code_span_ticks == 0:
+            if inner.strip() == "":
+                leaf_kind = None
+                leaf_depth = 0
+                prev_link_ref_depth = None
+                out.append(line if line_depth > 0 else "")
+                continue
+
+            if leaf_kind == "paragraph" and line_depth == leaf_depth and _SETEXT_UNDERLINE_RE.match(inner):
+                leaf_kind = None
+                leaf_depth = 0
+                prev_link_ref_depth = None
+                out.append(line)
+                continue
+
+            if (leaf_kind != "paragraph" or line_depth > leaf_depth) and _has_4_col_indent(inner):
+                leaf_kind = "indented_code"
+                leaf_depth = line_depth
+                prev_link_ref_depth = None
+                out.append(line if keep_fences else "")
+                continue
+
+            m_open = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", inner)
             if m_open:
                 f_tok = m_open.group(1)
                 f_rest = m_open.group(2)
-                # CommonMark: backtick fence info string cannot contain backticks (prevents ```inline``` false open)
                 if not (f_tok[0] == "`" and "`" in f_rest):
-                    in_fence = True
+                    leaf_kind = "fence"
+                    leaf_depth = line_depth
                     fence_char = f_tok[0]
                     fence_len = len(f_tok)
+                    prev_link_ref_depth = None
                     out.append(line if keep_fences else "")
                     continue
 
-            m_html1 = re.match(r"^ {0,3}<(script|style|pre|textarea)(?:[ \t>]|$)", line, flags=re.IGNORECASE)
+            m_html1 = _HTML1_OPEN_RE.match(inner)
             if m_html1:
                 tag = m_html1.group(1).lower()
-                if not re.search(rf"</{tag}[ \t]*>", line[m_html1.end():], flags=re.IGNORECASE):
-                    in_html_block_tag = tag
+                prev_link_ref_depth = None
+                if not re.search(rf"</{tag}[ \t]*>", inner[m_html1.end():], flags=re.IGNORECASE):
+                    leaf_kind = "html1"
+                    leaf_depth = line_depth
+                    html_tag = tag
+                else:
+                    leaf_kind = None
+                    leaf_depth = 0
+                    html_tag = None
                 out.append("")
                 continue
 
+            m_html_seq = None
+            close_seq = ""
+            for rx, cseq in (
+                (_HTML3_OPEN_RE, "?>"),
+                (_HTML4_OPEN_RE, ">"),
+                (_HTML5_OPEN_RE, "]]>"),
+            ):
+                m_try = rx.match(inner)
+                if m_try:
+                    m_html_seq = m_try
+                    close_seq = cseq
+                    break
+            if m_html_seq is not None:
+                prev_link_ref_depth = None
+                if close_seq not in inner[m_html_seq.end():]:
+                    leaf_kind = "html_seq"
+                    leaf_depth = line_depth
+                    html_close_seq = close_seq
+                else:
+                    leaf_kind = None
+                    leaf_depth = 0
+                    html_close_seq = None
+                out.append("")
+                continue
+
+        was_in_comment = in_comment
+        started_block_comment = (
+            (not was_in_comment)
+            and (in_code_span_ticks == 0)
+            and bool(re.match(r"^ {0,3}<!--", inner))
+        )
         buf: list[str] = []
         n = len(line)
         pos = 0
         while pos < n:
             if in_comment:
                 close_idx = line.find("-->", pos)
+                seg = line[pos:] if close_idx == -1 else line[pos:close_idx]
+                if fail_on_comment_fence_ambiguity and ("```" in seg or "~~~" in seg):
+                    raise _MarkdownCommentFenceAmbiguityError(
+                        f"line {line_idx + 1} contains code fence delimiter inside multi-line HTML comment"
+                    )
                 if close_idx == -1:
                     break
                 in_comment = False
                 pos = close_idx + 3
                 continue
 
+            if in_code_span_ticks > 0:
+                search_pos = pos
+                close_start = -1
+                while search_pos < n:
+                    idx = line.find("`", search_pos)
+                    if idx == -1:
+                        break
+                    c_end = idx
+                    while c_end < n and line[c_end] == "`":
+                        c_end += 1
+                    if c_end - idx == in_code_span_ticks:
+                        close_start = idx
+                        break
+                    search_pos = c_end
+                if close_start != -1:
+                    buf.append(line[pos : close_start + in_code_span_ticks])
+                    pos = close_start + in_code_span_ticks
+                    in_code_span_ticks = 0
+                else:
+                    buf.append(line[pos:])
+                    pos = n
+                continue
+
             ch = line[pos]
             if ch == "`":
-                # CommonMark: odd count of preceding backslashes escapes the opening backtick
                 bs = 0
                 k = pos - 1
                 while k >= 0 and line[k] == "\\":
@@ -870,9 +2085,27 @@ def _lex_markdown_lines(text: str, *, keep_fences: bool) -> list[str]:
                 else:
                     buf.append(line[pos:run_end])
                     pos = run_end
+                    if not (_ATX_HEADING_RE.match(inner) or _THEMATIC_BREAK_RE.match(inner)):
+                        para_depth = (
+                            leaf_depth
+                            if (leaf_kind == "paragraph" and line_depth < leaf_depth)
+                            else line_depth
+                        )
+                        if _has_closing_backticks_in_paragraph(lines, line_idx, tick_len, para_depth):
+                            in_code_span_ticks = tick_len
                 continue
 
             if line.startswith("<!--", pos):
+                bs = 0
+                k = pos - 1
+                while k >= 0 and line[k] == "\\":
+                    bs += 1
+                    k -= 1
+                if bs % 2 == 1:
+                    buf.append(ch)
+                    pos += 1
+                    continue
+
                 after = pos + 4
                 if line.startswith(">", after):
                     pos = after + 1
@@ -884,6 +2117,10 @@ def _lex_markdown_lines(text: str, *, keep_fences: bool) -> list[str]:
                 if close_idx != -1:
                     pos = close_idx + 3
                 else:
+                    if fail_on_comment_fence_ambiguity and ("```" in line[after:] or "~~~" in line[after:]):
+                        raise _MarkdownCommentFenceAmbiguityError(
+                            f"line {line_idx + 1} contains code fence delimiter inside unclosed HTML comment"
+                        )
                     in_comment = True
                     break
                 continue
@@ -891,9 +2128,179 @@ def _lex_markdown_lines(text: str, *, keep_fences: bool) -> list[str]:
             buf.append(ch)
             pos += 1
 
-        out.append("".join(buf))
+        if in_comment:
+            if not was_in_comment:
+                comment_depth = line_depth if started_block_comment else None
+        else:
+            comment_depth = None
+
+        visible_line = "".join(buf)
+        out.append(visible_line)
+        vis_depth, vis_inner = _parse_bq_prefix(visible_line)
+
+        if in_comment:
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+        elif started_block_comment:
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+        elif in_code_span_ticks > 0:
+            if not (leaf_kind == "paragraph" and vis_depth < leaf_depth):
+                leaf_kind = "paragraph"
+                leaf_depth = vis_depth
+            prev_link_ref_depth = None
+        elif vis_inner.strip() == "":
+            if was_in_comment or not (leaf_kind == "paragraph" and vis_depth <= leaf_depth):
+                leaf_kind = None
+                leaf_depth = 0
+            prev_link_ref_depth = None
+        elif _ATX_HEADING_RE.match(vis_inner) or _THEMATIC_BREAK_RE.match(vis_inner):
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+        elif (leaf_kind != "paragraph" or vis_depth > leaf_depth) and _EMPTY_LIST_ITEM_RE.match(vis_inner):
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+        elif (leaf_kind != "paragraph" or vis_depth > leaf_depth) and _LINK_REF_DEF_RE.match(vis_inner):
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = (
+                None
+                if re.search(r'[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\))[ \t]*$', vis_inner)
+                else vis_depth
+            )
+        elif (
+            prev_link_ref_depth is not None
+            and vis_depth == prev_link_ref_depth
+            and _LINK_REF_TITLE_ONLY_RE.match(vis_inner)
+        ):
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+        else:
+            if not (leaf_kind == "paragraph" and vis_depth < leaf_depth):
+                leaf_kind = "paragraph"
+                leaf_depth = vis_depth
+            prev_link_ref_depth = None
 
     return out
+
+
+def _normalize_heading_title(raw_title: str) -> str:
+    """Strip Markdown inline emphasis/code delimiters (*, _, `) around heading text."""
+    text = raw_title.strip(" \t")
+    for _ in range(4):
+        unwrapped = re.sub(r"([*_`]+)(.+?)\1", r"\2", text)
+        if unwrapped == text:
+            break
+        text = unwrapped
+    return text.strip(" \t*_`")
+
+
+def _parse_atx_heading(line: str) -> tuple[int, str] | None:
+    """Parse a visible ATX heading (0-3 leading spaces, levels 1..6, plus legacy no-space ##/###进度回写)."""
+    m = re.match(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$", line)
+    if m:
+        level = len(m.group(1))
+        raw_title = (m.group(2) or "").strip(" \t")
+        raw_title = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", raw_title).strip(" \t")
+        return level, _normalize_heading_title(raw_title)
+    m_ns = re.match(r"^ {0,3}(#{2,3})([*_`]*进度回写.*)$", line)
+    if m_ns:
+        level = len(m_ns.group(1))
+        raw_title = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", m_ns.group(2).strip(" \t")).strip(" \t")
+        return level, _normalize_heading_title(raw_title)
+    return None
+
+
+def _is_progress_heading_title(title: str) -> bool:
+    """Return True iff normalized heading title names a `进度回写` section."""
+    return bool(_PROGRESS_HEADING_TITLE_RE.match(title))
+
+
+def _scan_visible_headings(visible_lines: list[str]) -> list[tuple[int, int, int, str]]:
+    """Return all visible ATX & Setext headings as `(start_idx, end_idx, level, normalized_title)`."""
+    headings: list[tuple[int, int, int, str]] = []
+    para_start: int | None = None
+    in_list = False
+    for i, line in enumerate(visible_lines):
+        if not line.strip():
+            para_start = None
+            in_list = False
+            continue
+        if para_start is not None and _SETEXT_UNDERLINE_RE.match(line):
+            underline = line.lstrip(" ")
+            level = 1 if underline.startswith("=") else 2
+            raw_title = " ".join(visible_lines[k].strip() for k in range(para_start, i))
+            headings.append((para_start, i, level, _normalize_heading_title(raw_title)))
+            para_start = None
+            in_list = False
+            continue
+        parsed = _parse_atx_heading(line)
+        if parsed is not None:
+            headings.append((i, i, parsed[0], parsed[1]))
+            para_start = None
+            in_list = False
+            continue
+        if (
+            re.match(r"^ {0,3}>", line)
+            or _THEMATIC_BREAK_RE.match(line)
+        ):
+            para_start = None
+            in_list = False
+            continue
+        if (
+            _EMPTY_LIST_ITEM_RE.match(line)
+            or _NON_EMPTY_LIST_INTERRUPT_RE.match(line)
+            or re.match(r"^ {0,3}\d{1,9}[.)][ \t]+", line)
+        ):
+            para_start = None
+            in_list = True
+            continue
+        if para_start is None and (
+            _has_4_col_indent(line)
+            or _LINK_REF_DEF_RE.match(line)
+            or (in_list and line.startswith(" "))
+        ):
+            continue
+        if para_start is None:
+            para_start = i
+            in_list = False
+    return headings
+
+
+def _locate_unique_progress_section(
+    visible_lines: list[str],
+) -> tuple[str, list[str], int, int]:
+    """Locate the unique visible `进度回写` section using unified heading/termination rules.
+
+    Returns `(status_code, section_lines, heading_count, sec_level)` where `status_code` is one of
+    `"ok"`, `"missing"`, `"duplicate"`, `"invalid_level"`.
+    """
+    headings = _scan_visible_headings(visible_lines)
+    progress_hits = [
+        (start_idx, end_idx, level, title)
+        for (start_idx, end_idx, level, title) in headings
+        if _is_progress_heading_title(title)
+    ]
+    if len(progress_hits) == 0:
+        return "missing", [], 0, 0
+    if len(progress_hits) > 1:
+        return "duplicate", [], len(progress_hits), progress_hits[0][2]
+
+    _sec_start_idx, sec_end_idx, sec_level, _title = progress_hits[0]
+    if sec_level not in (2, 3):
+        return "invalid_level", [], 1, sec_level
+
+    body_end = len(visible_lines)
+    for h_start, _h_end, h_level, _h_title in headings:
+        if h_start > sec_end_idx and h_level <= sec_level:
+            body_end = h_start
+            break
+    return "ok", visible_lines[sec_end_idx + 1 : body_end], 1, sec_level
 
 
 def strip_fenced_and_html_comments(text: str) -> str:
@@ -913,8 +2320,21 @@ def strip_fenced_code_blocks(text: str) -> str:
 
 def extract_review_prompt(text: str) -> str | None:
     """Locate `## 📋 独立复核…提示词` ONLY in visible Markdown (skipping fences & HTML comments), then extract body."""
-    visible_lines = _lex_markdown_lines(text, keep_fences=False)
-    no_comment_lines = _lex_markdown_lines(text, keep_fences=True)
+    try:
+        visible_lines = _lex_markdown_lines(
+            text,
+            keep_fences=False,
+            fail_on_comment_fence_ambiguity=True,
+        )
+        no_comment_lines = _lex_markdown_lines(
+            text,
+            keep_fences=True,
+            fail_on_comment_fence_ambiguity=True,
+        )
+    except _MarkdownCommentFenceAmbiguityError as exc:
+        raise SystemExit(
+            f"[BLOCKED] 任务卡 Markdown 存在跨代码围栏的 HTML 注释歧义（{exc}），为防止围栏伪造，拒绝触发独立复核。"
+        )
 
     start_idx: int | None = None
     for i, vline in enumerate(visible_lines):
@@ -939,17 +2359,92 @@ def extract_review_prompt(text: str) -> str | None:
     return cleaned if cleaned else None
 
 
+def _parse_excluded_reviewers(
+    exclude_raw: list[str] | None,
+    cfg: dict[str, Any],
+) -> set[str]:
+    if not exclude_raw:
+        return set()
+    assistants = cfg["assistants"]
+    avail_names = " / ".join(f"{v['id']}({v['name']})" for v in assistants.values())
+    excluded: set[str] = set()
+    for chunk in exclude_raw:
+        if not chunk:
+            continue
+        for tok in re.split(r"[,，]+", str(chunk)):
+            t = tok.strip()
+            if not t:
+                continue
+            resolved = norm_reviewer(t, cfg)
+            if not resolved:
+                raise SystemExit(
+                    f"[ERROR] 无法识别 --exclude-reviewer={t!r}，当前配置可选：{avail_names}。"
+                )
+            excluded.add(resolved)
+    return excluded
+
+
 def choose_reviewer(
     cli_reviewer: str | None,
     card_override: str | None,
     product_type: str,
     effective_exec_fams: set[str],
     cfg: dict[str, Any],
+    *,
+    next_reviewer: bool = False,
+    exclude_reviewers: list[str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     exec_fams_lower = {f.lower() for f in effective_exec_fams}
     assistants = cfg["assistants"]
     avail_names = " / ".join(f"{v['id']}({v['name']})" for v in assistants.values())
+    excluded_ids = _parse_excluded_reviewers(exclude_reviewers, cfg)
 
+    is_prose = any(h in product_type for h in cfg["prose_keywords"])
+    base_order = list(cfg["prose_order"] if is_prose else cfg["code_order"])
+
+    def _is_eligible(aid: str) -> bool:
+        if aid in excluded_ids:
+            return False
+        cand = assistants[aid]
+        fam = _nfkc_strip(str(cand.get("family") or ""))
+        if _is_reserved_unknown(fam):
+            return False
+        return fam.lower() not in exec_fams_lower
+
+    def _order_after(anchor_id: str) -> list[str]:
+        if anchor_id in base_order:
+            idx = base_order.index(anchor_id)
+            return base_order[idx + 1 :] + base_order[:idx]
+        return [k for k in base_order if k != anchor_id]
+
+    def _pick_next_cross_family(anchor_id: str, candidates: list[str]) -> tuple[dict[str, Any], str]:
+        anchor = assistants[anchor_id]
+        anchor_fam = _nfkc_strip(str(anchor.get("family") or ""))
+        skipped_same_fam: list[str] = []
+        for key in candidates:
+            if not _is_eligible(key):
+                continue
+            cand_fam = _nfkc_strip(str(assistants[key].get("family") or ""))
+            if anchor_fam and cand_fam.lower() == anchor_fam.lower():
+                skipped_same_fam.append(key)
+                continue
+            detail = f"next-reviewer(skipped={anchor_id},skipped_family={anchor_fam}"
+            if skipped_same_fam:
+                detail += f",skipped_same_family_as_primary={','.join(skipped_same_fam)}"
+            detail += ")"
+            return assistants[key], detail
+        extra_hint = (
+            f"（另有同家族候选 {skipped_same_fam} 因与被跳过助手 {anchor['name']}({anchor_fam}) 同家族被跳过）"
+            if skipped_same_fam
+            else ""
+        )
+        raise SystemExit(
+            f"[BLOCKED] 使用 --next-reviewer 跳过 {anchor['name']}({anchor_fam}) 及其同家族助手后，"
+            f"当前配置中已无与执行方家族集合 {sorted(effective_exec_fams)} 互斥的跨家族复核助手{extra_hint}。"
+        )
+
+    if cli_reviewer is not None and not cli_reviewer.strip():
+        raise SystemExit(f"[BLOCKED] --reviewer 不能为空或纯空白：{cli_reviewer!r}")
     explicit = norm_reviewer(cli_reviewer, cfg)
     source = "cli(--reviewer)"
     if cli_reviewer and not explicit:
@@ -962,24 +2457,388 @@ def choose_reviewer(
             raise SystemExit(f"[ERROR] 卡头「指定复核助手」无法识别：{card_override!r}，当前配置可选：{avail_names}。")
 
     if explicit:
+        if next_reviewer:
+            excluded_ids.add(explicit)
+            return _pick_next_cross_family(explicit, _order_after(explicit))
+        if explicit in excluded_ids:
+            if cli_reviewer:
+                raise SystemExit(
+                    f"[BLOCKED] 指定复核助手 {assistants[explicit]['name']} 同时被 --exclude-reviewer 排除。"
+                )
+            for key in _order_after(explicit):
+                if _is_eligible(key):
+                    return assistants[key], f"auto-after-exclude(excluded={','.join(sorted(excluded_ids))})"
+            raise SystemExit(
+                f"[BLOCKED] 排除 {sorted(excluded_ids)} 后，当前配置中已无与执行方家族集合 "
+                f"{sorted(effective_exec_fams)} 互斥的可用复核助手。"
+            )
         chosen = assistants[explicit]
-        if chosen["family"].lower() in exec_fams_lower:
+        chosen_fam = _nfkc_strip(str(chosen.get("family") or ""))
+        if _is_reserved_unknown(chosen_fam):
+            raise SystemExit(f"[BLOCKED] 指定复核助手 {chosen['name']} 的家族非法（UNKNOWN）。")
+        if chosen_fam.lower() in exec_fams_lower:
             raise SystemExit(
                 f"[BLOCKED] 家族互斥拦阻：执行方参与家族集合为 {sorted(effective_exec_fams)}，"
-                f"与指定复核助手 {chosen['name']}({chosen['family']}) 发生家族碰撞！"
+                f"与指定复核助手 {chosen['name']}({chosen_fam}) 发生家族碰撞！"
             )
         return chosen, source
 
-    is_prose = any(h in product_type for h in cfg["prose_keywords"])
-    order = cfg["prose_order"] if is_prose else cfg["code_order"]
-    for key in order:
-        cand = assistants[key]
-        if cand["family"].lower() not in exec_fams_lower:
-            return cand, f"auto({product_type or 'default'})"
+    eligible = [key for key in base_order if _is_eligible(key)]
+    if next_reviewer:
+        if not eligible:
+            raise SystemExit(
+                f"[BLOCKED] 使用 --next-reviewer 跳过默认复核助手（none）后，"
+                f"当前配置中已无与执行方家族集合 {sorted(effective_exec_fams)} 互斥的可用复核助手。"
+            )
+        primary_id = eligible[0]
+        excluded_ids.add(primary_id)
+        return _pick_next_cross_family(primary_id, eligible[1:])
+
+    if eligible:
+        if excluded_ids:
+            return assistants[eligible[0]], f"auto-after-exclude(excluded={','.join(sorted(excluded_ids))})"
+        return assistants[eligible[0]], f"auto({product_type or 'default'})"
 
     raise SystemExit(
         f"[BLOCKED] 当前配置中没有与执行方家族集合 {sorted(effective_exec_fams)} 互斥的复核助手。"
     )
+
+
+def _validate_explicit_source_family(
+    raw_fam: Any,
+    source_label: str,
+    extra_families: dict[str, Any] | None = None,
+) -> str | None:
+    """Validate optional explicit `family` declared on primary prompt_fallback or fallback entry."""
+    if raw_fam is None:
+        return None
+    if not isinstance(raw_fam, str):
+        raise SystemExit(f"[BLOCKED] 所选来源 {source_label!r} 的显式 family 字段须为字符串。")
+    if _has_unicode_cf(raw_fam):
+        raise SystemExit(
+            f"[BLOCKED] 所选来源 {source_label!r} 的显式 family={raw_fam!r} 禁止包含零宽/不可见格式控制字符（Unicode Cf），拒绝放行。"
+        )
+    norm = _nfkc_strip(raw_fam)
+    unwrapped = _unwrap_alias_token(norm)
+    if not norm or not unwrapped or _is_reserved_unknown(norm) or _is_reserved_unknown(unwrapped):
+        raise SystemExit(
+            f"[BLOCKED] 所选来源 {source_label!r} 的显式 family={raw_fam!r} 为空或 UNKNOWN 保留词，拒绝放行。"
+        )
+    paren_canon, paren_err = _resolve_v1_parenthetical_family(norm, extra_families)
+    if paren_err:
+        raise SystemExit(
+            f"[BLOCKED] 所选来源 {source_label!r} 的显式 family={raw_fam!r} 非法：{paren_err}。"
+        )
+    if paren_canon is not None:
+        return paren_canon
+    if _FAMILY_FORBIDDEN_CHARS_RE.search(norm):
+        raise SystemExit(
+            f"[BLOCKED] 所选来源 {source_label!r} 的显式 family={raw_fam!r} 包含非法字符，拒绝放行。"
+        )
+    matched = detect_all_families_in_text(norm, extra_families=extra_families)
+    if len(matched) > 1:
+        raise SystemExit(
+            f"[BLOCKED] 所选来源 {source_label!r} 的显式 family={raw_fam!r} 同时命中多个家族 {sorted(matched)}，拒绝放行。"
+        )
+    if len(matched) == 0:
+        raise SystemExit(
+            f"[BLOCKED] 所选来源 {source_label!r} 的显式 family={raw_fam!r} 无法识别（UNKNOWN / 未注册家族），拒绝放行。"
+        )
+    return next(iter(matched))
+
+
+def resolve_delivery_source(
+    chosen: dict[str, Any],
+    fallback_source_arg: str | None,
+    effective_exec_fams: set[str],
+    extra_families: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str, bool, int | None]:
+    """Resolve active prompt_fallback target and provider source label with strict fail-closed family checks."""
+    primary_pf = dict(chosen.get("prompt_fallback") or {})
+    pf_src_clean = _validate_clean_str_field(
+        primary_pf.get("source"),
+        f"复核助手 {chosen['id']} 主来源的 source",
+        required=False,
+        forbid_unknown=True,
+    )
+    chosen_src_clean = _validate_clean_str_field(
+        chosen.get("source"),
+        f"复核助手 {chosen['id']} 的 source",
+        required=False,
+        forbid_unknown=True,
+    )
+    primary_source = pf_src_clean or chosen_src_clean or "primary"
+    fallbacks: list[dict[str, Any]] = list(chosen.get("fallbacks") or [])
+
+    active_pf: dict[str, Any]
+    source_label: str
+    is_fallback = False
+    fallback_index: int | None = None
+
+    if fallback_source_arg is None:
+        active_pf = primary_pf
+        source_label = primary_source
+    else:
+        if not isinstance(fallback_source_arg, str):
+            raise SystemExit(f"[BLOCKED] --fallback-source 须为字符串：{fallback_source_arg!r}")
+        if _has_unicode_cf(fallback_source_arg):
+            raise SystemExit(
+                f"[BLOCKED] --fallback-source 禁止包含零宽/不可见格式控制字符（Unicode Cf）：{fallback_source_arg!r}"
+            )
+        if fallback_source_arg != "" and not fallback_source_arg.strip():
+            raise SystemExit(f"[BLOCKED] --fallback-source 不能为空白字符串：{fallback_source_arg!r}")
+        sel = _nfkc_strip(fallback_source_arg)
+        if sel.lower() == "primary":
+            active_pf = primary_pf
+            source_label = primary_source
+        elif not sel or sel.lower() == "next":
+            if not fallbacks:
+                raise SystemExit(
+                    f"[BLOCKED] 复核助手 {chosen['id']} 未配置任何 fallbacks 备用来源，"
+                    "无法使用 --fallback-source 切源。"
+                )
+            fallback_index = 0
+            active_pf = dict(fallbacks[0])
+            fb_src_clean = _validate_clean_str_field(
+                active_pf.get("source"),
+                f"复核助手 {chosen['id']} 备用来源[0] 的 source",
+                required=False,
+                forbid_unknown=True,
+            )
+            source_label = fb_src_clean or "fallback-0"
+            is_fallback = True
+        elif re.fullmatch(r"-?\d+", sel):
+            idx = int(sel)
+            if idx < 0 or idx >= len(fallbacks):
+                raise SystemExit(
+                    f"[BLOCKED] --fallback-source={sel!r} 超出范围（助手 {chosen['id']} "
+                    f"共配置 {len(fallbacks)} 个备用来源）。"
+                )
+            fallback_index = idx
+            active_pf = dict(fallbacks[idx])
+            fb_src_clean = _validate_clean_str_field(
+                active_pf.get("source"),
+                f"复核助手 {chosen['id']} 备用来源[{idx}] 的 source",
+                required=False,
+                forbid_unknown=True,
+            )
+            source_label = fb_src_clean or f"fallback-{idx}"
+            is_fallback = True
+        else:
+            explicit_primary = pf_src_clean or chosen_src_clean or ""
+            if explicit_primary and explicit_primary.lower() == sel.lower():
+                active_pf = primary_pf
+                source_label = explicit_primary
+            else:
+                matched_idx: int | None = None
+                for idx, fb in enumerate(fallbacks):
+                    raw_fb_s = fb.get("source")
+                    if isinstance(raw_fb_s, str) and not _has_unicode_cf(raw_fb_s):
+                        fb_src = _nfkc_strip(raw_fb_s)
+                        if fb_src and fb_src.lower() == sel.lower():
+                            matched_idx = idx
+                            break
+                if matched_idx is None:
+                    avail_sources = [primary_source] + [
+                        str(fb.get("source") or f"fallback-{i}") for i, fb in enumerate(fallbacks)
+                    ]
+                    raise SystemExit(
+                        f"[BLOCKED] 复核助手 {chosen['id']} 中未找到备用来源 {sel!r}"
+                        f"（可选：{', '.join(avail_sources)}）。"
+                    )
+                fallback_index = matched_idx
+                active_pf = dict(fallbacks[matched_idx])
+                fb_src_clean = _validate_clean_str_field(
+                    active_pf.get("source"),
+                    f"复核助手 {chosen['id']} 备用来源[{matched_idx}] 的 source",
+                    required=False,
+                    forbid_unknown=True,
+                )
+                source_label = fb_src_clean or f"fallback-{matched_idx}"
+                is_fallback = True
+
+    source_label = _validate_clean_str_field(
+        source_label,
+        f"复核助手 {chosen['id']} 所选来源名",
+        required=True,
+        forbid_unknown=True,
+    )
+    assert source_label is not None
+
+    # Validate active_pf string fields raw FIRST (reject Cf / whitespace-only / internal whitespace / reserved UNKNOWN)
+    clean_agent = _validate_clean_str_field(
+        active_pf.get("agent"),
+        f"复核助手 {chosen['id']} 所选来源 {source_label!r} 的 agent",
+        required=False,
+        forbid_unknown=True,
+        forbid_internal_whitespace=True,
+    )
+    clean_assistant = _validate_clean_str_field(
+        active_pf.get("assistant"),
+        f"复核助手 {chosen['id']} 所选来源 {source_label!r} 的 assistant",
+        required=False,
+        forbid_unknown=True,
+    )
+    # Inherit agent from primary only if fallback omits both agent and assistant
+    if is_fallback and not clean_agent and not clean_assistant and primary_pf.get("agent") is not None:
+        clean_agent = _validate_clean_str_field(
+            primary_pf.get("agent"),
+            f"复核助手 {chosen['id']} 主来源的 agent",
+            required=False,
+            forbid_unknown=True,
+            forbid_internal_whitespace=True,
+        )
+    clean_effort = _validate_clean_str_field(
+        active_pf.get("effort"),
+        f"复核助手 {chosen['id']} 所选来源 {source_label!r} 的 effort",
+        required=False,
+        forbid_unknown=False,
+    )
+    clean_route = _validate_clean_str_field(
+        active_pf.get("route"),
+        f"复核助手 {chosen['id']} 所选来源 {source_label!r} 的 route",
+        required=False,
+        forbid_unknown=False,
+    )
+
+    # Fail-closed family & model identity verification (NEVER short-circuit, NEVER skip UNKNOWN!)
+    reviewer_fam = _validate_clean_str_field(
+        chosen.get("family"),
+        f"复核助手 {chosen['id']} 的声明家族",
+        required=True,
+        forbid_unknown=True,
+    )
+    assert reviewer_fam is not None
+
+    active_model = _validate_clean_str_field(
+        active_pf.get("model"),
+        f"复核助手 {chosen['id']} 所选来源 {source_label!r} 的 model",
+        required=True,
+        forbid_unknown=True,
+        forbid_internal_whitespace=True,
+    )
+    assert active_model is not None
+
+    model_info = inspect_model_families(active_model, extra_families=extra_families)
+    if not model_info["valid_model_str"]:
+        raise SystemExit(
+            f"[BLOCKED] 复核助手 {chosen['id']} 所选来源 {source_label!r} 的模型 {active_model!r} "
+            "命中空/UNKNOWN 保留词或占位符，fail-closed 拒绝放行。"
+        )
+    if model_info["ambiguous"]:
+        raise SystemExit(
+            f"[BLOCKED] 家族冲突拦阻：所选来源 {source_label!r} 的模型 {active_model!r} "
+            f"同时命中多个冲突模型家族 {sorted(model_info['all_families'])}，fail-closed 拒绝放行。"
+        )
+
+    explicit_fb_fam = _validate_explicit_source_family(
+        active_pf.get("family"), source_label, extra_families=extra_families
+    )
+    model_derived_fam: str | None = model_info["derived_family"]
+    model_all_fams: set[str] = set(model_info["all_families"])
+
+    if explicit_fb_fam is None and model_derived_fam is None:
+        raise SystemExit(
+            f"[BLOCKED] 未知家族拦阻：所选来源 {source_label!r} 的模型 {active_model!r} "
+            "无法识别模型身份归属且未声明有效显式 family（UNKNOWN），fail-closed 拒绝跳过跨家族检查！"
+        )
+
+    if (
+        explicit_fb_fam is not None
+        and model_derived_fam is not None
+        and explicit_fb_fam.casefold() != model_derived_fam.casefold()
+    ):
+        raise SystemExit(
+            f"[BLOCKED] 家族冲突拦阻：所选来源 {source_label!r} 显式声明 family={explicit_fb_fam!r} "
+            f"与模型 {active_model!r} 识别家族 {model_derived_fam!r} 冲突！"
+        )
+
+    if explicit_fb_fam is not None and explicit_fb_fam.casefold() != reviewer_fam.casefold():
+        raise SystemExit(
+            f"[BLOCKED] 家族不一致拦阻：所选来源 {source_label!r} 显式声明 family={explicit_fb_fam!r} "
+            f"与复核助手 {chosen['id']} 声明家族 {reviewer_fam!r} 不一致！"
+        )
+
+    mismatched_model_fams = sorted(f for f in model_all_fams if f.casefold() != reviewer_fam.casefold())
+    if mismatched_model_fams:
+        raise SystemExit(
+            f"[BLOCKED] 家族不一致拦阻：所选来源 {source_label!r} 的模型 {active_model!r} "
+            f"命中家族 {mismatched_model_fams}，与复核助手 {chosen['id']} 声明家族 {reviewer_fam!r} 不一致！"
+        )
+
+    exec_fams_lower = {f.lower() for f in effective_exec_fams}
+    involved_fams: set[str] = {reviewer_fam} | model_all_fams
+    if explicit_fb_fam is not None:
+        involved_fams.add(explicit_fb_fam)
+    collisions = sorted(f for f in involved_fams if f.lower() in exec_fams_lower)
+    if collisions:
+        raise SystemExit(
+            f"[BLOCKED] 家族互斥拦阻：所选来源 {source_label!r}（模型 {active_model!r}）涉及家族 "
+            f"{sorted(involved_fams)}，与执行方家族集合 {sorted(effective_exec_fams)} 发生碰撞（{collisions}）！"
+        )
+
+    # Store ONLY validated clean normalized strings into active_pf for downstream delivery
+    active_pf["source"] = source_label
+    active_pf["model"] = active_model
+    active_pf["agent"] = clean_agent
+    active_pf["effort"] = clean_effort
+    active_pf["route"] = clean_route
+    active_pf["assistant"] = clean_assistant
+    if explicit_fb_fam is not None:
+        active_pf["family"] = explicit_fb_fam
+
+    return active_pf, source_label, is_fallback, fallback_index
+
+
+def _extract_progress_section_lines(text: str) -> list[str]:
+    """Locate the unique visible `## 进度回写` / `### 进度回写` section and return its body lines."""
+    # Unified lexical cleaning BEFORE heading counting, slicing, or field parsing
+    try:
+        visible_lines = _lex_markdown_lines(
+            text,
+            keep_fences=False,
+            fail_on_comment_fence_ambiguity=True,
+        )
+    except _MarkdownCommentFenceAmbiguityError as exc:
+        raise SystemExit(
+            f"[BLOCKED] 任务卡 Markdown 存在跨代码围栏的 HTML 注释歧义（{exc}），为防止围栏伪造，拒绝触发独立复核。"
+        )
+
+    status_code, section_lines, heading_count, sec_level = _locate_unique_progress_section(visible_lines)
+    if status_code == "missing":
+        raise SystemExit("[BLOCKED] 任务卡缺少「## 进度回写」章节，拒绝触发复核。")
+    if status_code == "duplicate":
+        raise SystemExit(
+            f"[BLOCKED] 任务卡存在 {heading_count} 个「进度回写」标题（含重复或嵌套同名标题），存在二义性，拒绝触发复核。"
+        )
+    if status_code == "invalid_level":
+        raise SystemExit(
+            f"[BLOCKED] 「进度回写」标题层级非法（level={sec_level}，仅允许 ## 或 ###），拒绝触发复核。"
+        )
+    return section_lines
+
+
+def extract_progress_reviewer_rows(
+    text: str,
+    extra_families: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract all T1 multi-line reviewer entries (`- 复核方：`, `- 复核方（一审）：`, `- 复核方(R2)：`, etc.)."""
+    section_lines = _extract_progress_section_lines(text)
+    rows: list[dict[str, Any]] = []
+    for raw_line in section_lines:
+        m_rv = _REVIEWER_PROGRESS_LINE_RE.match(raw_line)
+        if not m_rv:
+            continue
+        head = re.split(r"[：:]", raw_line, maxsplit=1)[0]
+        label = re.sub(r"^[-*+][ \t]+", "", head).replace("*", "").strip() or "复核方"
+        body = m_rv.group(1).strip(" \t")
+        fams = sorted(detect_families(body, extra_families)) if body else []
+        rows.append({
+            "label": label,
+            "text": body,
+            "families": fams,
+        })
+    return rows
 
 
 def extract_progress_section_fields(text: str) -> tuple[str, str]:
@@ -991,50 +2850,21 @@ def extract_progress_section_fields(text: str) -> tuple[str, str]:
       - Missing or duplicate/nested `进度回写` headings anywhere in visible Markdown (count != 1)
       - Cross-line continuation (`- 状态：\\n🟡待复核` or `- 执行方：\\n...` — strictly single-line `[ \\t]*`)
       - Missing, duplicate, or empty `- 状态：` / `- 执行方：` inside the section
+      - Tolerates arbitrary T1 multi-line `- 复核方...：` rows cleanly without interfering with status/executor parsing
     """
-    # Unified lexical cleaning BEFORE heading counting, slicing, or field parsing
-    visible_lines = strip_fenced_and_html_comments(text).splitlines()
-
-    # Pass 1: find EVERY visible `进度回写` heading (levels 2..6)
-    progress_headings: list[tuple[int, int, str]] = []  # (line_idx, level, title)
-    for idx, line in enumerate(visible_lines):
-        m_head = re.match(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", line)
-        if m_head:
-            level = len(m_head.group(1))
-            title = m_head.group(2).strip()
-            if level >= 2 and re.match(r"^进度回写(?:\b|[ \t]|$|[（(：:])", title):
-                progress_headings.append((idx, level, title))
-
-    if len(progress_headings) == 0:
-        raise SystemExit("[BLOCKED] 任务卡缺少「## 进度回写」章节，拒绝触发复核。")
-    if len(progress_headings) > 1:
-        raise SystemExit(
-            f"[BLOCKED] 任务卡存在 {len(progress_headings)} 个「进度回写」标题（含重复或嵌套同名标题），存在二义性，拒绝触发复核。"
-        )
-
-    sec_start_idx, sec_level, _sec_title = progress_headings[0]
-    if sec_level not in (2, 3):
-        raise SystemExit(
-            f"[BLOCKED] 「进度回写」标题层级非法（level={sec_level}，仅允许 ## 或 ###），拒绝触发复核。"
-        )
-
-    # Pass 2: slice visible lines strictly between this unique heading and the next heading with level <= sec_level
-    section_lines: list[str] = []
-    for line in visible_lines[sec_start_idx + 1:]:
-        m_head = re.match(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", line)
-        if m_head and len(m_head.group(1)) <= sec_level:
-            break
-        section_lines.append(line)
+    section_lines = _extract_progress_section_lines(text)
 
     # Pass 3: strict single-line scan (NEVER `\s*` across newlines!)
     status_matches: list[str] = []
     exec_matches: list[str] = []
     for raw_line in section_lines:
-        m_st = re.match(r"^-[ \t]+状态[：:][ \t]*(.*)$", raw_line)
+        if _REVIEWER_PROGRESS_LINE_RE.match(raw_line):
+            continue
+        m_st = re.match(r"^-[ \t]+\*{0,2}状态\*{0,2}[：:][ \t]*(.*)$", raw_line)
         if m_st:
             status_matches.append(m_st.group(1).strip(" \t"))
             continue
-        m_ex = re.match(r"^-[ \t]+执行方[：:][ \t]*(.*)$", raw_line)
+        m_ex = re.match(r"^-[ \t]+\*{0,2}执行方\*{0,2}[：:][ \t]*(.*)$", raw_line)
         if m_ex:
             exec_matches.append(m_ex.group(1).strip(" \t"))
 
@@ -1274,6 +3104,16 @@ def release_lock_safely(lock_path: Path, expected_pid: int, expected_fp: str | N
         pass
 
 
+def build_reverify_guidance(prev_report_display: Path, prev_report_sha256: str) -> str:
+    return (
+        "【复验模式（--reverify｜零上下文独立新窗）】\n"
+        f"- 前轮复核报告路径：{prev_report_display}（sha256前12位：{prev_report_sha256[:12]}）\n"
+        "- 复验要求：请先以冷读方式独立核查最新交付物与实测证据，再对照上述前轮复核报告中的 `## 会出错` 逐项核验"
+        "是否已彻底修复且未引入新回归；保持零历史上下文的客观盲评。\n"
+        "- 写盘边界：仅输出本轮独立复核报告并按规矩回写卡面「进度回写」与 STATUS.md，严禁覆写前轮报告或跨会话写入。\n\n"
+    )
+
+
 def build_prompt_mode_text(
     ws: Path,
     card_path: Path,
@@ -1282,13 +3122,19 @@ def build_prompt_mode_text(
     exec_fams_label: str,
     chosen: dict[str, Any],
     review_prompt: str,
+    *,
+    client_ref: str | None = None,
+    reverify_guidance: str = "",
 ) -> str:
+    ref_prefix = f"[review_ref:{client_ref}]\n" if client_ref else ""
     header = (
+        f"{ref_prefix}"
         f"任务卡路径：{card_path}\n"
         f"工作区：{ws}（相对路径：{rel_card}）\n"
         f"请作为【{card_id}】跨家族独立复核方（执行方家族：{exec_fams_label} → "
         f"复核方：{chosen['name']}/{chosen['family']}），严格按工作区 AGENTS.md、"
-        f"协作规矩及卡面「独立复核提示词」执行只读独立复核。\n\n"
+        f"协作规矩及卡面「独立复核提示词」执行零历史上下文的只读独立复核。\n\n"
+        f"{reverify_guidance}"
     )
     candidate = header + review_prompt
     if len(candidate) <= PROMPT_TEXT_MAX_CHARS:
@@ -1309,6 +3155,8 @@ def build_mcp_review_prompt(
     chosen: dict[str, Any],
     review_prompt: str,
     client_ref: str,
+    *,
+    reverify_guidance: str = "",
 ) -> str:
     return (
         f"[review_ref:{client_ref}]\n"
@@ -1317,6 +3165,7 @@ def build_mcp_review_prompt(
         f"请作为【{card_id}】跨家族独立复核方（执行方家族：{exec_fams_label} → "
         f"复核方：{chosen['name']}/{chosen['family']}），严格按工作区 AGENTS.md、"
         f"协作规矩及以下卡面「独立复核提示词」执行零历史上下文的只读独立复核。\n\n"
+        f"{reverify_guidance}"
         f"{review_prompt}"
     )
 
@@ -1329,17 +3178,45 @@ def build_mcp_prompt_args(
     quiet_opt: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     fb = chosen.get("prompt_fallback") or {}
-    fb_agent = fb.get("agent")
-    fb_model = fb.get("model")
-    fb_effort = fb.get("effort")
-    fb_route = fb.get("route")
-    fb_assistant = fb.get("assistant")
+    aid = chosen.get("id", "unknown")
+    fb_agent = _validate_clean_str_field(
+        fb.get("agent"),
+        f"复核助手 {aid} 的 prompt_fallback.agent",
+        required=False,
+        forbid_unknown=True,
+        forbid_internal_whitespace=True,
+    )
+    fb_model = _validate_clean_str_field(
+        fb.get("model"),
+        f"复核助手 {aid} 的 prompt_fallback.model",
+        required=False,
+        forbid_unknown=True,
+        forbid_internal_whitespace=True,
+    )
+    fb_effort = _validate_clean_str_field(
+        fb.get("effort"), f"复核助手 {aid} 的 prompt_fallback.effort", required=False, forbid_unknown=False
+    )
+    fb_route = _validate_clean_str_field(
+        fb.get("route"), f"复核助手 {aid} 的 prompt_fallback.route", required=False, forbid_unknown=False
+    )
+    fb_assistant = _validate_clean_str_field(
+        fb.get("assistant"), f"复核助手 {aid} 的 prompt_fallback.assistant", required=False, forbid_unknown=True
+    )
+    fb_source = (
+        _validate_clean_str_field(
+            fb.get("source") or chosen.get("active_source") or chosen.get("source") or "primary",
+            f"复核助手 {aid} 的 source",
+            required=True,
+            forbid_unknown=True,
+        )
+        or "primary"
+    )
     has_use_assistant_key = "use_assistant" in fb
     fb_use_assistant = bool(fb.get("use_assistant", False))
 
     if not fb_agent and not fb_assistant:
         raise SystemExit(
-            f"[BLOCKED] 复核助手 {chosen['id']} 缺少 prompt_fallback.agent 或 assistant 配置，"
+            f"[BLOCKED] 复核助手 {aid} 缺少 prompt_fallback.agent 或 assistant 配置，"
             "无法构建 --mode mcp-lock 的 MCP 派审载荷。"
         )
 
@@ -1349,15 +3226,15 @@ def build_mcp_prompt_args(
         "workdir": str(ws),
     }
     if fb_agent:
-        mcp_args["agent"] = str(fb_agent)
+        mcp_args["agent"] = fb_agent
     if fb_model:
-        mcp_args["model"] = str(fb_model)
+        mcp_args["model"] = fb_model
     if fb_effort:
-        mcp_args["effort"] = str(fb_effort)
+        mcp_args["effort"] = fb_effort
     if fb_route:
-        mcp_args["route"] = str(fb_route)
+        mcp_args["route"] = fb_route
     if fb_assistant and (fb_use_assistant or not fb_agent or not has_use_assistant_key):
-        mcp_args["assistant"] = str(fb_assistant)
+        mcp_args["assistant"] = fb_assistant
     if quiet_opt == "true":
         mcp_args["quiet"] = True
     elif quiet_opt == "false":
@@ -1365,10 +3242,11 @@ def build_mcp_prompt_args(
     mcp_args["prompt"] = prompt_text
 
     target_meta = {
-        "agent": str(fb_agent) if fb_agent else None,
-        "model": str(fb_model) if fb_model else None,
-        "effort": str(fb_effort) if fb_effort else None,
-        "route": str(fb_route) if fb_route else None,
+        "source": fb_source,
+        "agent": fb_agent,
+        "model": fb_model,
+        "effort": fb_effort,
+        "route": fb_route,
         "assistant": mcp_args.get("assistant"),
     }
     return mcp_args, target_meta
@@ -1468,17 +3346,47 @@ def dispatch_via_prompt(
     chosen: dict[str, Any],
 ) -> tuple[bool, dict[str, Any]]:
     fb = chosen.get("prompt_fallback") or {}
-    agent = fb.get("agent")
-    model = fb.get("model")
-    effort = fb.get("effort")
-    route = fb.get("route")
-    assistant = fb.get("assistant")
+    aid = chosen.get("id", "unknown")
+    agent = _validate_clean_str_field(
+        fb.get("agent"),
+        f"复核助手 {aid} 的 prompt_fallback.agent",
+        required=False,
+        forbid_unknown=True,
+        forbid_internal_whitespace=True,
+    )
+    model = _validate_clean_str_field(
+        fb.get("model"),
+        f"复核助手 {aid} 的 prompt_fallback.model",
+        required=False,
+        forbid_unknown=True,
+        forbid_internal_whitespace=True,
+    )
+    effort = _validate_clean_str_field(
+        fb.get("effort"), f"复核助手 {aid} 的 prompt_fallback.effort", required=False, forbid_unknown=False
+    )
+    route = _validate_clean_str_field(
+        fb.get("route"), f"复核助手 {aid} 的 prompt_fallback.route", required=False, forbid_unknown=False
+    )
+    assistant = _validate_clean_str_field(
+        fb.get("assistant"), f"复核助手 {aid} 的 prompt_fallback.assistant", required=False, forbid_unknown=True
+    )
+    source = (
+        _validate_clean_str_field(
+            fb.get("source") or chosen.get("active_source") or chosen.get("source") or "primary",
+            f"复核助手 {aid} 的 source",
+            required=True,
+            forbid_unknown=True,
+        )
+        or "primary"
+    )
+    has_use_assistant_key = "use_assistant" in fb
     use_assistant = bool(fb.get("use_assistant", False))
+    pass_assistant = bool(assistant and (use_assistant or not agent or not has_use_assistant_key))
 
     if not agent and not assistant:
         return False, {
             "stage": "config",
-            "stderr": f"助手 {chosen['id']} 缺少 prompt_fallback.agent 或 assistant 配置，无法降级新窗口 prompt。",
+            "stderr": f"助手 {aid} 缺少 prompt_fallback.agent 或 assistant 配置，无法降级新窗口 prompt。",
             "returncode": 2,
         }
 
@@ -1494,15 +3402,15 @@ def dispatch_via_prompt(
         str(timeout_ms),
     ]
     if agent:
-        cmd.extend(["--agent", str(agent)])
+        cmd.extend(["--agent", agent])
     if model:
-        cmd.extend(["--model", str(model)])
+        cmd.extend(["--model", model])
     if effort:
-        cmd.extend(["--effort", str(effort)])
+        cmd.extend(["--effort", effort])
     if route:
-        cmd.extend(["--route", str(route)])
-    if assistant and (use_assistant or not agent):
-        cmd.extend(["--assistant", str(assistant)])
+        cmd.extend(["--route", route])
+    if pass_assistant and assistant:
+        cmd.extend(["--assistant", assistant])
     if quiet_opt == "true":
         cmd.append("--quiet")
     elif quiet_opt == "false":
@@ -1532,10 +3440,12 @@ def dispatch_via_prompt(
         "sessionKey": session_key,
         "prompt_result": parsed,
         "fallback_target": {
+            "source": source,
             "agent": agent,
             "model": model,
             "effort": effort,
             "route": route,
+            "assistant": assistant if pass_assistant else None,
         },
     }
 
@@ -1699,17 +3609,28 @@ def _match_live_review_session(rec: dict[str, Any], sessions: list[Any]) -> tupl
     client_ref = str(rec.get("client_ref") or "").strip()
     card_id = str(rec.get("card") or rec.get("card_id") or "").strip()
     rec_ws_raw = str(rec.get("workspace") or "").strip()
-    ws_norm = os.path.normcase(os.path.normpath(rec_ws_raw)) if rec_ws_raw else ""
+    rec_ws_canon_raw = str(rec.get("workspace_canonical") or "").strip()
+    ws_norms: set[str] = set()
+    if rec_ws_raw:
+        ws_norms.add(os.path.normcase(os.path.normpath(rec_ws_raw)))
+        ws_norms.add(norm_canonical_path(rec_ws_raw))
+    if rec_ws_canon_raw:
+        ws_norms.add(os.path.normcase(os.path.normpath(rec_ws_canon_raw)))
+        ws_norms.add(norm_canonical_path(rec_ws_canon_raw))
+    ws_norms.discard("")
     rec_agent = str(rec.get("agent") or "").strip().lower()
     started_dt = parse_iso(rec.get("started_at")) or parse_iso(rec.get("ts"))
 
     def _workdir_and_agent_ok(sess: dict[str, Any]) -> bool:
-        if ws_norm:
+        if ws_norms:
             s_ws_raw = str(sess.get("workdir") or "").strip()
             if not s_ws_raw:
                 return False
-            s_ws_norm = os.path.normcase(os.path.normpath(s_ws_raw))
-            if s_ws_norm != ws_norm:
+            s_norms = {
+                os.path.normcase(os.path.normpath(s_ws_raw)),
+                norm_canonical_path(s_ws_raw),
+            }
+            if not (s_norms & ws_norms):
                 return False
         s_agent = str(sess.get("agent") or "").strip().lower()
         if rec_agent and s_agent and s_agent != rec_agent:
@@ -2241,6 +4162,43 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workspace", default=None, help="Target workspace root directory.")
     ap.add_argument("--card", default=None, help="Task card ID, e.g. T3, T27.")
     ap.add_argument("--reviewer", default=None, help="Override reviewer id/name/alias from config.")
+    ap.add_argument(
+        "--next-reviewer",
+        action="store_true",
+        help="Skip the default/card-pinned reviewer and pick the next cross-family eligible reviewer.",
+    )
+    ap.add_argument(
+        "--exclude-reviewer",
+        action="append",
+        default=[],
+        help="Exclude one or more reviewers (id/name/alias; repeatable or comma-separated).",
+    )
+    ap.add_argument(
+        "--fallback-source",
+        nargs="?",
+        const="next",
+        default=None,
+        help=(
+            "Switch delivery source from chosen assistant's `fallbacks`: omit for primary, "
+            "flag alone or 'next' for fallbacks[0], 0-based index ('0', '1', ...), "
+            "or provider name (case-insensitive) / 'primary'."
+        ),
+    )
+    ap.add_argument(
+        "--reverify",
+        action="store_true",
+        help="Dispatch a zero-context fresh-window re-verification review (requires --prev-report).",
+    )
+    ap.add_argument(
+        "--prev-report",
+        default=None,
+        help="Path to the previous round review report (required with --reverify).",
+    )
+    ap.add_argument(
+        "--expand-unc",
+        action="store_true",
+        help="Expand Windows mapped drive paths to UNC in external workdir and prompt text (default: preserve drive letter).",
+    )
     ap.add_argument("--room", default=None, help="Mirasim chat room for Mode A (default from config or 'general').")
     ap.add_argument("--port", type=int, default=None, help="Mirasim local server port (default from config or 4970).")
     ap.add_argument(
@@ -2337,24 +4295,55 @@ def main(argv: list[str] | None = None) -> int:
     if not args.workspace or not args.card:
         raise SystemExit("[ERROR] 触发复核需要 --workspace 与 --card 参数。")
 
+    if args.reverify and not args.prev_report:
+        raise SystemExit("[BLOCKED] --reverify 必须同时指定 --prev-report <前轮复核报告路径>。")
+    if args.prev_report and not args.reverify:
+        raise SystemExit("[ERROR] --prev-report 仅可与 --reverify 联合使用。")
+
     cfg = load_config(args.config)
     port = args.port if args.port is not None else cfg["default_port"]
     room = args.room if args.room is not None else cfg["default_room"]
 
-    ws = Path(args.workspace).resolve()
+    ws = display_path(args.workspace, expand_unc=args.expand_unc)
+    ws_canonical = canonical_path(ws)
     if not ws.is_dir():
         raise SystemExit(f"[ERROR] 工作区目录不存在：{ws}")
 
-    card_path = find_card(ws, args.card)
+    ws_custom_families = load_workspace_custom_families(ws)
+    effective_custom_families = merge_custom_families(cfg["custom_families"], ws_custom_families)
+
+    card_path = find_card(ws, args.card, expand_unc=args.expand_unc)
+    card_canonical = canonical_path(card_path)
     text = card_path.read_text(encoding="utf-8", errors="replace")
+
+    prev_report_display: Path | None = None
+    prev_report_canonical: str | None = None
+    prev_report_sha256: str | None = None
+    reverify_guidance = ""
+    if args.reverify:
+        raw_pr = Path(args.prev_report).expanduser()
+        cand_pr = raw_pr if raw_pr.is_absolute() else (ws / raw_pr)
+        if not cand_pr.is_file() and not raw_pr.is_absolute() and raw_pr.is_file():
+            cand_pr = raw_pr
+        prev_report_display = display_path(cand_pr, expand_unc=args.expand_unc)
+        prev_report_canonical = canonical_path(prev_report_display)
+        if not prev_report_display.is_file():
+            raise SystemExit(f"[BLOCKED] --prev-report 文件不存在或不可读：{prev_report_display}")
+        try:
+            prev_bytes = prev_report_display.read_bytes()
+        except OSError as exc:
+            raise SystemExit(f"[BLOCKED] 读取 --prev-report 失败（{prev_report_display}）：{exc}") from exc
+        prev_report_sha256 = hashlib.sha256(prev_bytes).hexdigest()
+        reverify_guidance = build_reverify_guidance(prev_report_display, prev_report_sha256)
 
     # Gate 1: strictly parse `## 进度回写` (skipping fenced code blocks); status must strictly be 🟡待复核
     status, exec_line = extract_progress_section_fields(text)
+    existing_reviewer_rows = extract_progress_reviewer_rows(text, effective_custom_families)
     if not is_pending_review_status(status):
         raise SystemExit(f"[BLOCKED] 任务卡「## 进度回写」当前状态为 {status!r}，不是「🟡待复核」，拒绝触发复核。")
 
     # Gate 2: multi-family extraction + snapshot superset + UNKNOWN hard block
-    declared_exec_fams = detect_families(exec_line, cfg["custom_families"])
+    declared_exec_fams = detect_families(exec_line, effective_custom_families)
     if not declared_exec_fams or "UNKNOWN" in declared_exec_fams:
         raise SystemExit(
             f"[BLOCKED] 执行方模型家族缺失或含 UNKNOWN（解析结果={sorted(declared_exec_fams)}），"
@@ -2362,7 +4351,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     evidence_fams, snapshot_info = verify_snapshot_evidence(
-        ws, card_path, exec_line, declared_exec_fams, cfg["custom_families"]
+        ws, card_path, exec_line, declared_exec_fams, effective_custom_families
     )
     effective_exec_fams = declared_exec_fams | evidence_fams
     if not effective_exec_fams or "UNKNOWN" in effective_exec_fams:
@@ -2371,7 +4360,18 @@ def main(argv: list[str] | None = None) -> int:
         )
     exec_fams_label = "+".join(sorted(effective_exec_fams))
 
-    visible_text = strip_fenced_and_html_comments(text)
+    try:
+        visible_text = "\n".join(
+            _lex_markdown_lines(
+                text,
+                keep_fences=False,
+                fail_on_comment_fence_ambiguity=True,
+            )
+        )
+    except _MarkdownCommentFenceAmbiguityError as exc:
+        raise SystemExit(
+            f"[BLOCKED] 任务卡 Markdown 存在跨代码围栏的 HTML 注释歧义（{exc}），为防止围栏伪造，拒绝触发独立复核。"
+        )
     m_prod = re.search(r"^>[ \t]*产物类型[：:][ \t]*([^\r\n]+)", visible_text, flags=re.MULTILINE)
     product_type = m_prod.group(1).strip() if m_prod else ""
 
@@ -2383,10 +4383,62 @@ def main(argv: list[str] | None = None) -> int:
     if not review_prompt:
         raise SystemExit(f"[BLOCKED] 任务卡 {card_path.name} 未包含「## 📋 独立复核...提示词」段落，不自动触发。")
 
-    # Gate 4: reviewer selection & set-based family mutual exclusion
-    chosen, reason = choose_reviewer(
-        args.reviewer, card_override, product_type, effective_exec_fams, cfg
+    # Gate 4: reviewer selection, source switching & set-based family mutual exclusion
+    chosen_raw, reason = choose_reviewer(
+        args.reviewer,
+        card_override,
+        product_type,
+        effective_exec_fams,
+        cfg,
+        next_reviewer=args.next_reviewer,
+        exclude_reviewers=args.exclude_reviewer,
     )
+    active_pf, active_source, is_fallback_source, fallback_index = resolve_delivery_source(
+        chosen_raw,
+        args.fallback_source,
+        effective_exec_fams,
+        effective_custom_families,
+    )
+    chosen = dict(chosen_raw)
+    chosen["prompt_fallback"] = active_pf
+    chosen["active_source"] = active_source
+
+    # Delivery mode routing guard: chat mode cannot bind fallback source/model or guarantee a fresh reverify window
+    bound_window_reasons: list[str] = []
+    if is_fallback_source or args.fallback_source is not None:
+        bound_window_reasons.append(f"--fallback-source({active_source})")
+    if args.reverify:
+        bound_window_reasons.append("--reverify")
+
+    effective_delivery_mode = args.mode
+    auto_routed_to_prompt = False
+    if bound_window_reasons:
+        if args.mode == "chat":
+            raise SystemExit(
+                f"[BLOCKED] CHAT_MODE_UNSUPPORTED：当前启用了 {' 与 '.join(bound_window_reasons)}，"
+                "Mode A（--mode chat）仅在频道线程 @助手，无法向宿主绑定备用来源/模型参数或保证零上下文独立新窗；"
+                "请改用 --mode prompt 或 --mode mcp-lock（或使用默认 --mode auto 自动路由至 prompt）。"
+            )
+        if args.mode == "auto":
+            effective_delivery_mode = "prompt"
+            auto_routed_to_prompt = True
+
+    active_use_assistant = bool(active_pf.get("use_assistant", False))
+    active_has_ua_key = "use_assistant" in active_pf
+    active_assistant = (
+        str(active_pf["assistant"])
+        if active_pf.get("assistant")
+        and (active_use_assistant or not active_pf.get("agent") or not active_has_ua_key)
+        else None
+    )
+    active_target_meta = {
+        "source": active_source,
+        "agent": str(active_pf["agent"]) if active_pf.get("agent") else None,
+        "model": str(active_pf["model"]) if active_pf.get("model") else None,
+        "effort": str(active_pf["effort"]) if active_pf.get("effort") else None,
+        "route": str(active_pf["route"]) if active_pf.get("route") else None,
+        "assistant": active_assistant,
+    }
 
     # Gate 5: workspace or parent check_handoff.py --role executor --card <CARD>
     check_script, check_source = resolve_check_handoff(ws)
@@ -2415,7 +4467,17 @@ def main(argv: list[str] | None = None) -> int:
         check_status = "not_found"
 
     # Gate 6: idempotency ledger check (`pending` is UNCONDITIONALLY blocked even with --force!)
-    fp = hashlib.sha256(f"{card_path}|{exec_line}|{chosen['id']}".encode("utf-8")).hexdigest()[:16]
+    fp_parts = [f"{card_canonical}|{exec_line}|{chosen['id']}"]
+    if is_fallback_source:
+        fp_parts.append(
+            f"source={active_source}|fb_idx={fallback_index}|model={active_pf.get('model') or ''}"
+        )
+    if args.reverify and prev_report_canonical is not None and prev_report_sha256 is not None:
+        fp_parts.append(
+            f"reverify=1|prev_report={prev_report_canonical}|prev_sha={prev_report_sha256}"
+        )
+    fp = hashlib.sha256("|".join(fp_parts).encode("utf-8")).hexdigest()[:16]
+
     state = load_state(state_path, strict=True)
     prev = state.get("triggered", {}).get(fp)
     if isinstance(prev, dict):
@@ -2439,32 +4501,56 @@ def main(argv: list[str] | None = None) -> int:
             }, ensure_ascii=False, indent=2))
             return 0
 
-    rel_card = card_path.relative_to(ws).as_posix()
+    try:
+        rel_card = card_path.relative_to(ws).as_posix()
+    except ValueError:
+        try:
+            rel_card = Path(card_canonical).relative_to(Path(ws_canonical)).as_posix()
+        except ValueError:
+            rel_card = card_path.name
+
     use_thread = not args.flat
-    is_mcp_lock = args.mode == "mcp-lock"
+    is_mcp_lock = effective_delivery_mode == "mcp-lock"
     hold_ttl_sec = max(0, int(args.hold_ttl))
     client_ref = f"review-{args.card}-{fp[:8]}-{secrets.token_hex(4)}"
 
     root_message = (
-        f"【跨家族独立复核】{ws.name} / {args.card}（{card_path.stem}）\n"
+        f"【跨家族独立复核{'（复验）' if args.reverify else ''}】{ws.name} / {args.card}（{card_path.stem}）\n"
         f"工作区：{ws}\n"
         f"执行方家族：{exec_fams_label} → 复核方：{chosen['name']}（{chosen['family']}）｜详情见回复线程"
     )
     chat_message = (
         f"@{chosen['name']} 自动触发跨家族独立复核（工作区：{ws}；任务卡：{rel_card}；"
         f"执行方家族：{exec_fams_label} → 复核方：{chosen['name']}/{chosen['family']}）。\n\n"
+        f"{reverify_guidance}"
         f"请严格按以下卡面「独立复核提示词」与目标工作区 AGENTS.md / 协作规矩执行：\n\n"
         f"{review_prompt}"
     )
     prompt_message = build_prompt_mode_text(
-        ws, card_path, rel_card, args.card, exec_fams_label, chosen, review_prompt
+        ws,
+        card_path,
+        rel_card,
+        args.card,
+        exec_fams_label,
+        chosen,
+        review_prompt,
+        client_ref=client_ref,
+        reverify_guidance=reverify_guidance,
     )
 
     mcp_args: dict[str, Any] | None = None
-    mcp_target_meta: dict[str, Any] = {}
+    mcp_target_meta: dict[str, Any] = active_target_meta
     if is_mcp_lock:
         mcp_prompt_text = build_mcp_review_prompt(
-            ws, card_path, rel_card, args.card, exec_fams_label, chosen, review_prompt, client_ref
+            ws,
+            card_path,
+            rel_card,
+            args.card,
+            exec_fams_label,
+            chosen,
+            review_prompt,
+            client_ref,
+            reverify_guidance=reverify_guidance,
         )
         mcp_args, mcp_target_meta = build_mcp_prompt_args(
             ws, chosen, client_ref, mcp_prompt_text, args.quiet
@@ -2474,16 +4560,29 @@ def main(argv: list[str] | None = None) -> int:
         "ok": True,
         "mode": "dry-run" if args.dry_run else ("mcp-lock" if is_mcp_lock else "dispatch"),
         "requested_delivery_mode": args.mode,
+        "effective_delivery_mode": effective_delivery_mode,
+        "auto_routed_to_prompt": auto_routed_to_prompt,
+        "auto_route_reason": bound_window_reasons if auto_routed_to_prompt else [],
         "thread_isolated": use_thread,
         "workspace": str(ws),
+        "workspace_canonical": ws_canonical,
         "card": str(card_path),
+        "card_canonical": card_canonical,
         "status": status,
         "executor_family": exec_fams_label,
         "declared_exec_families": sorted(declared_exec_fams),
         "evidence_families": sorted(evidence_fams),
         "effective_exec_families": sorted(effective_exec_fams),
+        "existing_reviewer_rows": existing_reviewer_rows,
         "snapshot": snapshot_info,
         "reviewer": chosen,
+        "source": active_source,
+        "fallback_source_used": is_fallback_source,
+        "fallback_index": fallback_index,
+        "reverify": bool(args.reverify),
+        "prev_report": str(prev_report_display) if prev_report_display else None,
+        "prev_report_canonical": prev_report_canonical,
+        "prev_report_sha256": prev_report_sha256,
         "selection_reason": reason,
         "check_handoff": check_status,
         "check_handoff_source": check_source,
@@ -2495,13 +4594,14 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     if args.dry_run:
-        if args.mode in ("auto", "chat"):
+        if effective_delivery_mode in ("auto", "chat"):
             if use_thread:
                 summary["root_message_preview"] = root_message
             summary["message_preview"] = chat_message
-        if args.mode in ("auto", "prompt"):
+        if effective_delivery_mode in ("auto", "prompt"):
+            summary["client_ref_preview"] = client_ref
             summary["prompt_fallback_preview"] = prompt_message
-            summary["prompt_fallback_target"] = chosen.get("prompt_fallback") or {}
+            summary["prompt_fallback_target"] = active_target_meta
         if is_mcp_lock and mcp_args is not None:
             summary["detached_hold"] = True
             summary["hold_ttl_sec"] = hold_ttl_sec
@@ -2529,12 +4629,16 @@ def main(argv: list[str] | None = None) -> int:
         "fp": fp,
         "pid": pid,
         "workspace": str(ws),
+        "workspace_canonical": ws_canonical,
         "card": args.card,
         "card_path": str(card_path),
+        "card_canonical": card_canonical,
         "reviewer": chosen["id"],
         "reviewer_id": chosen["id"],
         "reviewer_family": chosen["family"],
-        "mode": args.mode,
+        "source": active_source,
+        "reverify": bool(args.reverify),
+        "mode": effective_delivery_mode,
         "detached_hold": is_mcp_lock,
         "client_ref": client_ref,
         "started_at": started_at,
@@ -2552,28 +4656,38 @@ def main(argv: list[str] | None = None) -> int:
             "started_at": started_at,
             "status": "pending",
             "workspace": str(ws),
+            "workspace_canonical": ws_canonical,
             "card": args.card,
             "card_path": str(card_path),
+            "card_canonical": card_canonical,
             "reviewer": chosen["id"],
             "reviewer_id": chosen["id"],
             "reviewer_name": chosen["name"],
             "reviewer_family": chosen["family"],
+            "source": active_source,
+            "fallback_source_used": is_fallback_source,
+            "fallback_index": fallback_index,
+            "reverify": bool(args.reverify),
+            "prev_report": str(prev_report_display) if prev_report_display else None,
+            "prev_report_sha256": prev_report_sha256,
             "executor_families": sorted(effective_exec_fams),
             "requested_mode": args.mode,
-            "mode": args.mode,
+            "mode": effective_delivery_mode,
             "detached_hold": is_mcp_lock,
             "client_ref": client_ref,
             "pid": pid,
             "sessionKey": None,
         }
+        if is_mcp_lock or effective_delivery_mode in ("prompt", "auto"):
+            target_for_rec = mcp_target_meta if is_mcp_lock else active_target_meta
+            pending_record["agent"] = target_for_rec.get("agent")
+            pending_record["model"] = target_for_rec.get("model")
+            pending_record["effort"] = target_for_rec.get("effort")
+            pending_record["route"] = target_for_rec.get("route")
+            pending_record["assistant"] = target_for_rec.get("assistant")
         if is_mcp_lock:
             pending_record["hold_ttl_sec"] = hold_ttl_sec
             pending_record["hold_expires_at"] = hold_expires_at
-            pending_record["agent"] = mcp_target_meta.get("agent")
-            pending_record["model"] = mcp_target_meta.get("model")
-            pending_record["effort"] = mcp_target_meta.get("effort")
-            pending_record["route"] = mcp_target_meta.get("route")
-            pending_record["assistant"] = mcp_target_meta.get("assistant")
 
         def _claim_pending(cur_state: dict[str, Any]) -> tuple[bool, tuple[str | None, dict[str, Any] | None]]:
             triggered = cur_state.setdefault("triggered", {})
@@ -2633,6 +4747,7 @@ def main(argv: list[str] | None = None) -> int:
                 "detached_hold": True,
                 "hold_ttl_sec": hold_ttl_sec,
                 "hold_expires_at": hold_expires_at,
+                "prompt_fallback_target": mcp_target_meta,
                 "mcp_payload": {
                     "action": "call",
                     "atom": "prompt",
@@ -2665,18 +4780,18 @@ def main(argv: list[str] | None = None) -> int:
             update_ledger_atomic(state_path, _apply_fail)
 
         assert mirasim_cmd is not None
-        actual_mode = args.mode
+        actual_mode = effective_delivery_mode
         fallback_from = None
         delivery_info: dict[str, Any] = {}
 
-        if args.mode in ("auto", "chat"):
+        if effective_delivery_mode in ("auto", "chat"):
             ok, chat_res = dispatch_via_chat(
                 mirasim_cmd, port, room, use_thread, root_message, chat_message, chosen
             )
             if ok:
                 actual_mode = "chat"
                 delivery_info = chat_res
-            elif args.mode == "auto" and chat_res.get("unavailable"):
+            elif effective_delivery_mode == "auto" and chat_res.get("unavailable"):
                 fallback_from = "chat"
                 ok2, prompt_res = dispatch_via_prompt(
                     mirasim_cmd, port, ws, args.timeout, args.quiet, prompt_message, chosen
@@ -2705,11 +4820,20 @@ def main(argv: list[str] | None = None) -> int:
             "ts": utc_now_iso(),
             "status": "success",
             "workspace": str(ws),
+            "workspace_canonical": ws_canonical,
             "card": args.card,
             "card_path": str(card_path),
+            "card_canonical": card_canonical,
             "reviewer": chosen["id"],
             "reviewer_id": chosen["id"],
             "reviewer_family": chosen["family"],
+            "source": active_source,
+            "fallback_source_used": is_fallback_source,
+            "fallback_index": fallback_index,
+            "reverify": bool(args.reverify),
+            "prev_report": str(prev_report_display) if prev_report_display else None,
+            "prev_report_sha256": prev_report_sha256,
+            "client_ref": client_ref,
             "executor_families": sorted(effective_exec_fams),
             "delivery_mode": actual_mode,
         }
@@ -2722,6 +4846,11 @@ def main(argv: list[str] | None = None) -> int:
             record["address"] = (delivery_info.get("post_result") or {}).get("address")
         else:
             record["sessionKey"] = delivery_info.get("sessionKey")
+            record["agent"] = active_target_meta.get("agent")
+            record["model"] = active_target_meta.get("model")
+            record["effort"] = active_target_meta.get("effort")
+            record["route"] = active_target_meta.get("route")
+            record["assistant"] = active_target_meta.get("assistant")
             record["fallback_target"] = delivery_info.get("fallback_target")
 
         def _commit_success(cur_state: dict[str, Any]) -> tuple[bool, None]:
@@ -2735,6 +4864,7 @@ def main(argv: list[str] | None = None) -> int:
         update_ledger_atomic(state_path, _commit_success)
 
         summary["delivery_mode"] = actual_mode
+        summary["client_ref"] = client_ref
         if fallback_from:
             summary["fallback_from"] = fallback_from
         summary.update(delivery_info)

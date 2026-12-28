@@ -3,10 +3,11 @@
 """sync_board.py — 从任务卡自动生成 AGENTS.md §4 看板与任务卡索引清单（multi-agent-project 配套）
 
 用法：
-    python scripts/sync_board.py                  # 同步当前目录的 AGENTS.md 与任务卡索引
-    python scripts/sync_board.py PATH             # 指定项目或线级根目录
-    python scripts/sync_board.py PATH --check     # 只比对不写盘（不一致退出码为 1）
-    python scripts/sync_board.py --version        # 查看脚本版本号
+    python scripts/sync_board.py                        # 同步当前目录的 AGENTS.md 与任务卡索引
+    python scripts/sync_board.py PATH                   # 指定项目或线级根目录
+    python scripts/sync_board.py PATH --recent-closed 15  # 展开全部未收口卡 + 最近 15 张已收口卡，其余折叠为 1 行汇总
+    python scripts/sync_board.py PATH --check           # 只比对不写盘（不一致退出码为 1）
+    python scripts/sync_board.py --version              # 查看脚本版本号
 
 行为：
   - 只改两对标记之间的内容：
@@ -16,6 +17,7 @@
     标记未闭合、顺序异常或标记区内含非看板/非卡清单内容时拒绝写入并返回退出码 1。
   - 按卡号自然序排列；任务名与依赖按“卡头新格式（一级标题＋`> 依赖：`）→ 现有索引表同卡号行 → 卡文件名下划线后部分”取值；
     状态符号与状态词以卡面为准，现有索引行状态后的括号备注原样保留；任务名不截断，生成行列宽不做对齐。
+  - 支持 `--recent-closed N`（或 `handoff_config.json` 的 `board_recent_closed`）折叠历史已收口卡与归档卡为 1 行汇总。
 """
 from __future__ import annotations
 
@@ -30,7 +32,7 @@ from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.4"
+__version__ = "0.6.0"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -86,13 +88,7 @@ class SyncResult:
     notices: tuple[str, ...] = ()
 
 
-def natural_card_sort_key(card_id: str, filename: str = "") -> tuple[object, ...]:
-    tokens = re.findall(r"\d+|\D+", card_id)
-    key_parts: list[tuple[int, object]] = [
-        (0, int(tok)) if tok.isdigit() else (1, tok.casefold())
-        for tok in tokens
-    ]
-    return (tuple(key_parts), card_id.casefold(), filename.casefold())
+natural_card_sort_key = hl.natural_card_sort_key
 
 
 def normalize_task_name(name: str) -> str:
@@ -248,6 +244,8 @@ def parse_existing_index_cards(
         first_cell = row_cells[id_col].strip(" *`") if id_col < len(row_cells) else (row_cells[0].strip(" *`") if row_cells else "")
         if not first_cell and all(not c.strip() for c in row_cells):
             continue
+        if first_cell == "归档汇总":
+            continue
         if first_cell.startswith("【") or hl.PLACEHOLDER_RE.search(first_cell):
             continue
         if first_cell.upper() in ("TX", "TY", "TZ") and any("【例" in c or "示例" in c for c in row_cells):
@@ -317,7 +315,7 @@ def parse_existing_index_cards(
             continue
 
         raw_cid = row_cells[id_col].strip(" *`") if id_col < len(row_cells) else ""
-        if not raw_cid:
+        if not raw_cid or raw_cid == "归档汇总":
             continue
         raw_name = row_cells[name_col].strip() if name_col < len(row_cells) else ""
         if hl.PLACEHOLDER_RE.search(raw_name) or (raw_name.startswith("【") and raw_name.endswith("】")):
@@ -497,7 +495,9 @@ def collect_cards(
     )
 
     index_parent = idx_fp.parent
-    raw_cards = sorted(fp for fp in cards_dir.glob("*.md") if "复核" not in fp.stem)
+    raw_cards = sorted(
+        fp for fp in cards_dir.glob("*.md") if "复核" not in fp.stem and fp.name != hl.ARCHIVED_INDEX_FILENAME
+    )
     parsed_cards: list[tuple[Path, str, hl.CardHeaderInfo, str]] = []
     for fp in raw_cards:
         text = hl.read_utf8(fp)
@@ -800,12 +800,65 @@ def render_cards_lines(rows: list[CardBoardRow], *, include_header: bool = True)
     return out
 
 
-def compute_synced_bytes(raw_bytes: bytes, span: MarkerSpan, tag: str, rows: list[CardBoardRow]) -> bytes:
-    if tag == "board":
-        lines = render_board_lines(rows)
+def compute_synced_bytes(
+    raw_bytes: bytes,
+    span: MarkerSpan,
+    tag: str,
+    rows: list[CardBoardRow],
+    *,
+    root: Optional[Path] = None,
+    cfg: Optional[hl.HandoffConfig] = None,
+    recent_closed: Optional[int] = None,
+) -> bytes:
+    effective_recent = (
+        recent_closed if recent_closed is not None else (cfg.board_recent_closed if cfg is not None else 0)
+    )
+    if effective_recent <= 0:
+        if tag == "board":
+            lines = render_board_lines(rows)
+        else:
+            inc_hdr = not _prefix_has_table_header(raw_bytes[: span.inner_start])
+            lines = render_cards_lines(rows, include_header=inc_hdr)
     else:
-        inc_hdr = not _prefix_has_table_header(raw_bytes[: span.inner_start])
-        lines = render_cards_lines(rows, include_header=inc_hdr)
+        unclosed = [r for r in rows if not r.checked]
+        closed = [r for r in rows if r.checked]
+        kept_closed = closed[-effective_recent:]
+        overflow_closed = len(closed) - len(kept_closed)
+        archived_cnt = len(hl.list_archived_cards(root, cfg)) if (root is not None and cfg is not None) else 0
+        total_folded = overflow_closed + archived_cnt
+        visible_rows = sorted(
+            unclosed + kept_closed,
+            key=lambda r: natural_card_sort_key(r.card_id, r.filename),
+        )
+        if tag == "board":
+            lines = render_board_lines(visible_rows)
+            if total_folded > 0:
+                arch_index_rel = (
+                    f"{cfg.archived_cards_dir}/{hl.ARCHIVED_INDEX_FILENAME}"
+                    if cfg is not None
+                    else f"文档/任务卡/_归档/{hl.ARCHIVED_INDEX_FILENAME}"
+                )
+                lines.insert(
+                    0,
+                    f"- [x] **历史已收口卡折叠汇总（共 {total_folded} 张）** —— 见 `{arch_index_rel}`",
+                )
+        else:
+            inc_hdr = not _prefix_has_table_header(raw_bytes[: span.inner_start])
+            lines = render_cards_lines(visible_rows, include_header=inc_hdr)
+            if total_folded > 0:
+                if root is not None and cfg is not None:
+                    arch_idx_fp = root / cfg.archived_cards_dir / hl.ARCHIVED_INDEX_FILENAME
+                    idx_parent = (root / cfg.index_file).parent
+                    try:
+                        rel_to_index = Path(os.path.relpath(arch_idx_fp, idx_parent)).as_posix()
+                    except ValueError:
+                        rel_to_index = arch_idx_fp.as_posix()
+                else:
+                    rel_to_index = f"_归档/{hl.ARCHIVED_INDEX_FILENAME}"
+                summary_row = (
+                    f"| 归档汇总 | 历史已收口/作废卡（共 {total_folded} 张） | ✅已归档 | — | `{rel_to_index}` |"
+                )
+                lines.insert(2 if inc_hdr else 0, summary_row)
     inner = (span.eol.join(ln.encode("utf-8") for ln in lines) + span.eol) if lines else b""
     return raw_bytes[: span.inner_start] + inner + raw_bytes[span.inner_end :]
 
@@ -825,7 +878,13 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def sync_project(root: Path, *, check_only: bool = False, cfg: Optional[hl.HandoffConfig] = None) -> SyncResult:
+def sync_project(
+    root: Path,
+    *,
+    check_only: bool = False,
+    cfg: Optional[hl.HandoffConfig] = None,
+    recent_closed: Optional[int] = None,
+) -> SyncResult:
     if cfg is None:
         cfg = hl.load_handoff_config(root)
         for w in cfg.warnings:
@@ -833,6 +892,8 @@ def sync_project(root: Path, *, check_only: bool = False, cfg: Optional[hl.Hando
 
     notices: list[str] = []
     rows, dup_issues, unparsed_files = collect_cards(root, cfg, notices_out=notices)
+    effective_recent = recent_closed if recent_closed is not None else cfg.board_recent_closed
+    archived_cnt = len(hl.list_archived_cards(root, cfg)) if effective_recent > 0 else 0
     updated: list[str] = []
     unchanged: list[str] = []
     drifted: list[str] = []
@@ -871,12 +932,20 @@ def sync_project(root: Path, *, check_only: bool = False, cfg: Optional[hl.Hando
             if not hdr_ok:
                 errors.append(f"{disp_name}：{hdr_err}")
                 continue
-        if not rows:
+        if not rows and not (effective_recent > 0 and archived_cnt > 0):
             hints.append(f"{cfg.cards_dir}/ 下暂无任务卡，保留 {disp_name} 现有标记区内容不变")
             unchanged.append(disp_name)
             continue
 
-        new_bytes = compute_synced_bytes(raw_bytes, span, tag, rows)
+        new_bytes = compute_synced_bytes(
+            raw_bytes,
+            span,
+            tag,
+            rows,
+            root=root,
+            cfg=cfg,
+            recent_closed=recent_closed,
+        )
         if new_bytes == raw_bytes:
             unchanged.append(disp_name)
         elif check_only:
@@ -908,11 +977,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="从任务卡生成 AGENTS.md §4 看板与任务卡索引清单（仅替换标记之间内容）")
     parser.add_argument("path", nargs="?", default=".", help="项目或线级根目录（默认当前目录）")
     parser.add_argument("--check", action="store_true", help="只比对不写盘；不一致或标记异常时返回退出码 1")
+    parser.add_argument(
+        "--recent-closed",
+        type=int,
+        default=None,
+        help="展开全部未收口卡 + 最近 N 张已收口卡，其余折叠为 1 行归档汇总；0 表示全量展开；优先级 CLI > handoff_config.json > 0",
+    )
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
 
+    if args.recent_closed is not None and args.recent_closed < 0:
+        print("错误：--recent-closed 必须 >= 0", file=sys.stderr)
+        return 2
+
     root = Path(args.path).resolve()
-    res = sync_project(root, check_only=args.check)
+    res = sync_project(root, check_only=args.check, recent_closed=args.recent_closed)
 
     for w in res.dup_issues:
         print(f"警告：{w}", file=sys.stderr)

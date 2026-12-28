@@ -28,16 +28,29 @@ Phase 2 (`--confirm-nonce <nonce>`):
     (`<ledger_path>.lock`: re-read -> merge single record -> fsync -> `os.replace` -> unlock).
   - [G6] Either invokes `mirasim ui-cli prompt` (`--mode cli`) and atomically transitions
     ledger to `success` or `failure` before releasing both locks, OR returns a locked MCP
-    dispatch contract (`--mode mcp-lock`, recording `detached_hold=True` + `hold_ttl_sec`)
-    finalized via `--commit` / `--fail`.
+    dispatch contract (`--mode mcp-lock`, recording `detached_hold=True` + `hold_ttl_sec`,
+    with `newWorktree` formatted as `{branch?}` object schema) finalized via `--commit` / `--fail`.
   - Never auto-approves interactive permission prompts or questions.
 
+Rework Loop (Clean New-Window Rework):
+  - `--dry-run --rework` / `--confirm-nonce`: human-confirmed clean new-window rework
+    (allows `🔵待收口`, `🟡待复核`, `⛔退回`, `⬜可派`; blocks `⏳`/`✅`/`🗄️`/`🟠`/`⏸️`).
+  - `--max-rework-rounds N` / `--rework-until <ISO>` (at initial dry-run or via `--grant-rework`):
+    authorizes `--auto-rework` within strict round and deadline bounds; unauthorized,
+    expired, or over-limit `--auto-rework` calls hard-block (`ok=false`, non-zero rc).
+  - `--review-report <path>`: when `--rework-note` is omitted, automatically extracts and
+    safely truncates the `## 会出错` section into the rework prompt.
+
+Path Handling:
+  - Preserves Windows mapped drive letters (e.g. `X:\\proj`) in external `workdir` and prompt
+    text by default (opt-in `--expand-unc` to resolve symlinks/UNC), while always using
+    canonical paths internally for fingerprints, lock keys, contract checks, and reconciliation.
+
 Recovery & Governance:
-  - `--status`: inspects `pending` / `success` / `failure` / `voided` records and active locks.
+  - `--status`: inspects `pending` / `success` / `failure` / `voided` / `superseded` records and active locks.
   - `--reconcile`: reconciles dead/expired `pending` records against live `ui-cli sessions`
-    (respecting `detached_hold=True` within `hold_ttl_sec` grace window; backfill `success`
-    if session exists, mark `failure` if confirmed absent, keep `pending` if host
-    unreachable) AND reclaims orphan lock files (`orphan-lock` recovery).
+    (verifying canonical `workdir`, strict raw `clientRef` priority, and ambiguity protection;
+    respecting `detached_hold=True` within `hold_ttl_sec` grace window) AND reclaims orphan locks.
   - `--void <fp> --reason "..."`: manually transitions a record to `voided` while preserving
     full audit history and removing stale locks.
 
@@ -69,10 +82,18 @@ for _stream in (sys.stdout, sys.stderr):
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-DISALLOW_STATUS_MARKERS = ("⏳", "🟡", "🔵", "✅", "⛔", "🗄️", "🟠", "执行中", "待复核", "待收口", "已收口", "退回", "作废", "待裁定")
+DISALLOW_STATUS_MARKERS = (
+    "⏳", "🟡", "🔵", "✅", "⛔", "🗄️", "🟠", "⏸", "⏸️",
+    "执行中", "待复核", "待收口", "已收口", "退回", "作废", "待裁定", "暂缓",
+)
+DISALLOW_REWORK_STATUS_MARKERS = (
+    "⏳", "✅", "🗄️", "🟠", "⏸", "⏸️",
+    "执行中", "已收口", "作废", "待裁定", "暂缓",
+)
 DEFAULT_HOLD_TTL_SEC = 600
 LEDGER_LOCK_TIMEOUT_SEC = 15.0
 LEDGER_LOCK_STALE_SEC = 30.0
+REWORK_NOTE_MAX_CHARS = 1200
 
 CONTRACT_SIGNED_FIELDS: tuple[str, ...] = (
     "nonce",
@@ -98,6 +119,14 @@ CONTRACT_SIGNED_FIELDS: tuple[str, ...] = (
 CONTRACT_OPTIONAL_SIGNED_FIELDS: tuple[str, ...] = (
     "swarm",
     "swarm_models",
+    "rework",
+    "parent_fp",
+    "max_rework_rounds",
+    "rework_until",
+    "review_report",
+    "rework_note",
+    "workspace_canonical",
+    "card_path_canonical",
 )
 DEFAULT_SWARM_MODELS: tuple[str, ...] = (
     "gemini-4-neon-high",
@@ -142,6 +171,419 @@ def parse_iso(ts: str | None) -> datetime | None:
         return dt
     except Exception:
         return None
+
+
+def display_path(p: str | Path, *, expand_unc: bool = False) -> Path:
+    """Return user-facing absolute Path without unintended Windows mapped-drive -> UNC expansion.
+
+    By default (`expand_unc=False`), uses `os.path.abspath(os.path.expanduser(...))` so mapped
+    drives such as `X:\\proj` remain `X:\\proj` instead of expanding to `\\\\server\\share\\proj`.
+    """
+    raw = os.path.expanduser(str(p))
+    if expand_unc:
+        try:
+            return Path(raw).resolve()
+        except OSError:
+            return Path(os.path.abspath(raw))
+    return Path(os.path.abspath(raw))
+
+
+def canonical_path(p: str | Path) -> str:
+    """Return canonical resolved path string for internal fingerprints and identity checks."""
+    raw = os.path.expanduser(str(p))
+    try:
+        return str(Path(raw).resolve())
+    except OSError:
+        return os.path.abspath(raw)
+
+
+def norm_canonical_path(p: str | Path) -> str:
+    """Return case/separator-normalized canonical path for reliable cross-path comparison."""
+    s = str(p).strip()
+    if not s:
+        return ""
+    return os.path.normcase(os.path.normpath(canonical_path(s)))
+
+
+def _safe_rel_card(card_path: Path, ws: Path) -> str:
+    try:
+        return card_path.relative_to(ws).as_posix()
+    except ValueError:
+        try:
+            return Path(canonical_path(card_path)).relative_to(Path(canonical_path(ws))).as_posix()
+        except ValueError:
+            return card_path.name
+
+
+def parse_max_rework_rounds(raw: int | None) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or int(raw) < 1:
+        raise SystemExit("[ERROR] --max-rework-rounds 必须为 >= 1 的正整数。")
+    return int(raw)
+
+
+def parse_rework_until(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        raise SystemExit("[ERROR] --rework-until 不能为空字符串。")
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception as exc:
+        raise SystemExit(
+            f"[ERROR] --rework-until 时间格式无效（需 ISO-8601，如 2026-12-27T09:00:00+08:00）：{raw!r}"
+        ) from exc
+    if dt.tzinfo is None:
+        local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+        dt = dt.replace(tzinfo=local_tz)
+    return dt.isoformat()
+
+
+def extract_review_report_issues(
+    report_path_raw: str | None,
+    ws: Path,
+    *,
+    max_chars: int = REWORK_NOTE_MAX_CHARS,
+) -> str | None:
+    """Safely extract the `## 会出错` section from a review report when `--rework-note` is omitted."""
+    if not report_path_raw or not report_path_raw.strip():
+        return None
+    rp = Path(os.path.expanduser(report_path_raw.strip()))
+    if not rp.is_absolute():
+        rp = ws / rp
+    if not rp.is_file():
+        return None
+    try:
+        raw = rp.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    capturing = False
+    captured: list[str] = []
+
+    for line in lines:
+        stripped_l = line.lstrip(" ")
+        indent = len(line) - len(stripped_l)
+        if indent <= 3:
+            m_fence = re.match(r"^(`{3,}|~{3,})", stripped_l)
+            if m_fence:
+                marker = m_fence.group(1)
+                if not in_fence:
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                elif (
+                    marker[0] == fence_char
+                    and len(marker) >= fence_len
+                    and stripped_l[len(marker):].strip() == ""
+                ):
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+
+        if not in_fence and re.match(r"^##(?!#)\s*", line):
+            if capturing:
+                break
+            if re.match(r"^##\s+会出错(?:\s|[（(：:—–-]|$)", line):
+                capturing = True
+                continue
+        if capturing:
+            captured.append(line)
+
+    if not captured:
+        return None
+
+    body = "\n".join(captured)
+    # Strip ANSI escape sequences and C0/C1 control characters (keeping \n and \t)
+    body = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", body)
+    body = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", body).strip()
+    if not body:
+        return None
+    if len(body) > max_chars:
+        suffix = "…（已安全截断）"
+        cut = max(1, max_chars - len(suffix))
+        body = body[:cut].rstrip() + suffix
+    return body
+
+
+class DispatchBlockedError(Exception):
+    """Structured fail-closed gate error converted into JSON `ok=false` + rc=1."""
+
+    def __init__(self, action: str, message: str, **extra: Any) -> None:
+        super().__init__(message)
+        self.action = action
+        self.message = message
+        self.extra = extra
+
+
+def _emit_blocked(action: str, message: str, **extra: Any) -> int:
+    payload: dict[str, Any] = {
+        "ok": False,
+        "action": action,
+        "error": message,
+        **extra,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    print(message, file=sys.stderr)
+    return 1
+
+
+def _record_workspace_canonical(rec: dict[str, Any]) -> str:
+    raw = rec.get("workspace_canonical") or rec.get("workspace")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    return norm_canonical_path(raw)
+
+
+def _record_card_path_canonical(rec: dict[str, Any]) -> str:
+    raw = rec.get("card_path_canonical") or rec.get("card_path")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    return norm_canonical_path(raw)
+
+
+def _record_matches_target_scope(
+    rec: dict[str, Any],
+    *,
+    expected_ws_canon: str,
+    expected_card_key: str,
+    expected_card_id: str | None = None,
+    expected_card_path_canon: str | None = None,
+) -> tuple[bool, str, str]:
+    """Verify a ledger record belongs to the exact target canonical workspace & card."""
+    rec_ws = _record_workspace_canonical(rec)
+    if not rec_ws or rec_ws != expected_ws_canon:
+        return (
+            False,
+            "REWORK_CHAIN_WORKSPACE_MISMATCH",
+            f"记录工作区与当前目标工作区不匹配（record_ws={rec.get('workspace')!r}）",
+        )
+    rec_ck = str(rec.get("card_key") or "").strip()
+    if not rec_ck or rec_ck != expected_card_key:
+        return (
+            False,
+            "REWORK_CARD_MISMATCH",
+            f"记录 card_key 与当前任务卡不匹配（record_card_key={rec_ck!r}, expected={expected_card_key!r}）",
+        )
+    if expected_card_id is not None:
+        rec_cid = str(rec.get("card_id") or "").strip()
+        if not rec_cid or rec_cid.lower() != expected_card_id.strip().lower():
+            return (
+                False,
+                "REWORK_CARD_MISMATCH",
+                f"记录卡号与当前任务卡不匹配（record_card_id={rec_cid!r}, expected={expected_card_id!r}）",
+            )
+    if expected_card_path_canon:
+        rec_cp = _record_card_path_canonical(rec)
+        if rec_cp and rec_cp != expected_card_path_canon:
+            return (
+                False,
+                "REWORK_CARD_MISMATCH",
+                f"记录任务卡路径与当前任务卡不匹配（record_card_path={rec.get('card_path')!r}）",
+            )
+    return True, "", ""
+
+
+def validate_rework_chain(
+    records: dict[str, Any],
+    start_fp: str,
+    *,
+    expected_ws_canon: str,
+    expected_card_key: str,
+    expected_card_id: str | None = None,
+    expected_card_path_canon: str | None = None,
+    require_valid_status: bool = True,
+) -> tuple[list[tuple[str, dict[str, Any]]], str, dict[str, Any]]:
+    """Fail-closed validation of the ENTIRE authorization chain from `start_fp` up to root.
+
+    Verifies:
+      - No missing direct parent, intermediate ancestor, or root record.
+      - No cycles in `parent_fp` links.
+      - No initial record (`rework is False`) illegally carrying a `parent_fp`.
+      - EVERY record in the chain matches `expected_ws_canon`, `expected_card_key`,
+        normalized `expected_card_id`, and `expected_card_path_canon` (when available).
+      - EVERY record's cached `root_fp` / `rework_root_fp` (if present) equals the actual
+        walked `root_fp` (never blindly trusting a child's cached root or rework auth).
+      - Every record in the chain has status in `("success", "superseded")` when required.
+    """
+    if not isinstance(start_fp, str) or not start_fp.strip():
+        raise DispatchBlockedError(
+            "REWORK_INVALID_PARENT_FP",
+            "[BLOCKED] G1-REWORK 父派发指纹 parent_fp 无效或为空。",
+        )
+
+    cur_fp = start_fp.strip()
+    visited: set[str] = set()
+    chain: list[tuple[str, dict[str, Any]]] = []
+
+    while True:
+        if cur_fp in visited:
+            raise DispatchBlockedError(
+                "REWORK_CHAIN_CYCLE",
+                f"[BLOCKED] G1-REWORK 返修授权链存在环路（重复命中 fp={cur_fp}），拒绝继续。",
+                parent_fp=start_fp,
+                cycle_fp=cur_fp,
+            )
+        visited.add(cur_fp)
+
+        rec = records.get(cur_fp)
+        if not isinstance(rec, dict):
+            if cur_fp == start_fp.strip():
+                raise DispatchBlockedError(
+                    "REWORK_PARENT_NOT_FOUND",
+                    f"[BLOCKED] G1-REWORK 账本中未找到父派发记录 parent_fp={cur_fp}。",
+                    parent_fp=cur_fp,
+                )
+            raise DispatchBlockedError(
+                "REWORK_CHAIN_BROKEN",
+                f"[BLOCKED] G1-REWORK 返修授权链断裂：缺少祖先/根记录 fp={cur_fp}。",
+                parent_fp=start_fp,
+                missing_fp=cur_fp,
+            )
+
+        rec_fp_field = rec.get("fp")
+        if rec_fp_field is not None and str(rec_fp_field).strip() != cur_fp:
+            raise DispatchBlockedError(
+                "REWORK_CHAIN_INVALID",
+                f"[BLOCKED] G1-REWORK 返修授权链记录损坏：键 {cur_fp} 与内部 fp={rec_fp_field!r} 不一致。",
+                parent_fp=start_fp,
+                node_fp=cur_fp,
+            )
+
+        scope_ok, scope_code, scope_reason = _record_matches_target_scope(
+            rec,
+            expected_ws_canon=expected_ws_canon,
+            expected_card_key=expected_card_key,
+            expected_card_id=expected_card_id,
+            expected_card_path_canon=expected_card_path_canon,
+        )
+        if not scope_ok:
+            raise DispatchBlockedError(
+                scope_code,
+                f"[BLOCKED] G1-REWORK 返修授权链节点 fp={cur_fp} 跨卡或跨工作区校验失败：{scope_reason}",
+                parent_fp=start_fp,
+                node_fp=cur_fp,
+                card_id=expected_card_id,
+            )
+
+        if require_valid_status and rec.get("status") not in ("success", "superseded"):
+            raise DispatchBlockedError(
+                "REWORK_PARENT_INVALID_STATUS",
+                f"[BLOCKED] G1-REWORK 返修授权链节点 fp={cur_fp} 状态为 {rec.get('status')!r}，"
+                "全链记录均须为已启动状态（success/superseded）。",
+                parent_fp=start_fp,
+                node_fp=cur_fp,
+                node_status=rec.get("status"),
+            )
+
+        raw_parent = rec.get("parent_fp")
+        if raw_parent is not None:
+            if not isinstance(raw_parent, str) or not raw_parent.strip():
+                raise DispatchBlockedError(
+                    "REWORK_CHAIN_INVALID",
+                    f"[BLOCKED] G1-REWORK 返修授权链节点 fp={cur_fp} 的 parent_fp 字段非法：{raw_parent!r}。",
+                    parent_fp=start_fp,
+                    node_fp=cur_fp,
+                )
+            if rec.get("rework") is not True:
+                raise DispatchBlockedError(
+                    "REWORK_PARENT_FP_FORBIDDEN_ON_INITIAL",
+                    f"[BLOCKED] G1-REWORK 首派记录 fp={cur_fp} 异常携带 parent_fp={raw_parent!r}，"
+                    "禁止借用或继承其他派发授权链。",
+                    parent_fp=start_fp,
+                    node_fp=cur_fp,
+                    illegal_parent_fp=raw_parent,
+                )
+            next_parent: str | None = raw_parent.strip()
+        else:
+            next_parent = None
+
+        chain.append((cur_fp, rec))
+        if next_parent is None:
+            break
+        cur_fp = next_parent
+
+    actual_root_fp, root_rec = chain[-1]
+
+    # Verify cached root_fp / rework_root_fp on EVERY node in chain matches actual walked root
+    for node_fp, node_rec in chain:
+        for root_key in ("root_fp", "rework_root_fp"):
+            cached = node_rec.get(root_key)
+            if cached is not None:
+                if not isinstance(cached, str) or cached.strip() != actual_root_fp:
+                    raise DispatchBlockedError(
+                        "REWORK_ROOT_MISMATCH",
+                        f"[BLOCKED] G1-REWORK 节点 fp={node_fp} 缓存的 {root_key}={cached!r} "
+                        f"与实走根记录 {actual_root_fp!r} 不一致，拒绝借用未核验根授权。",
+                        parent_fp=start_fp,
+                        node_fp=node_fp,
+                        cached_root_fp=cached,
+                        actual_root_fp=actual_root_fp,
+                    )
+
+    return chain, actual_root_fp, root_rec
+
+
+def _resolve_root_rework_budget(root_rec: dict[str, Any]) -> tuple[int | None, str | None]:
+    """Read `(max_rework_rounds, rework_until)` strictly from the verified root record."""
+    max_rounds = root_rec.get("max_rework_rounds")
+    if max_rounds is not None:
+        if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
+            raise DispatchBlockedError(
+                "REWORK_CHAIN_INVALID",
+                f"[BLOCKED] G1-REWORK 根记录 max_rework_rounds 字段非法：{max_rounds!r}。",
+            )
+    until = root_rec.get("rework_until")
+    if until is not None and (not isinstance(until, str) or not until.strip()):
+        raise DispatchBlockedError(
+            "REWORK_CHAIN_INVALID",
+            f"[BLOCKED] G1-REWORK 根记录 rework_until 字段非法：{until!r}。",
+        )
+    return max_rounds, until
+
+
+def _count_root_rework_usage(
+    records: dict[str, Any],
+    *,
+    expected_ws_canon: str,
+    expected_card_key: str,
+    expected_card_id: str,
+    expected_card_path_canon: str,
+    verified_root_fp: str,
+    root_rec: dict[str, Any],
+    parent_rec: dict[str, Any],
+) -> tuple[int, int, int]:
+    """Compute `(max_existing_round_for_card, root_round, rework_count_under_root)` strictly scoped."""
+    root_round = int(root_rec.get("round", 1))
+    max_existing_round = max(root_round, int(parent_rec.get("round", 1)))
+    rework_count_under_root = 0
+
+    for rec_fp, rec in records.items():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status") not in ("success", "pending", "superseded"):
+            continue
+        ok, _, _ = _record_matches_target_scope(
+            rec,
+            expected_ws_canon=expected_ws_canon,
+            expected_card_key=expected_card_key,
+            expected_card_id=expected_card_id,
+            expected_card_path_canon=expected_card_path_canon,
+        )
+        if not ok:
+            continue
+        max_existing_round = max(max_existing_round, int(rec.get("round", 1)))
+        rec_root = rec.get("root_fp")
+        if rec_fp != verified_root_fp and isinstance(rec_root, str) and rec_root.strip() == verified_root_fp:
+            rework_count_under_root += 1
+
+    return max_existing_round, root_round, rework_count_under_root
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
@@ -531,15 +973,15 @@ def find_card(workspace: Path, card_id: str) -> Path:
         except Exception:
             pass
 
-    seen: set[Path] = set()
+    seen: set[str] = set()
     for rel in search_dirs:
         d = workspace / rel
         if d.is_dir():
             for f in sorted(d.glob("*.md")):
-                rf = f.resolve()
+                rf = norm_canonical_path(f)
                 if rf not in seen and pattern.match(f.stem):
                     seen.add(rf)
-                    candidates.append(f)
+                    candidates.append(Path(os.path.abspath(str(f))))
     if not candidates:
         raise SystemExit(f"[ERROR] 未在 {workspace} 下找到卡号 {card_id} 对应的任务卡。")
     if len(candidates) > 1:
@@ -548,34 +990,752 @@ def find_card(workspace: Path, card_id: str) -> Path:
     return candidates[0]
 
 
-def validate_card_dispatchable(card_path: Path) -> tuple[str, str, str]:
-    """Validate G2: top-level status must be ⬜可派 and execution prompt must exist."""
-    text = card_path.read_text(encoding="utf-8", errors="replace")
-    m_status = re.search(r"^-\s*状态[：:]\s*([^\r\n]+)", text, flags=re.MULTILINE)
-    status = m_status.group(1).strip() if m_status else ""
-    status_clean = status.strip().strip("`*")
-    matches_dispatchable = bool(
-        re.match(r"^⬜\s*可派(?:\s*(?:[（(][^）)]*[）)]|—.*|–.*|-.*))?$", status_clean)
-    )
-    has_other = any(tok in status_clean for tok in DISALLOW_STATUS_MARKERS)
-    has_negation = any(neg in status_clean for neg in ("不是可派", "非可派", "不可派"))
-    if not matches_dispatchable or has_other or has_negation:
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)|^ {0,3}#{2,3}进度回写")
+_THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+_LINK_REF_DEF_RE = re.compile(r'^ {0,3}\[[^\]\n]+\]:[ \t]*(?:<[^>\n]*>|[^\s<>]+)(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\)))?[ \t]*$')
+_LINK_REF_TITLE_ONLY_RE = re.compile(r'^ {0,3}(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\))[ \t]*$')
+_HTML1_OPEN_RE = re.compile(r"^ {0,3}<(script|style|pre|textarea)(?:[ \t>]|$)", flags=re.IGNORECASE)
+_HTML3_OPEN_RE = re.compile(r"^ {0,3}<\?")
+_HTML4_OPEN_RE = re.compile(r"^ {0,3}<![A-Za-z]")
+_HTML5_OPEN_RE = re.compile(r"^ {0,3}<!\[CDATA\[")
+_EMPTY_LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+(?:[-+*]|\d{1,9}[.)]))*[ \t]*$")
+_NON_EMPTY_LIST_INTERRUPT_RE = re.compile(r"^ {0,3}(?:[-+*]|1[.)])[ \t]+")
+_PROGRESS_HEADING_TITLE_RE = re.compile(r"^进度回写(?:\b|\s|$|[（(：:—–\-\[【])")
+
+
+class _MarkdownCommentFenceAmbiguityError(ValueError):
+    """Raised when an open multi-line HTML comment contains a Markdown code fence delimiter."""
+
+
+def _has_4_col_indent(line: str) -> bool:
+    """Return True if a non-blank line has >= 4 columns of leading indentation (CommonMark 4-column tab stop)."""
+    col = 0
+    for ch in line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            return col >= 4
+    return False
+
+
+def _parse_bq_prefix(line: str, max_depth: int | None = None) -> tuple[int, str]:
+    """Strip up to `max_depth` CommonMark blockquote markers (`^ {0,3}>[ \\t]?`) with 4-col tab stops.
+
+    Returns `(depth, inner)` where leading spaces/tabs of `inner` are materialized into exact spaces
+    relative to the inner container's column 0 so `^ {0,3}` and `_has_4_col_indent` stay CommonMark-exact.
+    """
+    n = len(line)
+    pos = 0
+    col = 0
+    pending_spaces = 0
+    depth = 0
+    while max_depth is None or depth < max_depth:
+        indent = pending_spaces
+        scan_pos = pos
+        scan_col = col + pending_spaces
+        while indent < 4 and scan_pos < n and line[scan_pos] in (" ", "\t"):
+            w = 1 if line[scan_pos] == " " else (4 - (scan_col % 4))
+            if indent + w >= 4:
+                indent += w
+                break
+            indent += w
+            scan_col += w
+            scan_pos += 1
+        if indent <= 3 and scan_pos < n and line[scan_pos] == ">":
+            depth += 1
+            pos = scan_pos + 1
+            col = scan_col + 1
+            pending_spaces = 0
+            if pos < n and line[pos] == " ":
+                pos += 1
+                col += 1
+            elif pos < n and line[pos] == "\t":
+                tab_w = 4 - (col % 4)
+                pos += 1
+                col += 1
+                pending_spaces = tab_w - 1
+        else:
+            break
+
+    lead_spaces = pending_spaces
+    cur_col = col + pending_spaces
+    k = pos
+    while k < n and line[k] in (" ", "\t"):
+        if line[k] == " ":
+            lead_spaces += 1
+            cur_col += 1
+        else:
+            w = 4 - (cur_col % 4)
+            lead_spaces += w
+            cur_col += w
+        k += 1
+    return depth, (" " * lead_spaces) + line[k:]
+
+
+def _has_closing_backticks_in_paragraph(
+    lines: list[str],
+    start_idx: int,
+    tick_len: int,
+    para_depth: int,
+) -> bool:
+    """Look ahead within the same paragraph (including blockquote lazy continuations) for exact `tick_len` backticks."""
+    for nxt_line in lines[start_idx + 1 :]:
+        nxt_depth, nxt_inner = _parse_bq_prefix(nxt_line)
+        if nxt_inner.strip() == "":
+            return False
+        if nxt_depth > para_depth:
+            return False
+        if nxt_depth == para_depth and _SETEXT_UNDERLINE_RE.match(nxt_inner):
+            return False
+        if _ATX_HEADING_RE.match(nxt_inner) or _THEMATIC_BREAK_RE.match(nxt_inner):
+            return False
+        m_fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", nxt_inner)
+        if m_fence:
+            f_tok = m_fence.group(1)
+            f_rest = m_fence.group(2)
+            if not (f_tok[0] == "`" and "`" in f_rest):
+                return False
+        if (
+            _HTML1_OPEN_RE.match(nxt_inner)
+            or _HTML3_OPEN_RE.match(nxt_inner)
+            or _HTML4_OPEN_RE.match(nxt_inner)
+            or _HTML5_OPEN_RE.match(nxt_inner)
+            or re.match(r"^ {0,3}<!--", nxt_inner)
+        ):
+            return False
+        if _NON_EMPTY_LIST_INTERRUPT_RE.match(nxt_inner):
+            return False
+        s_pos = 0
+        m_len = len(nxt_inner)
+        while s_pos < m_len:
+            idx = nxt_inner.find("`", s_pos)
+            if idx == -1:
+                break
+            c_end = idx
+            while c_end < m_len and nxt_inner[c_end] == "`":
+                c_end += 1
+            if c_end - idx == tick_len:
+                return True
+            s_pos = c_end
+    return False
+
+
+def _lex_markdown_lines(
+    text: str,
+    *,
+    keep_fences: bool = False,
+    fail_on_comment_fence_ambiguity: bool = False,
+) -> list[str]:
+    """Finite-state controlled CommonMark-subset lexer (1:1 line alignment, shared across 3 scripts).
+
+    Supports:
+      - Nested blockquotes (`>`, `>>`, `> >`, CommonMark 4-column tab stops) and blockquote lazy
+        paragraph continuation lines (`> foo` / `bar` / `> ===` or `> ---`).
+      - Multi-line backtick inline code spans within paragraphs (including blockquote lazy continuations).
+      - Empty list items (top-level or inside nested blockquotes) resetting paragraph state cleanly.
+      - Fenced code blocks (backtick 3+ / tilde 3+, max 3 leading spaces, top-level or inside
+        blockquotes, auto-closed when enclosing blockquote ends, full block-state reset on close).
+      - 4-space / 4-column-tab indented code blocks (top-level or inside blockquotes like `>     <!--`,
+        starting after blank lines, ATX/Setext headings, thematic breaks, empty list items, link
+        reference definitions, closed fences, closed Type-1/2/3/4/5 HTML blocks, or new deeper
+        blockquote entry; never interrupting an open paragraph at the same or deeper level).
+      - Raw HTML blocks: Type-1 (`<script>`/`<style>`/`<pre>`/`<textarea>`), Type-2 (`<!--`),
+        Type-3 (`<?...?>`), Type-4 (`<![A-Za-z]...>`), Type-5 (`<![CDATA[...]]>`), top-level or
+        inside blockquotes.
+      - Single-line, multi-line, cross-section, and unclosed HTML comments outside code blocks,
+        inline backtick code spans, and odd-backslash escapes (`\\`` / `\\<!--`), with optional
+        fail-closed rejection when an open multi-line HTML comment crosses a code fence delimiter.
+      - Always returns the exact same number of lines as `text.splitlines()`.
+    """
+    lines = text.splitlines()
+    out: list[str] = []
+    leaf_kind: str | None = None
+    leaf_depth = 0
+    fence_char = ""
+    fence_len = 0
+    html_tag: str | None = None
+    html_close_seq: str | None = None
+    in_comment = False
+    comment_depth: int | None = None
+    in_code_span_ticks = 0
+    prev_link_ref_depth: int | None = None
+
+    for line_idx, line in enumerate(lines):
+        if leaf_kind == "fence":
+            m_depth, rest = _parse_bq_prefix(line, max_depth=leaf_depth)
+            if m_depth == leaf_depth:
+                if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", rest):
+                    leaf_kind = None
+                    leaf_depth = 0
+                    fence_char = ""
+                    fence_len = 0
+                    prev_link_ref_depth = None
+                out.append(line if keep_fences else "")
+                continue
+            leaf_kind = None
+            leaf_depth = 0
+            fence_char = ""
+            fence_len = 0
+            prev_link_ref_depth = None
+
+        if leaf_kind == "html1":
+            m_depth, rest = _parse_bq_prefix(line, max_depth=leaf_depth)
+            if m_depth == leaf_depth:
+                if re.search(rf"</{html_tag}[ \t]*>", rest, flags=re.IGNORECASE):
+                    leaf_kind = None
+                    leaf_depth = 0
+                    html_tag = None
+                    prev_link_ref_depth = None
+                out.append("")
+                continue
+            leaf_kind = None
+            leaf_depth = 0
+            html_tag = None
+            prev_link_ref_depth = None
+
+        if leaf_kind == "html_seq":
+            m_depth, rest = _parse_bq_prefix(line, max_depth=leaf_depth)
+            if m_depth == leaf_depth:
+                if html_close_seq is not None and html_close_seq in rest:
+                    leaf_kind = None
+                    leaf_depth = 0
+                    html_close_seq = None
+                    prev_link_ref_depth = None
+                out.append("")
+                continue
+            leaf_kind = None
+            leaf_depth = 0
+            html_close_seq = None
+            prev_link_ref_depth = None
+
+        if in_comment and comment_depth is not None:
+            m_depth, _rest = _parse_bq_prefix(line, max_depth=comment_depth)
+            if m_depth < comment_depth:
+                in_comment = False
+                comment_depth = None
+                leaf_kind = None
+                leaf_depth = 0
+                prev_link_ref_depth = None
+
+        if not in_comment and in_code_span_ticks == 0 and leaf_kind == "indented_code":
+            m_depth, rest = _parse_bq_prefix(line, max_depth=leaf_depth)
+            if m_depth == leaf_depth and (rest.strip() == "" or _has_4_col_indent(rest)):
+                prev_link_ref_depth = None
+                out.append(line if keep_fences else "")
+                continue
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+
+        line_depth, inner = _parse_bq_prefix(line)
+
+        if not in_comment and in_code_span_ticks == 0:
+            if inner.strip() == "":
+                leaf_kind = None
+                leaf_depth = 0
+                prev_link_ref_depth = None
+                out.append(line if line_depth > 0 else "")
+                continue
+
+            if leaf_kind == "paragraph" and line_depth == leaf_depth and _SETEXT_UNDERLINE_RE.match(inner):
+                leaf_kind = None
+                leaf_depth = 0
+                prev_link_ref_depth = None
+                out.append(line)
+                continue
+
+            if (leaf_kind != "paragraph" or line_depth > leaf_depth) and _has_4_col_indent(inner):
+                leaf_kind = "indented_code"
+                leaf_depth = line_depth
+                prev_link_ref_depth = None
+                out.append(line if keep_fences else "")
+                continue
+
+            m_open = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", inner)
+            if m_open:
+                f_tok = m_open.group(1)
+                f_rest = m_open.group(2)
+                if not (f_tok[0] == "`" and "`" in f_rest):
+                    leaf_kind = "fence"
+                    leaf_depth = line_depth
+                    fence_char = f_tok[0]
+                    fence_len = len(f_tok)
+                    prev_link_ref_depth = None
+                    out.append(line if keep_fences else "")
+                    continue
+
+            m_html1 = _HTML1_OPEN_RE.match(inner)
+            if m_html1:
+                tag = m_html1.group(1).lower()
+                prev_link_ref_depth = None
+                if not re.search(rf"</{tag}[ \t]*>", inner[m_html1.end():], flags=re.IGNORECASE):
+                    leaf_kind = "html1"
+                    leaf_depth = line_depth
+                    html_tag = tag
+                else:
+                    leaf_kind = None
+                    leaf_depth = 0
+                    html_tag = None
+                out.append("")
+                continue
+
+            m_html_seq = None
+            close_seq = ""
+            for rx, cseq in (
+                (_HTML3_OPEN_RE, "?>"),
+                (_HTML4_OPEN_RE, ">"),
+                (_HTML5_OPEN_RE, "]]>"),
+            ):
+                m_try = rx.match(inner)
+                if m_try:
+                    m_html_seq = m_try
+                    close_seq = cseq
+                    break
+            if m_html_seq is not None:
+                prev_link_ref_depth = None
+                if close_seq not in inner[m_html_seq.end():]:
+                    leaf_kind = "html_seq"
+                    leaf_depth = line_depth
+                    html_close_seq = close_seq
+                else:
+                    leaf_kind = None
+                    leaf_depth = 0
+                    html_close_seq = None
+                out.append("")
+                continue
+
+        was_in_comment = in_comment
+        started_block_comment = (
+            (not was_in_comment)
+            and (in_code_span_ticks == 0)
+            and bool(re.match(r"^ {0,3}<!--", inner))
+        )
+        buf: list[str] = []
+        n = len(line)
+        pos = 0
+        while pos < n:
+            if in_comment:
+                close_idx = line.find("-->", pos)
+                seg = line[pos:] if close_idx == -1 else line[pos:close_idx]
+                if fail_on_comment_fence_ambiguity and ("```" in seg or "~~~" in seg):
+                    raise _MarkdownCommentFenceAmbiguityError(
+                        f"line {line_idx + 1} contains code fence delimiter inside multi-line HTML comment"
+                    )
+                if close_idx == -1:
+                    break
+                in_comment = False
+                pos = close_idx + 3
+                continue
+
+            if in_code_span_ticks > 0:
+                search_pos = pos
+                close_start = -1
+                while search_pos < n:
+                    idx = line.find("`", search_pos)
+                    if idx == -1:
+                        break
+                    c_end = idx
+                    while c_end < n and line[c_end] == "`":
+                        c_end += 1
+                    if c_end - idx == in_code_span_ticks:
+                        close_start = idx
+                        break
+                    search_pos = c_end
+                if close_start != -1:
+                    buf.append(line[pos : close_start + in_code_span_ticks])
+                    pos = close_start + in_code_span_ticks
+                    in_code_span_ticks = 0
+                else:
+                    buf.append(line[pos:])
+                    pos = n
+                continue
+
+            ch = line[pos]
+            if ch == "`":
+                bs = 0
+                k = pos - 1
+                while k >= 0 and line[k] == "\\":
+                    bs += 1
+                    k -= 1
+                if bs % 2 == 1:
+                    buf.append(ch)
+                    pos += 1
+                    continue
+
+                run_end = pos
+                while run_end < n and line[run_end] == "`":
+                    run_end += 1
+                tick_len = run_end - pos
+                search_pos = run_end
+                close_start = -1
+                while search_pos < n:
+                    idx = line.find("`", search_pos)
+                    if idx == -1:
+                        break
+                    c_end = idx
+                    while c_end < n and line[c_end] == "`":
+                        c_end += 1
+                    if c_end - idx == tick_len:
+                        close_start = idx
+                        break
+                    search_pos = c_end
+                if close_start != -1:
+                    buf.append(line[pos : close_start + tick_len])
+                    pos = close_start + tick_len
+                else:
+                    buf.append(line[pos:run_end])
+                    pos = run_end
+                    if not (_ATX_HEADING_RE.match(inner) or _THEMATIC_BREAK_RE.match(inner)):
+                        para_depth = (
+                            leaf_depth
+                            if (leaf_kind == "paragraph" and line_depth < leaf_depth)
+                            else line_depth
+                        )
+                        if _has_closing_backticks_in_paragraph(lines, line_idx, tick_len, para_depth):
+                            in_code_span_ticks = tick_len
+                continue
+
+            if line.startswith("<!--", pos):
+                bs = 0
+                k = pos - 1
+                while k >= 0 and line[k] == "\\":
+                    bs += 1
+                    k -= 1
+                if bs % 2 == 1:
+                    buf.append(ch)
+                    pos += 1
+                    continue
+
+                after = pos + 4
+                if line.startswith(">", after):
+                    pos = after + 1
+                    continue
+                if line.startswith("->", after):
+                    pos = after + 2
+                    continue
+                close_idx = line.find("-->", after)
+                if close_idx != -1:
+                    pos = close_idx + 3
+                else:
+                    if fail_on_comment_fence_ambiguity and ("```" in line[after:] or "~~~" in line[after:]):
+                        raise _MarkdownCommentFenceAmbiguityError(
+                            f"line {line_idx + 1} contains code fence delimiter inside unclosed HTML comment"
+                        )
+                    in_comment = True
+                    break
+                continue
+
+            buf.append(ch)
+            pos += 1
+
+        if in_comment:
+            if not was_in_comment:
+                comment_depth = line_depth if started_block_comment else None
+        else:
+            comment_depth = None
+
+        visible_line = "".join(buf)
+        out.append(visible_line)
+        vis_depth, vis_inner = _parse_bq_prefix(visible_line)
+
+        if in_comment:
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+        elif started_block_comment:
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+        elif in_code_span_ticks > 0:
+            if not (leaf_kind == "paragraph" and vis_depth < leaf_depth):
+                leaf_kind = "paragraph"
+                leaf_depth = vis_depth
+            prev_link_ref_depth = None
+        elif vis_inner.strip() == "":
+            if was_in_comment or not (leaf_kind == "paragraph" and vis_depth <= leaf_depth):
+                leaf_kind = None
+                leaf_depth = 0
+            prev_link_ref_depth = None
+        elif _ATX_HEADING_RE.match(vis_inner) or _THEMATIC_BREAK_RE.match(vis_inner):
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+        elif (leaf_kind != "paragraph" or vis_depth > leaf_depth) and _EMPTY_LIST_ITEM_RE.match(vis_inner):
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+        elif (leaf_kind != "paragraph" or vis_depth > leaf_depth) and _LINK_REF_DEF_RE.match(vis_inner):
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = (
+                None
+                if re.search(r'[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\))[ \t]*$', vis_inner)
+                else vis_depth
+            )
+        elif (
+            prev_link_ref_depth is not None
+            and vis_depth == prev_link_ref_depth
+            and _LINK_REF_TITLE_ONLY_RE.match(vis_inner)
+        ):
+            leaf_kind = None
+            leaf_depth = 0
+            prev_link_ref_depth = None
+        else:
+            if not (leaf_kind == "paragraph" and vis_depth < leaf_depth):
+                leaf_kind = "paragraph"
+                leaf_depth = vis_depth
+            prev_link_ref_depth = None
+
+    return out
+
+
+def _normalize_heading_title(raw_title: str) -> str:
+    """Strip Markdown inline emphasis/code delimiters (*, _, `) around heading text."""
+    text = raw_title.strip(" \t")
+    for _ in range(4):
+        unwrapped = re.sub(r"([*_`]+)(.+?)\1", r"\2", text)
+        if unwrapped == text:
+            break
+        text = unwrapped
+    return text.strip(" \t*_`")
+
+
+def _parse_atx_heading(line: str) -> tuple[int, str] | None:
+    """Parse a visible ATX heading (0-3 leading spaces, levels 1..6, plus legacy no-space ##/###进度回写)."""
+    m = re.match(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$", line)
+    if m:
+        level = len(m.group(1))
+        raw_title = (m.group(2) or "").strip(" \t")
+        raw_title = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", raw_title).strip(" \t")
+        return level, _normalize_heading_title(raw_title)
+    m_ns = re.match(r"^ {0,3}(#{2,3})([*_`]*进度回写.*)$", line)
+    if m_ns:
+        level = len(m_ns.group(1))
+        raw_title = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", m_ns.group(2).strip(" \t")).strip(" \t")
+        return level, _normalize_heading_title(raw_title)
+    return None
+
+
+def _is_progress_heading_title(title: str) -> bool:
+    """Return True iff normalized heading title names a `进度回写` section."""
+    return bool(_PROGRESS_HEADING_TITLE_RE.match(title))
+
+
+def _scan_visible_headings(visible_lines: list[str]) -> list[tuple[int, int, int, str]]:
+    """Return all visible ATX & Setext headings as `(start_idx, end_idx, level, normalized_title)`."""
+    headings: list[tuple[int, int, int, str]] = []
+    para_start: int | None = None
+    in_list = False
+    for i, line in enumerate(visible_lines):
+        if not line.strip():
+            para_start = None
+            in_list = False
+            continue
+        if para_start is not None and _SETEXT_UNDERLINE_RE.match(line):
+            underline = line.lstrip(" ")
+            level = 1 if underline.startswith("=") else 2
+            raw_title = " ".join(visible_lines[k].strip() for k in range(para_start, i))
+            headings.append((para_start, i, level, _normalize_heading_title(raw_title)))
+            para_start = None
+            in_list = False
+            continue
+        parsed = _parse_atx_heading(line)
+        if parsed is not None:
+            headings.append((i, i, parsed[0], parsed[1]))
+            para_start = None
+            in_list = False
+            continue
+        if (
+            re.match(r"^ {0,3}>", line)
+            or _THEMATIC_BREAK_RE.match(line)
+        ):
+            para_start = None
+            in_list = False
+            continue
+        if (
+            _EMPTY_LIST_ITEM_RE.match(line)
+            or _NON_EMPTY_LIST_INTERRUPT_RE.match(line)
+            or re.match(r"^ {0,3}\d{1,9}[.)][ \t]+", line)
+        ):
+            para_start = None
+            in_list = True
+            continue
+        if para_start is None and (
+            _has_4_col_indent(line)
+            or _LINK_REF_DEF_RE.match(line)
+            or (in_list and line.startswith(" "))
+        ):
+            continue
+        if para_start is None:
+            para_start = i
+            in_list = False
+    return headings
+
+
+def _locate_unique_progress_section(
+    visible_lines: list[str],
+) -> tuple[str, list[str], int, int]:
+    """Locate the unique visible `进度回写` section using unified heading/termination rules.
+
+    Returns `(status_code, section_lines, heading_count, sec_level)` where `status_code` is one of
+    `"ok"`, `"missing"`, `"duplicate"`, `"invalid_level"`.
+    """
+    headings = _scan_visible_headings(visible_lines)
+    progress_hits = [
+        (start_idx, end_idx, level, title)
+        for (start_idx, end_idx, level, title) in headings
+        if _is_progress_heading_title(title)
+    ]
+    if len(progress_hits) == 0:
+        return "missing", [], 0, 0
+    if len(progress_hits) > 1:
+        return "duplicate", [], len(progress_hits), progress_hits[0][2]
+
+    _sec_start_idx, sec_end_idx, sec_level, _title = progress_hits[0]
+    if sec_level not in (2, 3):
+        return "invalid_level", [], 1, sec_level
+
+    body_end = len(visible_lines)
+    for h_start, _h_end, h_level, _h_title in headings:
+        if h_start > sec_end_idx and h_level <= sec_level:
+            body_end = h_start
+            break
+    return "ok", visible_lines[sec_end_idx + 1 : body_end], 1, sec_level
+
+
+def strip_fenced_and_html_comments(text: str) -> str:
+    """Return visible Markdown with fenced/indented code blocks, raw HTML blocks (types 1/3/4/5), and HTML comments replaced by empty placeholders (1:1 lines)."""
+    return "\n".join(_lex_markdown_lines(text, keep_fences=False))
+
+
+def _extract_progress_section_lines(text: str) -> list[str]:
+    """Locate the UNIQUE visible `##`/`### 进度回写` section (supporting optional space & suffix) and return its body lines."""
+    try:
+        visible_lines = _lex_markdown_lines(
+            text,
+            keep_fences=False,
+            fail_on_comment_fence_ambiguity=True,
+        )
+    except _MarkdownCommentFenceAmbiguityError as exc:
         raise SystemExit(
-            f"[BLOCKED] G2 卡面状态门控失败：当前状态为 {status!r}，仅允许「⬜可派」任务卡派发执行方。"
+            f"[BLOCKED] G2 任务卡 Markdown 存在跨代码围栏的 HTML 注释歧义（{exc}），拒绝派发。"
         )
 
-    m_prompt = re.search(
-        r"^##\s*📋\s*执行方[^\r\n]*提示词[^\r\n]*\r?\n(.*?)(?=^##\s|\Z)",
-        text,
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    if not m_prompt:
-        raise SystemExit(f"[BLOCKED] 任务卡 {card_path.name} 缺少「## 📋 执行方…提示词」段落。")
-    block = m_prompt.group(1)
-    fence = re.search(r"(`{3,4})[^\r\n]*\r?\n(.*?)\r?\n\1", block, flags=re.DOTALL)
+    status_code, section_lines, heading_count, sec_level = _locate_unique_progress_section(visible_lines)
+    if status_code == "missing":
+        raise SystemExit("[BLOCKED] G2 任务卡缺少可见的「## 进度回写」章节，拒绝派发。")
+    if status_code == "duplicate":
+        raise SystemExit(
+            f"[BLOCKED] G2 任务卡存在 {heading_count} 个可见的「进度回写」标题（含重复或嵌套同名标题），存在二义性，拒绝派发。"
+        )
+    if status_code == "invalid_level":
+        raise SystemExit(
+            f"[BLOCKED] G2 「进度回写」标题层级非法（level={sec_level}，仅允许 ## 或 ###），拒绝派发。"
+        )
+    return section_lines
+
+
+def extract_progress_status(text: str) -> str:
+    """Strictly extract the UNIQUE top-level (zero-indentation) status line ONLY inside visible `进度回写`."""
+    section_lines = _extract_progress_section_lines(text)
+    status_matches: list[str] = []
+    for raw_line in section_lines:
+        m_st = re.match(r"^(?:[-*][ \t]+)?\*{0,2}状态\*{0,2}[：:]\*{0,2}[ \t]*(.*)$", raw_line)
+        if m_st:
+            status_matches.append(m_st.group(1).strip(" \t"))
+
+    if len(status_matches) == 0:
+        raise SystemExit("[BLOCKED] G2 「进度回写」章节缺少顶格状态行（- 状态： / * 状态： / 状态：），拒绝派发。")
+    if len(status_matches) > 1:
+        raise SystemExit(
+            f"[BLOCKED] G2 「进度回写」章节存在多行顶格状态定义（共 {len(status_matches)} 行），存在二义性，拒绝派发。"
+        )
+    status = status_matches[0]
+    if not status:
+        raise SystemExit("[BLOCKED] G2 「进度回写」章节的顶格状态行为空（禁止跨行补值），拒绝派发。")
+    return status
+
+
+def extract_exec_prompt(text: str, card_name: str) -> str:
+    """Locate `## 📋 执行方…提示词` ONLY in visible Markdown (ignoring fences & HTML comments), then extract body."""
+    try:
+        visible_lines = _lex_markdown_lines(
+            text,
+            keep_fences=False,
+            fail_on_comment_fence_ambiguity=True,
+        )
+        no_comment_lines = _lex_markdown_lines(
+            text,
+            keep_fences=True,
+            fail_on_comment_fence_ambiguity=True,
+        )
+    except _MarkdownCommentFenceAmbiguityError as exc:
+        raise SystemExit(
+            f"[BLOCKED] G2 任务卡 Markdown 存在跨代码围栏的 HTML 注释歧义（{exc}），拒绝派发。"
+        )
+
+    start_idx: int | None = None
+    for i, vline in enumerate(visible_lines):
+        if re.match(r"^##(?!#)[ \t]*📋[ \t]*执行方[^\r\n]*提示词", vline):
+            start_idx = i
+            break
+    if start_idx is None:
+        raise SystemExit(f"[BLOCKED] 任务卡 {card_name} 缺少「## 📋 执行方…提示词」段落。")
+
+    end_idx = len(visible_lines)
+    for j in range(start_idx + 1, len(visible_lines)):
+        if re.match(r"^#{1,2}(?!#)[ \t]*[^\s#]", visible_lines[j]):
+            end_idx = j
+            break
+
+    block = "\n".join(no_comment_lines[start_idx + 1 : end_idx])
+    fence = re.search(r"(`{3,4}|~{3,4})[^\r\n]*\r?\n(.*?)\r?\n\1", block, flags=re.DOTALL)
     exec_prompt = fence.group(2).strip() if fence else block.strip()
     if not exec_prompt:
-        raise SystemExit(f"[BLOCKED] 任务卡 {card_path.name} 执行方提示词为空。")
+        raise SystemExit(f"[BLOCKED] 任务卡 {card_name} 执行方提示词为空。")
+    return exec_prompt
+
+
+def validate_card_dispatchable(card_path: Path, *, allow_rework: bool = False) -> tuple[str, str, str]:
+    """Validate G2: unique visible progress-section status must be ⬜可派 (or 🔵待收口/🟡待复核/⛔退回/⬜可派 when allow_rework=True) and prompt must exist."""
+    text = card_path.read_text(encoding="utf-8", errors="replace")
+    status = extract_progress_status(text)
+    status_clean = status.strip().strip("`*")
+    if allow_rework:
+        matches_reworkable = bool(
+            re.match(
+                r"^(?:⬜\s*可派|🟡\s*待复核|🔵\s*待收口|⛔\s*退回)(?:\s*(?:[（(][^）)]*[）)]|—.*|–.*|-.*))?$",
+                status_clean,
+            )
+        )
+        has_other = any(tok in status_clean for tok in DISALLOW_REWORK_STATUS_MARKERS)
+        has_negation = any(
+            neg in status_clean
+            for neg in (
+                "不是可派", "非可派", "不可派", "不可返修",
+                "不是待收口", "非待收口", "不是待复核", "非待复核",
+                "不是退回", "非退回",
+            )
+        )
+        if not matches_reworkable or has_other or has_negation:
+            raise SystemExit(
+                f"[BLOCKED] G2 返修状态门控失败：当前状态为 {status!r}，返修仅允许「🔵待收口 / 🟡待复核 / ⛔退回 / ⬜可派」任务卡。"
+            )
+    else:
+        matches_dispatchable = bool(
+            re.match(r"^⬜\s*可派(?:\s*(?:[（(][^）)]*[）)]|—.*|–.*|-.*))?$", status_clean)
+        )
+        has_other = any(tok in status_clean for tok in DISALLOW_STATUS_MARKERS)
+        has_negation = any(neg in status_clean for neg in ("不是可派", "非可派", "不可派"))
+        if not matches_dispatchable or has_other or has_negation:
+            raise SystemExit(
+                f"[BLOCKED] G2 卡面状态门控失败：当前状态为 {status!r}，仅允许「⬜可派」任务卡派发执行方。"
+            )
+
+    exec_prompt = extract_exec_prompt(text, card_path.name)
 
     exec_prompt_sha = hashlib.sha256(exec_prompt.encode("utf-8")).hexdigest()
     return status, exec_prompt, exec_prompt_sha
@@ -725,7 +1885,7 @@ def compute_keys(
     swarm: bool = False,
     swarm_models: list[str] | None = None,
 ) -> tuple[str, str]:
-    resolved_card = str(card_path.resolve())
+    resolved_card = canonical_path(card_path)
     card_key = hashlib.sha256(resolved_card.encode("utf-8")).hexdigest()[:16]
     raw_fp = (
         f"{resolved_card}|{exec_prompt_sha}|{agent}|{model or ''}|"
@@ -790,6 +1950,11 @@ def build_dispatch_prompt(
     effort: str | None,
     swarm: bool = False,
     swarm_models: list[str] | None = None,
+    rework: bool = False,
+    round_num: int = 1,
+    parent_fp: str | None = None,
+    review_report: str | None = None,
+    rework_note: str | None = None,
 ) -> str:
     ident_parts = [f"agent={agent}"]
     if model:
@@ -797,6 +1962,25 @@ def build_dispatch_prompt(
     if effort:
         ident_parts.append(f"effort={effort}")
     ident = ", ".join(ident_parts)
+
+    rework_block = ""
+    if rework:
+        lines = [f"\n\n【第 {round_num} 轮全新干净窗口定向返修指令】"]
+        if parent_fp:
+            lines.append(f"- 上一轮派发指纹：{parent_fp}")
+        if review_report:
+            lines.append(f"- 依据独立复核报告：{review_report}（请先通读该报告全文逐项核对阻断项）")
+        if rework_note:
+            if "\n" in rework_note:
+                lines.append(f"- 本轮返修摘要：\n{rework_note}")
+            else:
+                lines.append(f"- 本轮返修摘要：{rework_note}")
+        lines.append(
+            "- 要求：本窗为零上下文全新返修窗口，请直接基于磁盘最新代码/产物与复核报告定点修净，"
+            "避免重复走弯路；修完后重跑全套门禁与 check_handoff.py，更新卡面与 STATUS.md 后交回主控。"
+        )
+        rework_block = "\n".join(lines)
+
     if swarm:
         if swarm_models:
             whitelist_line = (
@@ -815,7 +1999,8 @@ def build_dispatch_prompt(
             f"锁定执行身份：{ident}（/swarm 协同模式）\n"
             f"{whitelist_line}\n"
             f"请作为【{card_id}】独立执行方，先读取工作区 AGENTS.md、协作规矩及上述任务卡全文，"
-            f"严格按卡面「## 📋 执行方派发提示词」与 🔒 硬约束完成任务并自检交回。\n"
+            f"严格按卡面「## 📋 执行方派发提示词」与 🔒 硬约束完成任务并自检交回。"
+            f"{rework_block}\n"
             f"/swarm 协同纪律：① Git 仓库并行写优先使用 workspace:\"share\"/\"branch\"，非 Git 工作区仅做只读并行或文件互不相交写入，"
             f"STATUS.md 与任务卡「进度回写」由协调者单点独占写入；"
             f"② kill worker 前必须落盘脱敏 swarm(action=\"status\") JSON 快照并在卡面执行方行如实登记全部参与模型与家族集合；"
@@ -828,18 +2013,77 @@ def build_dispatch_prompt(
         f"锁定执行身份：{ident}\n\n"
         f"请作为【{card_id}】独立执行方，先读取工作区 AGENTS.md、协作规矩及上述任务卡全文，"
         f"严格按卡面「## 📋 执行方派发提示词」与 🔒 硬约束完成任务并自检交回。"
+        f"{rework_block}"
     )
 
 
 def handle_dry_run(args: argparse.Namespace, paths: dict[str, Path]) -> int:
     if not args.workspace or not args.card:
         raise SystemExit("[ERROR] --dry-run 需要 --workspace 与 --card 参数。")
-    ws = Path(args.workspace).resolve()
+    ws = display_path(args.workspace, expand_unc=args.expand_unc)
     if not ws.is_dir():
         raise SystemExit(f"[ERROR] 工作区目录不存在：{ws}")
 
+    rework_enabled = bool(args.rework)
+    if not rework_enabled and args.parent_fp is not None:
+        return _emit_blocked(
+            "REWORK_PARENT_FP_FORBIDDEN_ON_INITIAL",
+            "[BLOCKED] G1-REWORK 首派禁止携带 --parent-fp（仅 --rework / --auto-rework / --grant-rework 允许指定父派发指纹）。",
+            parent_fp=args.parent_fp,
+        )
+
+    max_rework_rounds = parse_max_rework_rounds(args.max_rework_rounds)
+    rework_until = parse_rework_until(args.rework_until)
+
     card_path = find_card(ws, args.card)
-    status, _exec_prompt, exec_prompt_sha = validate_card_dispatchable(card_path)
+    status, _exec_prompt, exec_prompt_sha = validate_card_dispatchable(card_path, allow_rework=rework_enabled)
+
+    ws_canon = norm_canonical_path(ws)
+    card_path_canon = norm_canonical_path(card_path)
+    expected_card_key = hashlib.sha256(canonical_path(card_path).encode("utf-8")).hexdigest()[:16]
+
+    clean_parent_fp: str | None = None
+    if rework_enabled and args.parent_fp is not None:
+        clean_parent_fp = args.parent_fp.strip()
+        if not clean_parent_fp:
+            return _emit_blocked(
+                "REWORK_INVALID_PARENT_FP",
+                "[BLOCKED] G1-REWORK --parent-fp 不能为空字符串。",
+            )
+        try:
+            ledger_records = load_ledger(paths["ledger"])["records"]
+            validate_rework_chain(
+                ledger_records,
+                clean_parent_fp,
+                expected_ws_canon=ws_canon,
+                expected_card_key=expected_card_key,
+                expected_card_id=args.card,
+                expected_card_path_canon=card_path_canon,
+            )
+        except DispatchBlockedError as exc:
+            return _emit_blocked(exc.action, exc.message, **exc.extra)
+
+    if rework_enabled and not args.round_explicit:
+        max_existing_round = 1
+        ledger_records = load_ledger(paths["ledger"])["records"]
+        for rec in ledger_records.values():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("status") not in ("success", "pending", "superseded"):
+                continue
+            ok_scope, _, _ = _record_matches_target_scope(
+                rec,
+                expected_ws_canon=ws_canon,
+                expected_card_key=expected_card_key,
+                expected_card_id=args.card,
+                expected_card_path_canon=card_path_canon,
+            )
+            if ok_scope:
+                max_existing_round = max(max_existing_round, int(rec.get("round", 1)))
+        args.round = max(2, max_existing_round + 1)
+    if rework_enabled and int(args.round) < 2:
+        raise SystemExit("[BLOCKED] --rework 返修轮次 --round 必须 >= 2。")
+
     mirasim_cmd = resolve_mirasim_cmd(args.mirasim_cmd)
     resolved_agent, cap_info = check_capability_and_route(
         mirasim_cmd, args.port, args.agent, args.model, args.route, args.assistant
@@ -855,6 +2099,15 @@ def handle_dry_run(args: argparse.Namespace, paths: dict[str, Path]) -> int:
             )
         swarm_models = parse_swarm_models(args.swarm_models)
     git_info = check_git_worktree_gate(ws, args.worktree, args.branch, args.allow_dirty_worktree)
+
+    review_report = args.review_report.strip() if args.review_report and args.review_report.strip() else None
+    rework_note = args.rework_note.strip() if args.rework_note and args.rework_note.strip() else None
+    rework_note_auto_extracted = False
+    if rework_enabled and review_report and not rework_note:
+        extracted = extract_review_report_issues(review_report, ws)
+        if extracted:
+            rework_note = extracted
+            rework_note_auto_extracted = True
 
     card_key, fp = compute_keys(
         card_path,
@@ -881,9 +2134,11 @@ def handle_dry_run(args: argparse.Namespace, paths: dict[str, Path]) -> int:
         "fp": fp,
         "card_key": card_key,
         "card_id": args.card,
-        "card_path": str(card_path.resolve()),
+        "card_path": str(card_path),
+        "card_path_canonical": canonical_path(card_path),
         "exec_prompt_sha": exec_prompt_sha,
         "workspace": str(ws),
+        "workspace_canonical": canonical_path(ws),
         "agent": resolved_agent,
         "model": args.model,
         "effort": args.effort,
@@ -903,6 +2158,19 @@ def handle_dry_run(args: argparse.Namespace, paths: dict[str, Path]) -> int:
         contract["swarm"] = True
         if swarm_models is not None:
             contract["swarm_models"] = swarm_models
+    if rework_enabled:
+        contract["rework"] = True
+    if clean_parent_fp:
+        contract["parent_fp"] = clean_parent_fp
+    if max_rework_rounds is not None:
+        contract["max_rework_rounds"] = max_rework_rounds
+    if rework_until is not None:
+        contract["rework_until"] = rework_until
+    if review_report:
+        contract["review_report"] = review_report
+    if rework_note:
+        contract["rework_note"] = rework_note
+
     hmac_key = get_or_create_hmac_key(paths["hmac_key"])
     contract_sha256, contract_hmac = compute_contract_integrity(contract, hmac_key)
     contract["contract_sha256"] = contract_sha256
@@ -923,6 +2191,12 @@ def handle_dry_run(args: argparse.Namespace, paths: dict[str, Path]) -> int:
         "fp": fp,
         "card_key": card_key,
         "card_status": status,
+        "rework_policy": {
+            "max_rework_rounds": max_rework_rounds,
+            "rework_until": rework_until,
+            "auto_rework_authorized": bool(max_rework_rounds is not None or rework_until is not None),
+            "rework_note_auto_extracted": rework_note_auto_extracted,
+        },
         "capability": cap_info,
         "git_gate": git_info,
         "contract": contract,
@@ -1002,7 +2276,8 @@ def consume_nonce_atomically(
 
     # Validate caller arguments against persisted contract (catch CLI mismatch)
     if args.workspace:
-        if str(Path(args.workspace).resolve()) != contract["workspace"]:
+        expected_ws_canon = norm_canonical_path(contract.get("workspace_canonical") or contract["workspace"])
+        if norm_canonical_path(args.workspace) != expected_ws_canon:
             raise SystemExit("[BLOCKED] G1 --workspace 与确认摘要不一致。")
     if args.card and args.card.lower() != str(contract["card_id"]).lower():
         raise SystemExit("[BLOCKED] G1 --card 与确认摘要不一致。")
@@ -1031,13 +2306,35 @@ def consume_nonce_atomically(
             raise SystemExit("[BLOCKED] G1 --swarm-models 与确认摘要不一致（干跑未授权 --swarm）。")
         if parse_swarm_models(args.swarm_models) != contract.get("swarm_models"):
             raise SystemExit("[BLOCKED] G1 --swarm-models 与确认摘要不一致。")
+    if args.rework and not contract.get("rework"):
+        raise SystemExit("[BLOCKED] G1 --rework 与确认摘要不一致。")
+    if not contract.get("rework") and (contract.get("parent_fp") is not None or args.parent_fp is not None):
+        raise DispatchBlockedError(
+            "REWORK_PARENT_FP_FORBIDDEN_ON_INITIAL",
+            "[BLOCKED] G1-REWORK 首派确认合同及确认参数禁止携带 --parent-fp。",
+            parent_fp=args.parent_fp if args.parent_fp is not None else contract.get("parent_fp"),
+        )
+    if args.parent_fp is not None:
+        if contract.get("parent_fp") is None or args.parent_fp.strip() != str(contract.get("parent_fp")).strip():
+            raise SystemExit("[BLOCKED] G1 --parent-fp 与确认摘要不一致。")
+    if args.max_rework_rounds is not None and parse_max_rework_rounds(args.max_rework_rounds) != contract.get("max_rework_rounds"):
+        raise SystemExit("[BLOCKED] G1 --max-rework-rounds 与确认摘要不一致。")
+    if args.rework_until is not None and parse_rework_until(args.rework_until) != contract.get("rework_until"):
+        raise SystemExit("[BLOCKED] G1 --rework-until 与确认摘要不一致。")
+    if args.review_report is not None and args.review_report.strip() != (contract.get("review_report") or ""):
+        raise SystemExit("[BLOCKED] G1 --review-report 与确认摘要不一致。")
+    if args.rework_note is not None and args.rework_note.strip() != (contract.get("rework_note") or ""):
+        raise SystemExit("[BLOCKED] G1 --rework-note 与确认摘要不一致。")
 
     # Re-verify live card path & execution prompt SHA (catch card tampering after dry-run)
-    ws = Path(contract["workspace"]).resolve()
+    ws = display_path(contract["workspace"], expand_unc=args.expand_unc)
     card_path = find_card(ws, contract["card_id"])
-    if str(card_path.resolve()) != contract["card_path"]:
+    expected_card_canon = norm_canonical_path(contract.get("card_path_canonical") or contract["card_path"])
+    if norm_canonical_path(card_path) != expected_card_canon:
         raise SystemExit("[BLOCKED] G1 任务卡路径已变更，请重新 --dry-run。")
-    _status, _prompt, live_prompt_sha = validate_card_dispatchable(card_path)
+    _status, _prompt, live_prompt_sha = validate_card_dispatchable(
+        card_path, allow_rework=bool(contract.get("rework"))
+    )
     if live_prompt_sha != contract["exec_prompt_sha"]:
         raise SystemExit(
             "[BLOCKED] G1 任务卡执行提示词指纹已变更（干跑后被修改），拒绝核销，请重新 --dry-run 确认。"
@@ -1061,6 +2358,24 @@ def consume_nonce_atomically(
             "[BLOCKED] G1 确认摘要哈希校验失败（疑似摘要文件字段被篡改），拒绝核销。"
         )
 
+    # Validate full rework authorization chain BEFORE consuming the nonce
+    if contract.get("rework") and contract.get("parent_fp") is not None:
+        raw_pfp = contract.get("parent_fp")
+        if not isinstance(raw_pfp, str) or not raw_pfp.strip():
+            raise DispatchBlockedError(
+                "REWORK_INVALID_PARENT_FP",
+                "[BLOCKED] G1-REWORK 确认合同中的 parent_fp 非法或为空。",
+            )
+        ledger_records = load_ledger(paths["ledger"])["records"]
+        validate_rework_chain(
+            ledger_records,
+            raw_pfp.strip(),
+            expected_ws_canon=norm_canonical_path(ws),
+            expected_card_key=live_card_key,
+            expected_card_id=str(contract["card_id"]),
+            expected_card_path_canon=norm_canonical_path(card_path),
+        )
+
     # Atomic single-use claim lock prevents concurrent replay of the same nonce
     claim_lock = paths["confirmations"] / f"{nonce}.used.lock"
     try:
@@ -1074,40 +2389,63 @@ def consume_nonce_atomically(
     return contract
 
 
-def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) -> int:
-    # [G1] Consume nonce atomically
-    contract = consume_nonce_atomically(paths, args.confirm_nonce, args)
-
-    ws = Path(contract["workspace"]).resolve()
-    card_path = Path(contract["card_path"]).resolve()
-    card_id = str(contract["card_id"])
-    agent = str(contract["agent"])
-    model = contract.get("model")
-    effort = contract.get("effort")
-    route = contract.get("route")
-    assistant = contract.get("assistant")
-    worktree = bool(contract.get("worktree"))
-    branch = contract.get("branch")
-    swarm = bool(contract.get("swarm"))
-    swarm_models = contract.get("swarm_models")
-    round_num = int(contract.get("round", 1))
-    fp = str(contract["fp"])
-    card_key = str(contract["card_key"])
+def _execute_dispatch_locked(
+    args: argparse.Namespace,
+    paths: dict[str, Path],
+    *,
+    ws: Path,
+    card_path: Path,
+    card_id: str,
+    exec_prompt_sha: str,
+    agent: str,
+    model: str | None,
+    effort: str | None,
+    route: str | None,
+    assistant: str | None,
+    worktree: bool,
+    branch: str | None,
+    swarm: bool,
+    swarm_models: list[str] | None,
+    round_num: int,
+    fp: str,
+    card_key: str,
+    effective_mode: str,
+    nonce: str | None,
+    rework: bool = False,
+    auto_rework: bool = False,
+    parent_fp: str | None = None,
+    root_fp: str | None = None,
+    rework_index: int | None = None,
+    max_rework_rounds: int | None = None,
+    rework_until: str | None = None,
+    review_report: str | None = None,
+    rework_note: str | None = None,
+) -> int:
+    # Defense-in-depth: initial dispatch may NEVER carry parent_fp or inherit a foreign root_fp
+    if not rework and (parent_fp is not None or (root_fp is not None and root_fp != fp)):
+        return _emit_blocked(
+            "REWORK_PARENT_FP_FORBIDDEN_ON_INITIAL",
+            "[BLOCKED] G1-REWORK 首派执行禁止携带 parent_fp 或继承外部 root_fp。",
+            parent_fp=parent_fp,
+            root_fp=root_fp,
+        )
 
     # [G2] Re-check card status
-    validate_card_dispatchable(card_path)
+    validate_card_dispatchable(card_path, allow_rework=rework)
     # [G3] Re-check host capability & route
     mirasim_cmd = resolve_mirasim_cmd(args.mirasim_cmd)
     check_capability_and_route(mirasim_cmd, args.port, agent, model, route, assistant)
     # [G4] Re-check Git worktree gate
     check_git_worktree_gate(ws, worktree, branch, args.allow_dirty_worktree)
 
+    ws_canon = norm_canonical_path(ws)
+    card_path_canon = norm_canonical_path(card_path)
+
     # [G5] Dual O_EXCL locks in strict order: card lock FIRST, dispatch fp lock SECOND
-    effective_mode = contract.get("mode") or args.mode or "cli"
     is_mcp_lock = effective_mode == "mcp-lock"
     hold_ttl_sec = max(0, int(args.hold_ttl))
     pid = os.getpid()
-    client_ref = f"dispatch-{card_id}-{fp[:8]}-{secrets.token_hex(4)}"
+    client_ref = f"dispatch-{card_id}-r{round_num}-{fp[:8]}-{secrets.token_hex(4)}"
     started_dt = utc_now()
     started_at = started_dt.isoformat()
     hold_expires_at = (
@@ -1126,7 +2464,9 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
         "pid": pid,
         "mode": effective_mode,
         "detached_hold": is_mcp_lock,
-        "nonce": contract["nonce"],
+        "nonce": nonce,
+        "rework": rework,
+        "auto_rework": auto_rework,
         "client_ref": client_ref,
         "started_at": started_at,
     }
@@ -1139,7 +2479,9 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
         "pid": pid,
         "mode": effective_mode,
         "detached_hold": is_mcp_lock,
-        "nonce": contract["nonce"],
+        "nonce": nonce,
+        "rework": rework,
+        "auto_rework": auto_rework,
         "client_ref": client_ref,
         "started_at": started_at,
     }
@@ -1177,18 +2519,126 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
                 if st == "success":
                     return False, {"early": "ALREADY_DISPATCHED", "record": existing}
 
+            eff_root_fp = fp
+            eff_max_rework_rounds = max_rework_rounds
+            eff_rework_until = rework_until
+            eff_rework_index = rework_index
+
+            if rework and parent_fp:
+                _chain, verified_root_fp, root_rec = validate_rework_chain(
+                    records,
+                    parent_fp,
+                    expected_ws_canon=ws_canon,
+                    expected_card_key=card_key,
+                    expected_card_id=card_id,
+                    expected_card_path_canon=card_path_canon,
+                )
+                if root_fp is not None and root_fp != verified_root_fp:
+                    raise DispatchBlockedError(
+                        "REWORK_ROOT_MISMATCH",
+                        f"[BLOCKED] G1-REWORK 传入 root_fp={root_fp!r} 与实走根记录 {verified_root_fp!r} 不一致。",
+                        parent_fp=parent_fp,
+                        root_fp=root_fp,
+                        actual_root_fp=verified_root_fp,
+                    )
+                eff_root_fp = verified_root_fp
+                if auto_rework:
+                    # Re-verify root budget, deadline, and round cap under ledger transaction lock (no TOCTOU)
+                    r_max, r_until = _resolve_root_rework_budget(root_rec)
+                    if r_max is None and r_until is None:
+                        raise DispatchBlockedError(
+                            "REWORK_UNAUTHORIZED",
+                            "[BLOCKED] G1-REWORK 未授予返修轮次上限（--max-rework-rounds）或规定截止时间（--rework-until），"
+                            "禁止免确认自动开新返修窗；请先运行 --dry-run --rework 等待用户确认。",
+                            parent_fp=parent_fp,
+                            root_fp=verified_root_fp,
+                        )
+                    if r_until is not None:
+                        until_dt = parse_iso(str(r_until))
+                        if until_dt is None or utc_now() >= until_dt:
+                            raise DispatchBlockedError(
+                                "REWORK_DEADLINE_EXCEEDED",
+                                f"[BLOCKED] G1-REWORK 已超过用户规定的返修截止时间（rework_until={r_until}），"
+                                "禁止自动开新窗；请先运行 --dry-run --rework 等待用户确认。",
+                                parent_fp=parent_fp,
+                                root_fp=verified_root_fp,
+                                rework_until=r_until,
+                            )
+                    parent_rec_locked = _chain[0][1]
+                    max_ex, root_rd, rw_cnt = _count_root_rework_usage(
+                        records,
+                        expected_ws_canon=ws_canon,
+                        expected_card_key=card_key,
+                        expected_card_id=card_id,
+                        expected_card_path_canon=card_path_canon,
+                        verified_root_fp=verified_root_fp,
+                        root_rec=root_rec,
+                        parent_rec=parent_rec_locked,
+                    )
+                    if round_num <= max_ex:
+                        raise DispatchBlockedError(
+                            "REWORK_INVALID_ROUND",
+                            f"[BLOCKED] G1-REWORK --round={round_num} 必须大于当前卡已执行最大轮次 {max_ex}。",
+                            requested_round=round_num,
+                            max_existing_round=max_ex,
+                        )
+                    eff_rework_index = max(round_num - root_rd, rw_cnt + 1)
+                    if r_max is not None and eff_rework_index > r_max:
+                        raise DispatchBlockedError(
+                            "REWORK_ROUND_LIMIT_EXCEEDED",
+                            f"[BLOCKED] G1-REWORK 已超出用户授权返修轮次上限（当前第 {eff_rework_index} 次返修 > 上限 {r_max} 次），"
+                            "禁止自动开新窗；请先运行 --dry-run --rework 等待用户确认。",
+                            rework_index=eff_rework_index,
+                            max_rework_rounds=r_max,
+                            root_fp=verified_root_fp,
+                        )
+                    eff_max_rework_rounds = r_max
+                    eff_rework_until = r_until
+                elif max_rework_rounds is not None or rework_until is not None:
+                    # Human-confirmed rework carrying explicit updated rework policy -> persist onto verified root_rec
+                    if max_rework_rounds is not None:
+                        root_rec["max_rework_rounds"] = max_rework_rounds
+                    if rework_until is not None:
+                        root_rec["rework_until"] = rework_until
+                    r_grants = list(root_rec.get("rework_grants") or [])
+                    r_grants.append({
+                        "granted_at": started_at,
+                        "max_rework_rounds": max_rework_rounds,
+                        "rework_until": rework_until,
+                        "reason": f"confirmed rework dispatch nonce={nonce}",
+                    })
+                    root_rec["rework_grants"] = r_grants
+
+            to_supersede: list[dict[str, Any]] = []
             for other_fp, rec in records.items():
                 if other_fp == fp or not isinstance(rec, dict):
                     continue
-                if rec.get("card_key") == card_key and rec.get("status") in ("pending", "success"):
+                if rec.get("card_key") != card_key:
+                    continue
+                other_st = rec.get("status")
+                if other_st == "pending":
                     raise SystemExit(
-                        f"[BLOCKED] G5 同卡已有活跃派发记录（other_fp={other_fp}, status={rec.get('status')}, "
-                        f"agent={rec.get('agent')}, model={rec.get('model')}），禁止同卡异模双开；"
-                        f"如需重派请先运行 --void {other_fp} --reason \"...\"。"
+                        f"[BLOCKED] G5 同卡已有活跃 pending 派发记录（other_fp={other_fp}, "
+                        f"agent={rec.get('agent')}, model={rec.get('model')}），禁止并发双开；"
+                        f"请先运行 --status 或 --reconcile。"
                     )
+                if other_st == "success":
+                    if rework:
+                        to_supersede.append(rec)
+                    else:
+                        raise SystemExit(
+                            f"[BLOCKED] G5 同卡已有活跃派发记录（other_fp={other_fp}, status={other_st}, "
+                            f"agent={rec.get('agent')}, model={rec.get('model')}），禁止同卡异模双开；"
+                            f"如需返修请使用 --rework / --auto-rework，或先运行 --void {other_fp} --reason \"...\"。"
+                        )
+
+            for old_rec in to_supersede:
+                old_rec["status"] = "superseded"
+                old_rec["superseded_at"] = started_at
+                old_rec["superseded_by"] = fp
 
             history = list(existing.get("history", [])) if isinstance(existing, dict) else []
-            if isinstance(existing, dict) and existing.get("status") in ("failure", "voided"):
+            if isinstance(existing, dict) and existing.get("status") in ("failure", "voided", "superseded"):
                 snap = {k: v for k, v in existing.items() if k != "history"}
                 history.append(snap)
 
@@ -1197,8 +2647,10 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
                 "card_key": card_key,
                 "card_id": card_id,
                 "card_path": str(card_path),
+                "card_path_canonical": canonical_path(card_path),
                 "workspace": str(ws),
-                "exec_prompt_sha": contract["exec_prompt_sha"],
+                "workspace_canonical": canonical_path(ws),
+                "exec_prompt_sha": exec_prompt_sha,
                 "agent": agent,
                 "model": model,
                 "effort": effort,
@@ -1207,7 +2659,16 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
                 "worktree": worktree,
                 "branch": branch,
                 "round": round_num,
-                "nonce": contract["nonce"],
+                "nonce": nonce,
+                "rework": rework,
+                "auto_rework": auto_rework,
+                "parent_fp": parent_fp if rework else None,
+                "root_fp": eff_root_fp,
+                "rework_index": eff_rework_index,
+                "max_rework_rounds": eff_max_rework_rounds,
+                "rework_until": eff_rework_until,
+                "review_report": review_report,
+                "rework_note": rework_note,
                 "client_ref": client_ref,
                 "pid": pid,
                 "mode": effective_mode,
@@ -1226,7 +2687,10 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
             records[fp] = new_rec
             return True, {"early": None, "record": new_rec}
 
-        tx_res = update_ledger_atomic(paths["ledger"], _insert_pending)
+        try:
+            tx_res = update_ledger_atomic(paths["ledger"], _insert_pending)
+        except DispatchBlockedError as exc:
+            return _emit_blocked(exc.action, exc.message, **exc.extra)
         if tx_res["early"] == "ALREADY_PENDING":
             print(json.dumps({
                 "ok": False,
@@ -1245,7 +2709,7 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
             }, ensure_ascii=False, indent=2))
             return 0
 
-        rel_card = card_path.relative_to(ws).as_posix()
+        rel_card = _safe_rel_card(card_path, ws)
         short_prompt = build_dispatch_prompt(
             ws,
             card_path,
@@ -1257,6 +2721,11 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
             effort,
             swarm=swarm,
             swarm_models=swarm_models,
+            rework=rework,
+            round_num=round_num,
+            parent_fp=parent_fp,
+            review_report=review_report,
+            rework_note=rework_note,
         )
 
         # [G6] MCP lock handoff mode
@@ -1278,17 +2747,24 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
             if assistant:
                 mcp_args["assistant"] = assistant
             if worktree:
-                mcp_args["newWorktree"] = True
+                mcp_args["newWorktree"] = {"branch": branch} if branch else {}
             if args.quiet == "true":
                 mcp_args["quiet"] = True
             elif args.quiet == "false":
                 mcp_args["quiet"] = False
 
+            locked_rec = tx_res["record"]
             print(json.dumps({
                 "ok": True,
                 "action": "LOCKED_FOR_MCP",
                 "fp": fp,
                 "card_key": card_key,
+                "round": round_num,
+                "rework": rework,
+                "auto_rework": auto_rework,
+                "rework_index": locked_rec.get("rework_index"),
+                "max_rework_rounds": locked_rec.get("max_rework_rounds"),
+                "rework_until": locked_rec.get("rework_until"),
                 "client_ref": client_ref,
                 "detached_hold": True,
                 "hold_ttl_sec": hold_ttl_sec,
@@ -1359,11 +2835,18 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
 
             update_ledger_atomic(paths["ledger"], _mark_success)
 
+            locked_rec = tx_res["record"]
             result = {
                 "ok": True,
                 "action": "DISPATCHED",
                 "fp": fp,
                 "card_key": card_key,
+                "round": round_num,
+                "rework": rework,
+                "auto_rework": auto_rework,
+                "rework_index": locked_rec.get("rework_index"),
+                "max_rework_rounds": locked_rec.get("max_rework_rounds"),
+                "rework_until": locked_rec.get("rework_until"),
                 "client_ref": client_ref,
                 "sessionKey": clean_skey,
                 "phase": phase_val,
@@ -1414,6 +2897,385 @@ def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) ->
             if fp_lock_acquired:
                 remove_lock_if_matches(fp_lock, expected_fp=fp, expected_pid=pid)
             remove_lock_if_matches(card_lock, expected_fp=fp, expected_pid=pid)
+
+
+def handle_confirm_dispatch(args: argparse.Namespace, paths: dict[str, Path]) -> int:
+    # [G1] Consume nonce atomically
+    try:
+        contract = consume_nonce_atomically(paths, args.confirm_nonce, args)
+    except DispatchBlockedError as exc:
+        return _emit_blocked(exc.action, exc.message, **exc.extra)
+
+    ws = display_path(contract["workspace"], expand_unc=args.expand_unc)
+    card_path = display_path(contract["card_path"], expand_unc=args.expand_unc)
+    round_num = int(contract.get("round", 1))
+    rework = bool(contract.get("rework"))
+    parent_fp = contract.get("parent_fp")
+    root_fp: str | None = None
+    rework_index = (round_num - 1) if rework else None
+
+    if not rework:
+        if parent_fp is not None:
+            return _emit_blocked(
+                "REWORK_PARENT_FP_FORBIDDEN_ON_INITIAL",
+                "[BLOCKED] G1-REWORK 首派禁止携带 --parent-fp。",
+                parent_fp=parent_fp,
+            )
+    elif parent_fp is not None:
+        try:
+            records = load_ledger(paths["ledger"])["records"]
+            _chain, verified_root_fp, root_rec = validate_rework_chain(
+                records,
+                str(parent_fp).strip(),
+                expected_ws_canon=norm_canonical_path(ws),
+                expected_card_key=str(contract["card_key"]),
+                expected_card_id=str(contract["card_id"]),
+                expected_card_path_canon=norm_canonical_path(card_path),
+            )
+            root_fp = verified_root_fp
+            rework_index = max(1, round_num - int(root_rec.get("round", 1)))
+        except DispatchBlockedError as exc:
+            return _emit_blocked(exc.action, exc.message, **exc.extra)
+
+    review_report = contract.get("review_report")
+    rework_note = contract.get("rework_note")
+    if rework and review_report and not rework_note:
+        rework_note = extract_review_report_issues(review_report, ws)
+
+    return _execute_dispatch_locked(
+        args,
+        paths,
+        ws=ws,
+        card_path=card_path,
+        card_id=str(contract["card_id"]),
+        exec_prompt_sha=str(contract["exec_prompt_sha"]),
+        agent=str(contract["agent"]),
+        model=contract.get("model"),
+        effort=contract.get("effort"),
+        route=contract.get("route"),
+        assistant=contract.get("assistant"),
+        worktree=bool(contract.get("worktree")),
+        branch=contract.get("branch"),
+        swarm=bool(contract.get("swarm")),
+        swarm_models=contract.get("swarm_models"),
+        round_num=round_num,
+        fp=str(contract["fp"]),
+        card_key=str(contract["card_key"]),
+        effective_mode=contract.get("mode") or args.mode or "cli",
+        nonce=str(contract["nonce"]),
+        rework=rework,
+        auto_rework=False,
+        parent_fp=str(parent_fp).strip() if (rework and parent_fp is not None) else None,
+        root_fp=root_fp,
+        rework_index=rework_index,
+        max_rework_rounds=contract.get("max_rework_rounds"),
+        rework_until=contract.get("rework_until"),
+        review_report=review_report,
+        rework_note=rework_note,
+    )
+
+
+def handle_grant_rework(args: argparse.Namespace, paths: dict[str, Path]) -> int:
+    target_fp = (args.fp or args.parent_fp or "").strip()
+    if not target_fp:
+        raise SystemExit("[ERROR] --grant-rework 需要 --fp <父轮次fp>（或 --parent-fp）。")
+    if not args.reason or not args.reason.strip():
+        raise SystemExit("[ERROR] --grant-rework 需要 --reason 记录用户授权依据。")
+    max_rework_rounds = parse_max_rework_rounds(args.max_rework_rounds)
+    rework_until = parse_rework_until(args.rework_until)
+    if max_rework_rounds is None and rework_until is None:
+        raise SystemExit("[ERROR] --grant-rework 至少需要提供 --max-rework-rounds 或 --rework-until 之一。")
+
+    granted_at = utc_now_iso()
+
+    def _grant_tx(ledger: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        records = ledger["records"]
+        rec = records.get(target_fp)
+        if not isinstance(rec, dict):
+            raise DispatchBlockedError(
+                "REWORK_PARENT_NOT_FOUND",
+                f"[ERROR] 账本中未找到 fp={target_fp}。",
+                fp=target_fp,
+            )
+        if rec.get("status") not in ("success", "superseded"):
+            raise DispatchBlockedError(
+                "REWORK_PARENT_INVALID_STATUS",
+                f"[BLOCKED] 记录 fp={target_fp} 当前状态为 {rec.get('status')!r}，仅 success/superseded 可追加返修授权。",
+                fp=target_fp,
+                status=rec.get("status"),
+            )
+
+        target_ws_canon = _record_workspace_canonical(rec)
+        target_card_key = str(rec.get("card_key") or "").strip()
+        target_card_id = str(rec.get("card_id") or "").strip()
+        target_card_path_canon = _record_card_path_canonical(rec)
+        if not target_ws_canon or not target_card_key or not target_card_id:
+            raise DispatchBlockedError(
+                "REWORK_CHAIN_INVALID",
+                f"[BLOCKED] 记录 fp={target_fp} 缺少有效 workspace / card_key / card_id，无法授权返修。",
+                fp=target_fp,
+            )
+        if args.workspace:
+            if norm_canonical_path(args.workspace) != target_ws_canon:
+                raise DispatchBlockedError(
+                    "REWORK_CHAIN_WORKSPACE_MISMATCH",
+                    f"[BLOCKED] --workspace 与 fp={target_fp} 所属工作区不一致。",
+                    fp=target_fp,
+                )
+        if args.card:
+            if args.card.strip().lower() != target_card_id.lower():
+                raise DispatchBlockedError(
+                    "REWORK_CARD_MISMATCH",
+                    f"[BLOCKED] --card={args.card!r} 与 fp={target_fp} 所属任务卡 {target_card_id!r} 不一致。",
+                    fp=target_fp,
+                )
+
+        # Validate the ENTIRE authorization chain from target_fp all the way up to root_fp
+        _chain, verified_root_fp, root_rec = validate_rework_chain(
+            records,
+            target_fp,
+            expected_ws_canon=target_ws_canon,
+            expected_card_key=target_card_key,
+            expected_card_id=target_card_id,
+            expected_card_path_canon=target_card_path_canon or None,
+        )
+
+        grant_entry = {
+            "granted_at": granted_at,
+            "target_fp": target_fp,
+            "max_rework_rounds": max_rework_rounds,
+            "rework_until": rework_until,
+            "reason": args.reason.strip(),
+        }
+        # Always persist authoritative budget on the verified root record (and mirror onto target_rec if distinct)
+        if max_rework_rounds is not None:
+            root_rec["max_rework_rounds"] = max_rework_rounds
+        if rework_until is not None:
+            root_rec["rework_until"] = rework_until
+        root_grants = list(root_rec.get("rework_grants") or [])
+        root_grants.append(grant_entry)
+        root_rec["rework_grants"] = root_grants
+
+        if target_fp != verified_root_fp:
+            rec["max_rework_rounds"] = root_rec.get("max_rework_rounds")
+            rec["rework_until"] = root_rec.get("rework_until")
+            target_grants = list(rec.get("rework_grants") or [])
+            target_grants.append(grant_entry)
+            rec["rework_grants"] = target_grants
+
+        return True, {
+            "fp": target_fp,
+            "root_fp": verified_root_fp,
+            "card_id": root_rec.get("card_id"),
+            "max_rework_rounds": root_rec.get("max_rework_rounds"),
+            "rework_until": root_rec.get("rework_until"),
+            "granted_at": granted_at,
+            "reason": args.reason.strip(),
+        }
+
+    try:
+        res = update_ledger_atomic(paths["ledger"], _grant_tx)
+    except DispatchBlockedError as exc:
+        return _emit_blocked(exc.action, exc.message, **exc.extra)
+    print(json.dumps({"ok": True, "action": "REWORK_AUTHORIZED", **res}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def handle_auto_rework(args: argparse.Namespace, paths: dict[str, Path]) -> int:
+    """Auto-open a clean new rework window ONLY when user explicitly granted a round cap
+    (`--max-rework-rounds`) or deadline (`--rework-until`) on the verified same-card/same-workspace root."""
+    if args.max_rework_rounds is not None or args.rework_until is not None:
+        return _emit_blocked(
+            "REWORK_SELF_AUTH_FORBIDDEN",
+            "[BLOCKED] G1-REWORK --auto-rework 不可现场自授 --max-rework-rounds 或 --rework-until，"
+            "须由首派确认或 --grant-rework 预先授权。",
+        )
+    if not args.workspace or not args.card:
+        return _emit_blocked(
+            "REWORK_INVALID_ARGS",
+            "[ERROR] --auto-rework 需要 --workspace 与 --card 参数。",
+        )
+    parent_fp = (args.parent_fp or args.fp or "").strip()
+    if not parent_fp:
+        return _emit_blocked(
+            "REWORK_MISSING_PARENT",
+            "[ERROR] --auto-rework 需要 --parent-fp <上一轮已授权fp>。",
+        )
+    review_report = args.review_report.strip() if args.review_report and args.review_report.strip() else None
+    rework_note = args.rework_note.strip() if args.rework_note and args.rework_note.strip() else None
+    if not review_report and not rework_note:
+        return _emit_blocked(
+            "REWORK_MISSING_EVIDENCE",
+            "[BLOCKED] G1-REWORK --auto-rework 必须提供 --review-report 或 --rework-note 说明复核依据。",
+        )
+
+    ws = display_path(args.workspace, expand_unc=args.expand_unc)
+    if not ws.is_dir():
+        return _emit_blocked("REWORK_WORKSPACE_MISSING", f"[ERROR] 工作区目录不存在：{ws}")
+    try:
+        card_path = find_card(ws, args.card)
+        _status, _exec_prompt, exec_prompt_sha = validate_card_dispatchable(card_path, allow_rework=True)
+    except SystemExit as exc:
+        return _emit_blocked("REWORK_STATUS_BLOCKED", str(exc))
+
+    ws_canon = norm_canonical_path(ws)
+    card_path_canon = norm_canonical_path(card_path)
+    resolved_card = canonical_path(card_path)
+    expected_card_key = hashlib.sha256(resolved_card.encode("utf-8")).hexdigest()[:16]
+
+    ledger = load_ledger(paths["ledger"])
+    records = ledger["records"]
+
+    # Validate the ENTIRE authorization chain from parent_fp up to verified root_fp
+    try:
+        chain, root_fp, root_rec = validate_rework_chain(
+            records,
+            parent_fp,
+            expected_ws_canon=ws_canon,
+            expected_card_key=expected_card_key,
+            expected_card_id=args.card,
+            expected_card_path_canon=card_path_canon,
+        )
+        parent_rec = chain[0][1]
+        max_rework_rounds, rework_until = _resolve_root_rework_budget(root_rec)
+    except DispatchBlockedError as exc:
+        return _emit_blocked(exc.action, exc.message, **exc.extra)
+
+    # HARD GATE 1: Must have explicit round cap OR deadline authorized on the verified root record
+    if max_rework_rounds is None and rework_until is None:
+        return _emit_blocked(
+            "REWORK_UNAUTHORIZED",
+            "[BLOCKED] G1-REWORK 未授予返修轮次上限（--max-rework-rounds）或规定截止时间（--rework-until），"
+            "禁止免确认自动开新返修窗；请先运行 --dry-run --rework 等待用户确认。",
+            parent_fp=parent_fp,
+            root_fp=root_fp,
+        )
+
+    # HARD GATE 2: Deadline check (strictly from verified root record)
+    if rework_until is not None:
+        until_dt = parse_iso(str(rework_until))
+        if until_dt is None or utc_now() >= until_dt:
+            return _emit_blocked(
+                "REWORK_DEADLINE_EXCEEDED",
+                f"[BLOCKED] G1-REWORK 已超过用户规定的返修截止时间（rework_until={rework_until}），"
+                "禁止自动开新窗；请先运行 --dry-run --rework 等待用户确认。",
+                parent_fp=parent_fp,
+                root_fp=root_fp,
+                rework_until=rework_until,
+            )
+
+    # Compute next round & rework_index strictly scoped to the verified root + same workspace + same card
+    max_existing_round, root_round, rework_count_under_root = _count_root_rework_usage(
+        records,
+        expected_ws_canon=ws_canon,
+        expected_card_key=expected_card_key,
+        expected_card_id=args.card,
+        expected_card_path_canon=card_path_canon,
+        verified_root_fp=root_fp,
+        root_rec=root_rec,
+        parent_rec=parent_rec,
+    )
+
+    if args.round_explicit:
+        next_round = int(args.round)
+        if next_round <= max_existing_round:
+            return _emit_blocked(
+                "REWORK_INVALID_ROUND",
+                f"[BLOCKED] G1-REWORK --round={next_round} 必须大于当前卡已执行最大轮次 {max_existing_round}。",
+                requested_round=next_round,
+                max_existing_round=max_existing_round,
+            )
+    else:
+        next_round = max_existing_round + 1
+
+    rework_index = max(next_round - root_round, rework_count_under_root + 1)
+
+    # HARD GATE 3: Round cap check (strictly scoped to verified root record)
+    if max_rework_rounds is not None:
+        cap = int(max_rework_rounds)
+        if rework_index > cap:
+            return _emit_blocked(
+                "REWORK_ROUND_LIMIT_EXCEEDED",
+                f"[BLOCKED] G1-REWORK 已超出用户授权返修轮次上限（当前第 {rework_index} 次返修 > 上限 {cap} 次），"
+                "禁止自动开新窗；请先运行 --dry-run --rework 等待用户确认。",
+                rework_index=rework_index,
+                max_rework_rounds=cap,
+                root_fp=root_fp,
+            )
+
+    if review_report and not rework_note:
+        extracted = extract_review_report_issues(review_report, ws)
+        if extracted:
+            rework_note = extracted
+
+    # Inherit execution identity from parent unless explicitly overridden
+    agent = args.agent or str(parent_rec.get("agent") or "")
+    model = args.model if args.model is not None else parent_rec.get("model")
+    effort = args.effort if args.effort is not None else parent_rec.get("effort")
+    route = args.route if args.route is not None else parent_rec.get("route")
+    assistant = args.assistant if args.assistant is not None else parent_rec.get("assistant")
+    worktree = bool(args.worktree) if args.worktree else bool(parent_rec.get("worktree"))
+    branch = args.branch if args.branch is not None else parent_rec.get("branch")
+    swarm = bool(args.swarm) if args.swarm else bool(parent_rec.get("swarm"))
+    swarm_models = (
+        parse_swarm_models(args.swarm_models)
+        if args.swarm_models is not None
+        else parent_rec.get("swarm_models")
+    )
+    if swarm and agent != "antigravity":
+        return _emit_blocked(
+            "REWORK_INVALID_SWARM_AGENT",
+            f"[BLOCKED] --swarm 仅支持 antigravity 智能体，当前解析为 {agent}。",
+            agent=agent,
+        )
+    effective_mode = args.mode or str(parent_rec.get("mode") or "cli")
+
+    card_key, fp = compute_keys(
+        card_path,
+        exec_prompt_sha,
+        agent,
+        model,
+        effort,
+        assistant,
+        next_round,
+        route=route,
+        worktree=worktree,
+        branch=branch,
+        swarm=swarm,
+        swarm_models=swarm_models,
+    )
+
+    return _execute_dispatch_locked(
+        args,
+        paths,
+        ws=ws,
+        card_path=card_path,
+        card_id=args.card,
+        exec_prompt_sha=exec_prompt_sha,
+        agent=agent,
+        model=model,
+        effort=effort,
+        route=route,
+        assistant=assistant,
+        worktree=worktree,
+        branch=branch,
+        swarm=swarm,
+        swarm_models=swarm_models,
+        round_num=next_round,
+        fp=fp,
+        card_key=card_key,
+        effective_mode=effective_mode,
+        nonce=None,
+        rework=True,
+        auto_rework=True,
+        parent_fp=parent_fp,
+        root_fp=root_fp,
+        rework_index=rework_index,
+        max_rework_rounds=max_rework_rounds,
+        rework_until=rework_until,
+        review_report=review_report,
+        rework_note=rework_note,
+    )
 
 
 def handle_commit(args: argparse.Namespace, paths: dict[str, Path]) -> int:
@@ -1522,37 +3384,109 @@ def handle_status(args: argparse.Namespace, paths: dict[str, Path]) -> int:
     return 0
 
 
-def _match_live_session(rec: dict[str, Any], sessions: list[Any]) -> str | None:
+def _match_live_session(rec: dict[str, Any], sessions: list[Any]) -> tuple[str | None, list[str]]:
+    """Return `(matched_session_key, ambiguous_session_keys)`.
+
+    Always verifies live session `workdir` against target workspace using canonical
+    normalized paths (`norm_canonical_path`), and enforces strict priority:
+      - P1: exact raw string equality on structured `clientRef == expected_ref` (NO `.strip()`!)
+      - P2: exact `[dispatch_ref:<ref>]` or token-bounded match in `preview`/`title`, ONLY for
+            sessions whose structured `clientRef` is absent/empty (any non-empty mismatched
+            `clientRef` is rejected without preview fallback)
+      - P3: legacy heuristic fallback ONLY when record has no `client_ref`
+    Multiple distinct live matches at the same priority level return `(None, unique_keys)`
+    so `--reconcile` reports `ambiguous_live_sessions` and keeps pending/locks intact.
+    """
     client_ref = str(rec.get("client_ref") or "")
     card_id = str(rec.get("card_id") or "")
-    agent = str(rec.get("agent") or "").lower()
-    ws_norm = os.path.normcase(os.path.normpath(str(rec.get("workspace") or "")))
+    rec_agent = str(rec.get("agent") or "").strip().lower()
+    rec_ws_raw = str(rec.get("workspace_canonical") or rec.get("workspace") or "").strip()
+    ws_norm = norm_canonical_path(rec_ws_raw) if rec_ws_raw else ""
     started_dt = parse_iso(rec.get("started_at"))
 
+    def _workdir_and_agent_ok(sess: dict[str, Any]) -> bool:
+        if ws_norm:
+            s_ws_raw = str(sess.get("workdir") or "").strip()
+            if not s_ws_raw:
+                return False
+            if norm_canonical_path(s_ws_raw) != ws_norm:
+                return False
+        s_agent = str(sess.get("agent") or "").strip().lower()
+        if rec_agent and s_agent and s_agent != rec_agent:
+            return False
+        return True
+
+    def _finalize(matches: list[str]) -> tuple[str | None, list[str]]:
+        unique: list[str] = []
+        for k in matches:
+            if k not in unique:
+                unique.append(k)
+        if len(unique) == 1:
+            return unique[0], []
+        if len(unique) > 1:
+            return None, unique
+        return None, []
+
+    if client_ref:
+        # Priority 1: strict RAW equality on structured `clientRef` (NO `.strip()`!)
+        p1_matches: list[str] = []
+        for sess in sessions:
+            if not isinstance(sess, dict):
+                continue
+            skey = sess.get("sessionKey")
+            if not isinstance(skey, str) or not skey.strip():
+                continue
+            if not _workdir_and_agent_ok(sess):
+                continue
+            sess_cref = sess.get("clientRef")
+            if isinstance(sess_cref, str) and sess_cref == client_ref:
+                p1_matches.append(skey.strip())
+        if p1_matches:
+            return _finalize(p1_matches)
+
+        # Priority 2: exact `[dispatch_ref:<ref>]` or token-bounded match in preview/title.
+        # Reject any session carrying a non-empty structured `clientRef` without preview fallback.
+        exact_tag = f"[dispatch_ref:{client_ref}]"
+        bounded_re = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(client_ref)}(?![A-Za-z0-9_-])")
+        p2_matches: list[str] = []
+        for sess in sessions:
+            if not isinstance(sess, dict):
+                continue
+            skey = sess.get("sessionKey")
+            if not isinstance(skey, str) or not skey.strip():
+                continue
+            if not _workdir_and_agent_ok(sess):
+                continue
+            sess_cref = sess.get("clientRef")
+            if isinstance(sess_cref, str) and sess_cref != "":
+                continue
+            for field in ("preview", "title"):
+                val = sess.get(field)
+                if not isinstance(val, str) or not val:
+                    continue
+                if exact_tag in val or bounded_re.search(val):
+                    p2_matches.append(skey.strip())
+                    break
+        return _finalize(p2_matches)
+
+    # Priority 3: fallback heuristic ONLY when legacy pending record has no client_ref
+    p3_matches: list[str] = []
     for sess in sessions:
         if not isinstance(sess, dict):
             continue
         skey = sess.get("sessionKey")
         if not isinstance(skey, str) or not skey.strip():
             continue
-        # 1. Exact clientRef match (in dedicated field, preview, or title)
-        haystack = " ".join(
-            str(sess.get(k) or "") for k in ("clientRef", "preview", "title")
-        )
-        if client_ref and client_ref in haystack:
-            return skey.strip()
-
-        # 2. Fallback heuristic: matching workdir + agent + creation time window + card_id
-        s_ws = os.path.normcase(os.path.normpath(str(sess.get("workdir") or "")))
-        s_agent = str(sess.get("agent") or "").lower()
-        if s_ws == ws_norm and (not agent or s_agent == agent):
-            created_ms = sess.get("createdAt")
-            if isinstance(created_ms, (int, float)) and started_dt is not None:
-                s_dt = datetime.fromtimestamp(created_ms / 1000.0, tz=timezone.utc)
-                delta = (s_dt - started_dt).total_seconds()
-                if -15.0 <= delta <= 300.0 and card_id and card_id.lower() in haystack.lower():
-                    return skey.strip()
-    return None
+        if not _workdir_and_agent_ok(sess):
+            continue
+        created_ms = sess.get("createdAt")
+        if isinstance(created_ms, (int, float)) and started_dt is not None:
+            s_dt = datetime.fromtimestamp(created_ms / 1000.0, tz=timezone.utc)
+            delta = (s_dt - started_dt).total_seconds()
+            text_blob = " ".join(str(sess.get(k) or "") for k in ("preview", "title"))
+            if -15.0 <= delta <= 300.0 and card_id and card_id.lower() in text_blob.lower():
+                p3_matches.append(skey.strip())
+    return _finalize(p3_matches)
 
 
 def handle_reconcile(args: argparse.Namespace, paths: dict[str, Path]) -> int:
@@ -1685,8 +3619,19 @@ def handle_reconcile(args: argparse.Namespace, paths: dict[str, Path]) -> int:
             })
             continue
 
-        matched_key = _match_live_session(rec, sess_data)
+        matched_key, ambiguous_keys = _match_live_session(rec, sess_data)
         reconciled_at = utc_now_iso()
+        if ambiguous_keys:
+            results.append({
+                "fp": fp,
+                "outcome": "ambiguous_live_sessions",
+                "matched_session_keys": ambiguous_keys,
+                "reason": (
+                    f"匹配到多个实时会话（{len(ambiguous_keys)} 个），保守维持 pending 与双锁，"
+                    "请人工核查后执行 --commit 或 --void。"
+                ),
+            })
+            continue
         if matched_key:
             def _apply_reconcile_ok(ledger: dict[str, Any]) -> tuple[bool, bool]:
                 cur = ledger["records"].get(fp)
@@ -1760,7 +3705,7 @@ def handle_reconcile(args: argparse.Namespace, paths: dict[str, Path]) -> int:
                 l_started = datetime.fromtimestamp(lf.stat().st_mtime, tz=timezone.utc)
             age_sec = (now - l_started).total_seconds()
             alive = is_pid_alive(l_pid)
-            is_terminal_rec = isinstance(rec, dict) and rec.get("status") in ("success", "failure", "voided")
+            is_terminal_rec = isinstance(rec, dict) and rec.get("status") in ("success", "failure", "voided", "superseded")
 
             if is_terminal_rec or (not alive) or (age_sec > lock_ttl) or args.force_reconcile:
                 try:
@@ -1868,6 +3813,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--swarm-models", default=None,
                     help="Optional comma-separated model allowlist for --swarm (omit to let coordinator choose suitable models from the host pool).")
     ap.add_argument("--round", type=int, default=None, help="Execution round number for idempotency key (default: 1).")
+    ap.add_argument("--rework", action="store_true",
+                    help="Mark dispatch as clean new-window rework (allows 🔵待收口/🟡待复核/⛔退回/⬜可派; round >= 2).")
+    ap.add_argument("--parent-fp", default=None,
+                    help="Parent dispatch fingerprint for --auto-rework / --rework / --grant-rework.")
+    ap.add_argument("--max-rework-rounds", type=int, default=None,
+                    help="Explicit user-authorized maximum clean rework rounds (>= 1); omit to require manual confirmation.")
+    ap.add_argument("--rework-until", default=None,
+                    help="Explicit user-authorized rework deadline in ISO-8601 (e.g. 2026-12-27T09:00:00+08:00).")
+    ap.add_argument("--review-report", default=None,
+                    help="Path to independent review report justifying this rework round (auto-extracts ## 会出错 when --rework-note is omitted).")
+    ap.add_argument("--rework-note", default=None,
+                    help="Concise rework summary injected into the fresh rework window.")
+    ap.add_argument("--expand-unc", action="store_true",
+                    help="Expand Windows mapped drives / symlinks to UNC/resolved paths for external workdir and prompt text (default: preserve mapped drive letters).")
     ap.add_argument("--quiet", choices=("default", "true", "false"), default="default",
                     help="Optional --quiet override for new session.")
     ap.add_argument("--timeout", type=int, default=15000, help="Handshake timeout in ms for CLI prompt (default: 15000).")
@@ -1882,18 +3841,22 @@ def main(argv: list[str] | None = None) -> int:
                     help="Phase 1 (default safe mode): validate gates and persist 128-bit confirmation nonce.")
     ap.add_argument("--confirm-nonce", default=None,
                     help="Phase 2: consume one-time nonce, acquire O_EXCL locks, and dispatch.")
+    ap.add_argument("--auto-rework", action="store_true",
+                    help="Authorized clean new-window rework (ONLY when parent chain holds valid --max-rework-rounds or --rework-until).")
+    ap.add_argument("--grant-rework", action="store_true",
+                    help="Attach user-authorized --max-rework-rounds / --rework-until to an existing dispatched fp (requires --reason).")
     ap.add_argument("--mode", choices=("cli", "mcp-lock"), default=None,
                     help="Execution backend: cli (default at dispatch) or mcp-lock (return locked MCP contract).")
     ap.add_argument("--commit", action="store_true", help="Finalize mcp-lock pending record to success.")
     ap.add_argument("--fail", action="store_true", help="Finalize mcp-lock pending record to failure.")
-    ap.add_argument("--fp", default=None, help="Dispatch fingerprint (used by --commit/--fail/--status/--reconcile).")
+    ap.add_argument("--fp", default=None, help="Dispatch fingerprint (used by --commit/--fail/--status/--reconcile/--grant-rework).")
     ap.add_argument("--session-key", default=None, help="SessionKey returned by MCP prompt (for --commit).")
     ap.add_argument("--error", default=None, help="Failure reason (for --fail).")
     ap.add_argument("--status", action="store_true", help="Show ledger records and active lock files.")
     ap.add_argument("--reconcile", action="store_true", help="Reconcile pending records and reclaim orphan locks.")
     ap.add_argument("--force-reconcile", action="store_true", help="Force reconcile even if PID appears alive.")
     ap.add_argument("--void", default=None, metavar="FP", help="Manually void a ledger record (requires --reason).")
-    ap.add_argument("--reason", default=None, help="Reason for --void.")
+    ap.add_argument("--reason", default=None, help="Reason for --void or --grant-rework.")
 
     # Isolation / test injection overrides
     ap.add_argument("--state-dir", default=None, help="Base state directory (default: ~/.mirasim).")
@@ -1910,6 +3873,8 @@ def main(argv: list[str] | None = None) -> int:
     actions = [
         bool(args.dry_run),
         bool(args.confirm_nonce),
+        bool(args.auto_rework),
+        bool(args.grant_rework),
         bool(args.commit),
         bool(args.fail),
         bool(args.status),
@@ -1917,7 +3882,10 @@ def main(argv: list[str] | None = None) -> int:
         bool(args.void),
     ]
     if sum(actions) > 1:
-        raise SystemExit("[ERROR] 操作模式互斥：--dry-run / --confirm-nonce / --commit / --fail / --status / --reconcile / --void 不可混用。")
+        raise SystemExit(
+            "[ERROR] 操作模式互斥：--dry-run / --confirm-nonce / --auto-rework / --grant-rework / "
+            "--commit / --fail / --status / --reconcile / --void 不可混用。"
+        )
 
     if args.status:
         return handle_status(args, paths)
@@ -1925,14 +3893,18 @@ def main(argv: list[str] | None = None) -> int:
         return handle_reconcile(args, paths)
     if args.void:
         return handle_void(args, paths)
+    if args.grant_rework:
+        return handle_grant_rework(args, paths)
     if args.commit:
         return handle_commit(args, paths)
     if args.fail:
         return handle_fail(args, paths)
+    if args.auto_rework:
+        return handle_auto_rework(args, paths)
     if args.confirm_nonce:
         return handle_confirm_dispatch(args, paths)
 
-    # Default safe mode: always --dry-run (never open a window without --confirm-nonce)
+    # Default safe mode: always --dry-run (never open a window without --confirm-nonce or authorized --auto-rework)
     return handle_dry_run(args, paths)
 
 

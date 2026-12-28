@@ -17,7 +17,7 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 3. **纯 Markdown + 相对路径 + 标准库脚本**：不依赖软件专属语法或第三方包。
 4. **信任但验证**：关键产物按分级独立复核通过才放行下游；复核通过前标“待验，下游不得启用”。
 
-**触发**：开新项目/课题、建多 AI 协同文档、上下文丢失或互相覆盖。**不适用**：单文件小脚本、已有完善 `AGENTS.md` 且无需改动、纯翻译或问答。
+**触发**：开新项目/建多 AI 协同/上下文丢失。**不适用**：单文件小脚本、已有完善 `AGENTS.md`、纯翻译或问答。
 
 ## 怎么用（三种模式）
 
@@ -28,13 +28,13 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 2. **锁死“不可混用的维度”**：把本领域绝不能混用的口径/单位/坐标系/分辨率/时期写成 §5 硬规则。
 3. **建入口**：**单线项目**拷 `assets/AGENTS.md`；**多线项目**拷 `assets/ROOT_AGENTS.md` 作根索引，并为每条线拷 `assets/AGENTS.md`（冷启动与四条规矩见 [`references/multi_line.md`](references/multi_line.md)）。未知项留 `【待填】`，已知项直接填入（填完前检查器 A014 有【待填】提示属正常）。
 4. **薄指针**：按勾选复制 `assets/CLAUDE.md`、`GEMINI.md`、`multi-agent.mdc`（→ `.cursor/rules/`）、`copilot-instructions.md`（→ `.github/`），均指当前 scope 根 `AGENTS.md`；未选不生成。
-5. **建规矩、任务卡与索引**：拷 `assets/协作规矩.md` → `文档/协作规矩.md`（唯一出处，项目不改；例外写 `AGENTS.md` §5“本项目例外”）、`assets/任务卡_README.md` → `文档/任务卡_README.md`，照 `assets/任务卡_模板.md` 建 `文档/任务卡/T1_<主题>.md`（一个任务一张卡，执行与独立复核同卡双提示词）。多树/迁移另拷 `assets/迁移协议.md`、`assets/经验教训.md`。
-6. **权威层与可选专题文件**：拷 `assets/关键数字.md` → `文档/关键数字.md`（与 §3.5 决策表同为权威层）、`assets/对外名称对照.md` → `文档/对外名称对照.md`；按需拷 `assets/环境坑.md` → `文档/环境坑.md`，或建 `文档/决策记录/`、`文档/词汇表.md`（见 [`references/advanced.md`](references/advanced.md)）。
+5. **建规矩与任务卡**：拷 `assets/协作规矩.md`、`任务卡_README.md` 到 `文档/`（规矩项目不改，例外写 §5“本项目例外”），照 `assets/任务卡_模板.md` 建 `文档/任务卡/T1_<主题>.md`（执行与复核同卡）。多树/迁移另拷 `迁移协议.md`、`经验教训.md`。
+6. **权威层与专题**：拷 `assets/关键数字.md`、`对外名称对照.md` 到 `文档/`；按需拷 `环境坑.md`，或建 `文档/决策记录/`、`词汇表.md`（见 [`references/advanced.md`](references/advanced.md)）。
 7. **数据集溯源**：每类数据目录放 `来源.txt`（拷 `assets/来源.txt`）；无明确数据源可跳过。
-8. **脚本归位**：建 `scripts/` + `scripts/README.md`（`assets/scripts_README.md`），一起复制 `assets/handoff_lib.py`、`assets/check_handoff.py`、`assets/archive_status.py`、`assets/sync_board.py`、`assets/upgrade.py`、`assets/fingerprint.py` 到 `scripts/`（自定义目录可在项目根放 `handoff_config.json`）：
-   - 看板同步：建卡或改状态后跑 `python scripts/sync_board.py`，自动同步 `AGENTS.md` §4（`board` 标记）与索引表（`cards` 标记），标记外不动。
-   - 收工自检：主控跑 `python scripts/check_handoff.py --scope line|index`，执行/复核方跑 `--role executor|reviewer --card T<卡号>`（涵盖 H001–H009 与 A001–A018）。
-   - 归档与指纹：超限时跑 `python scripts/archive_status.py`（加 `--archive-decisions` 归档 §3.5 `SUPERSEDED` 旧行）；只读目录用 `python scripts/fingerprint.py snapshot/compare` 比对哈希。
+8. **脚本归位**：建 `scripts/` + `scripts/README.md`（`assets/scripts_README.md`），复制 `handoff_lib.py`、`check_handoff.py`、`archive_status.py`、`sync_board.py`、`upgrade.py`、`fingerprint.py`（自 `assets/`）到 `scripts/`。可在项目根放零宿主依赖的 `handoff_config.json`（自定义家族 `custom_families` 及百卡分层键 `archived_cards_dir`/`board_recent_closed`/`a002_ignore_globs`，见 [`references/advanced.md`](references/advanced.md)）：
+   - 看板同步：`python scripts/sync_board.py` 同步 §4（`board`）与索引（`cards`），百卡项目可设 `board_recent_closed` 或加 `--recent-closed N` 折叠旧收口卡。
+   - 收工自检：主控跑 `python scripts/check_handoff.py --scope line|index`（命令行折叠看板时配同值 `--recent-closed N` 或持久化 `board_recent_closed` 对齐 A007），执行/复核方跑 `--role executor|reviewer --card T<卡号>`（H001–H009 + A001–A018）。
+   - 归档与指纹：`python scripts/archive_status.py` 归档超限日志，支持 `--archive-decisions`、`--archive-cards`（旧收口卡冷归档）与 `--split-decisions`（决策表分卷）；只读目录用 `fingerprint.py snapshot/compare`。
 9. **建 `STATUS.md`**：拷 `assets/STATUS.md` 并填首段交接（“谁做的”＋四节 ≤800 字，去掉 `YYYY-MM-DD` 占位符）。交接标题仅支持 `##` 或 `###`（`####` 及更深不算交接），须含 `Handoff`/`交接` 或以日期/`T<卡号>+日期` 开头（`## 交回说明`、`## 归档说明` 不算）。
 10. **写入约束**：把环境路径、行为红线、工作盘分流分别填入线级 §7、§5、§5.5。
 11. **验证交回**：跑 `python scripts/sync_board.py`、`python scripts/check_handoff.py` 与 `python scripts/archive_status.py --dry-run`，告知用户已生成文件、默认值和待确认项。
@@ -44,11 +44,11 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 - **B1 烂项目修补（零文档或协同混乱）**：对照骨架列缺项清单，模糊边界按 [`references/interview.md`](references/interview.md) 逐题对齐后增量补齐，**绝不覆盖已有文件**。
 - **B2 好项目增强（已有完善文档，只缺入口发现）**：不动已有文档，只加 3 行 `AGENTS.md` 薄指针指向现有主文档，按需加 `CLAUDE.md` 等薄指针。
 
-### 模式 C：升级已有骨架（0.3.x / 0.4.x → 当前版本）
+### 模式 C：升级已有骨架（0.3.x–0.5.x → 当前版本）
 
-1. **先预览再执行**：跑 `python <技能目录>/assets/upgrade.py .`（多线根索引加 `--all-lines`）预览，确认后加 `--apply` 写盘（备份旧件及 `AGENTS.md` 至 `文档/_作废/升级前_<日期>/`，幂等）。
-2. **脚本自动四件事**：① 更新 `scripts/` 下技能脚本；② 写入新版 `文档/协作规矩.md`；③ 把索引里旧“卡面规矩”原样移存 `文档/_作废/卡面规矩_旧.md` 并留一行指针；④ 在索引卡清单表外加 `cards` 标记。**默认绝不写 `AGENTS.md`、已有任务卡、`STATUS.md`**（可选 `--migrate-card-heads` 预览/补旧卡两行卡头；状态备注只存在索引表里，回写卡头不带它）。
-3. **主控可选收尾**：按提示手工清理 `AGENTS.md` §5 重复通用条目、补“本项目例外”（超 25KB 且 §3.5 占大头时迁决策表全文）；如需自动同步 §4 看板，加上 `<!-- board:start -->`…`<!-- board:end -->` 后跑 `python scripts/sync_board.py`。
+1. **先预览再执行**：跑 `python <技能目录>/assets/upgrade.py .`（多线根加 `--all-lines`）预览，确认后加 `--apply` 写盘（备份旧件及 `AGENTS.md` 至 `文档/_作废/升级前_<日期>/`，幂等）。
+2. **脚本自动四件事**：① 更新 `scripts/` 技能脚本；② 写入新版 `文档/协作规矩.md`；③ 索引旧“卡面规矩”移存 `文档/_作废/卡面规矩_旧.md` 并留指针；④ 索引卡表外加 `cards` 标记。**默认绝不写 `AGENTS.md`、已有任务卡、`STATUS.md`**（可选 `--migrate-card-heads` 补旧卡两行卡头）。
+3. **主控可选收尾**：按提示清 `AGENTS.md` §5 重复条目、补“本项目例外”（超 25KB 且 §3.5 占大头时迁决策表全文）；加 `<!-- board:start/end -->` 后跑 `sync_board.py`。
 
 ## 文件骨架
 
@@ -113,6 +113,6 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 
 ## 参考文档与自定义提醒
 
-- **参考**：[`interview.md`](references/interview.md)（拷问协议） · [`install.md`](references/install.md)（安装） · [`multi_line.md`](references/multi_line.md)（多线） · [`advanced.md`](references/advanced.md)（委派话术/`模型战绩.csv`/契约/ADR 等） · [`example_filled_AGENTS.md`](references/example_filled_AGENTS.md)（范例）。
+- **参考**：[`interview.md`](references/interview.md)（拷问协议） · [`install.md`](references/install.md)（安装） · [`multi_line.md`](references/multi_line.md)（多线） · [`advanced.md`](references/advanced.md)（配置/百卡分层/委派话术/`模型战绩.csv`/契约等） · [`example_filled_AGENTS.md`](references/example_filled_AGENTS.md)（范例）。
 - **裁剪**：占位符统一 `【待填】`；纯前端简化 §5.5，小项目跳过可选件；薄指针统一，勿覆盖已有 `AGENTS.md`。
 - **宿主扩展**：仅 Mirasim（`mirasim` MCP 或 `~/.mirasim/bin/mirasim`）按需读 [`references/mirasim.md`](references/mirasim.md)；其他工具跳过。

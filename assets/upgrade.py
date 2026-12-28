@@ -38,7 +38,7 @@ from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.4"
+__version__ = "0.6.0"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -223,14 +223,16 @@ def _assert_never_protected(target: Path, root: Path, cfg: hl.HandoffConfig) -> 
     agents_p = (root / "AGENTS.md").resolve()
     status_p = (root / "STATUS.md").resolve()
     cards_dir_p = (root / cfg.cards_dir).resolve()
+    arch_cards_dir_p = (root / cfg.archived_cards_dir).resolve()
     if resolved == agents_p or resolved == status_p:
         raise RuntimeError(f"安全拦截：upgrade.py 严禁写入受保护文件 {resolved}")
-    try:
-        resolved.relative_to(cards_dir_p)
-    except ValueError:
-        pass
-    else:
-        raise RuntimeError(f"安全拦截：upgrade.py 严禁写入任务卡目录内文件 {resolved}")
+    for protected_dir in (cards_dir_p, arch_cards_dir_p):
+        try:
+            resolved.relative_to(protected_dir)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError(f"安全拦截：upgrade.py 严禁写入任务卡目录内文件 {resolved}")
 
 
 _PURE_DELETE_NOTE_RE = re.compile(
@@ -1596,7 +1598,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if rep.agents_needs_sec35_migration:
         print(
             f"4. AGENTS.md 当前 {rep.agents_bytes / 1000:.1f} KB（>25 KB，§3.5 占 {rep.agents_sec35_bytes / 1000:.1f} KB 为体积大头）："
-            f"按 §3.5 规矩把决策表全文迁到 `{cfg.docs_dir}/决策记录/决策登记表_全文.md`，原处改留短行索引。"
+            f"可运行 `python scripts/archive_status.py --split-decisions` 自动按卷拆分并精简 §3.5，"
+            f"或按 §3.5 规矩把决策表全文迁到 `{cfg.docs_dir}/决策记录/决策登记表_全文.md`，原处改留短行索引。"
         )
     print("注：第 1 条仅按字面短语匹配，§5 中措辞相近的重复条目请主控自查。")
     print("提示：如需为旧卡补写两行卡头可另跑 `upgrade.py --migrate-card-heads`（注意：状态备注只存在索引表里，回写卡头不带它）。")

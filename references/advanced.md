@@ -130,7 +130,7 @@ agent 收工时（执行方、复核方另回写任务卡“进度回写”，�
 ## 7. 环境锁与环境坑清单
 - **环境锁**：anaconda env 的包版本钉死，避免换机器重建时漂移：
   ```bash
-  D:\software\...\condabin\conda.bat env export -n dlcm > environment.yml
+  <path-to-conda>/condabin/conda env export -n myenv > environment.yml
   ```
   把 `environment.yml` 进项目（小文件）。`AGENTS.md` §7 放路径，`environment.yml` 放版本。
 - **环境坑单一来源**：拷贝 `assets/环境坑.md` 到 `文档/环境坑.md`，记录本机软件、COM、云同步盘、DLL、编码等实测坑（现象 / 原因 / 解法 / 出处卡号）；`AGENTS.md` §7 和各任务卡只放链接，不在各卡重复抄写。
@@ -203,3 +203,80 @@ T12c,写作,复核方,Claude Code,GLM-5.3,智谱,一次通过,4,独立重算抓�
 ```
 
 出卡方写完这四行再展开下文；执行方开工、复核方第二阶段对照时一眼即可判断有没有做偏、漏项或越界。
+
+## 14. 通用配置文件 `handoff_config.json`（9 键完整指南，零宿主依赖）
+
+核心脚本（`handoff_lib.py` / `check_handoff.py` / `sync_board.py` / `archive_status.py` / `upgrade.py`）支持在项目或线级根目录放置纯 JSON 的 `handoff_config.json`。该配置 **100% 软件无关、零宿主（零 Mira）强依赖**——Cursor / Claude Code / Codex / Gemini CLI / 纯终端开箱即用；不放此文件或省略任意键时自动沿用默认口径（与 v0.5.4 完全兼容）。
+
+| 键名 | 类型 | 默认值 | 用途 |
+|:--|:--|:--|:--|
+| `docs_dir` | `str` | `"文档"` | 文档目录相对路径 |
+| `cards_dir` | `str` | `"文档/任务卡"` | 任务卡目录相对路径 |
+| `index_file` | `str` | `"文档/任务卡_README.md"` | 任务卡索引相对路径 |
+| `review_dirs` | `list[str]` | `["文档", "reports"]` | 复核报告扫描目录列表（相对路径） |
+| `handoff_max_chars` | `int` | `800` | A011 单段交接字数上限（有效范围 `200–5000`） |
+| `custom_families` | `dict[str, list[str]]` | `{}` | 自定义模型家族与别名表（补充内置 14 大家族） |
+| `archived_cards_dir` | `str` | `"<cards_dir>/_归档"` | 已收口/作废卡冷归档目录（相对路径；不可等于 `cards_dir`、不可为 `cards_dir` 的上级祖先目录，如 `cards_dir` 为 `"文档/任务卡"` 时不可设 `"文档"`，且不可等于 `docs_dir`） |
+| `board_recent_closed` | `int` | `0` | 看板窗口折叠阈值：`0` 全量展开；`N > 0` 时仅展开未闭合卡 + 最近 N 张已收口卡 |
+| `a002_ignore_globs` | `list[str]` | `[]` | A002 常量漂移检查忽略的相对 glob 列表（支持 `*`/`?`/`**`） |
+
+完整示例（按需保留所需键即可）：
+
+```json
+{
+  "docs_dir": "文档",
+  "cards_dir": "文档/任务卡",
+  "index_file": "文档/任务卡_README.md",
+  "review_dirs": ["文档", "reports"],
+  "handoff_max_chars": 1000,
+  "custom_families": {
+    "LocalLab": ["lab-llm", "local-72b"],
+    "MiniMax": ["minimax-m4-private"]
+  },
+  "archived_cards_dir": "文档/任务卡/_归档",
+  "board_recent_closed": 15,
+  "a002_ignore_globs": ["scripts/legacy/**", "scripts/frozen_*.py"]
+}
+```
+
+- **内置 14 大家族**：`handoff_lib.py` 内置覆盖 `OpenAI`、`Anthropic`、`Google`、`DeepSeek`、`智谱`、`阿里`、`字节`、`腾讯`、`Moonshot`、`MiniMax`、`Xiaomi`、`Mistral`、`Meta`、`Cohere`；通过 `custom_families` 可登记私有/本地/新厂商家族或给内置家族追加别名。
+
+### 自定义家族（custom_families）字符、边界与冲突防护规则
+
+- **允许与禁止字符**：键名与别名均按字面量匹配（内部 `re.escape`，不执行用户正则），推荐使用字母、数字、下划线、连字符、内部点号及中日韩字符；**禁止**包含多家族切分符（`+`、`＋`、`、`、`,`、`，`、`/`、`;`、`；`、`&`、`|`、`｜`）、括号/引号/换行（`()`、`（）`、`[]`、`【】`、`<>`、`` ` ``、`'`、`"`）、首尾会被归一化剥离的标点（如首尾 `.`、`-`、`:`），以及 `UNKNOWN`/`未知`/`不明`/空值/占位符；违规别名会输出明确 warning 并忽略（若某家族剩余 0 条有效别名则整族跳过）。
+- **边界与最长优先匹配**：以 ASCII 字母、数字或下划线起止的词元自动施加 `(?<![A-Za-z0-9_])` / `(?![A-Za-z0-9_])` 边界，避免短名或前缀误匹配长名（如 `acme-pro` 不命中 `acme-pro2` / `acme-pro_x`，`ACME` 不抢占 `ACME2`）；多家族并存时先精确匹配，再按词元长度降序匹配。
+- **内置家族冲突防护**：以内置规范名（不区分大小写，如 `google`）或精确内置别名（如 `Gemini`、`Claude`、`GPT`、`智谱`）作键时，自动归一化到对应内置规范家族（别名键同步输出提醒），杜绝借别名键绕过 `A017` 跨家族校验；键名仅部分包含内置关键词（如 `Meta-Internal`、`Qwen-Fine`）或自定义别名命中其他内置家族（如 `AcmeLab` 下配 `gemini-fork`）时，在注册期即显式拒收并告警，防止被内置规则静默抢占。
+
+## 15. 百卡级（100→500+ 卡）冷热分层工作流
+
+长周期项目超过数十至上百张任务卡后，全量平铺易撑爆 `AGENTS.md`（25 KB）与 `任务卡_README.md`（15 KB）、单体决策全文表动辄数百 KB 无法整读，旧卡与历史冻结脚本也会让检查器持续刷屏。建议启用冷热分层：
+
+1. **旧收口卡冷归档**：先预览再迁移，仅迁移 `✅已收口` 与 `🗄️作废` 卡（**绝不迁移未闭合在用卡**），并自动生成 `归档索引.md`：
+   ```bash
+   python scripts/archive_status.py --archive-cards --keep-closed 15 --dry-run
+   python scripts/archive_status.py --archive-cards --keep-closed 15
+   ```
+2. **决策全文表按卷分片**：当 `文档/决策记录/决策登记表_全文.md` 过大时，按卷拆分并生成轻量 `决策登记表_活跃索引.md`：
+   ```bash
+   python scripts/archive_status.py --split-decisions --dry-run
+   python scripts/archive_status.py --split-decisions
+   ```
+3. **看板窗口折叠**：在 `handoff_config.json` 设 `"board_recent_closed": 15` 或命令行显式覆盖（`sync_board.py` 与 `check_handoff.py` 均提供 `--recent-closed N`，优先级均为：CLI `--recent-closed` > `board_recent_closed` > 默认 `0`）：
+   ```bash
+   python scripts/sync_board.py --recent-closed 15
+   python scripts/check_handoff.py --scope line --recent-closed 15
+   ```
+   展开全部未收口卡 + 最近 15 张已收口卡，其余已收口卡折叠为 1 行汇总指向 `归档索引.md`。若未在 `handoff_config.json` 配置 `"board_recent_closed"` 而通过 CLI 运行 `sync_board.py --recent-closed N`，调用 `check_handoff.py` 时须同步传 `--recent-closed N`（或持久化 `"board_recent_closed": N` 到 `handoff_config.json`），以保持 `A007` 对齐不误报。
+4. **巡检降噪与全量审计**：`check_handoff.py` 默认跳过 `archived_cards_dir` 内的归档旧卡与旧复核报告，需全量审计历史时加 `--include-archived`；历史冻结脚本引起的 A002 常量告警通过 `a002_ignore_globs` 精确豁免。
+
+## 16. 多轮复核与返修护栏
+
+- **原生多行复核记录**：双审或多轮复核不再挤进单行 `- 复核方：` 撑爆 A009（400 字）。`进度回写` 支持带标签多行写法，与经典 `- 复核方：` 自由共存：
+  ```markdown
+  - 复核方（一审）：工具 Codex / 模型 GPT-6 / 家族 OpenAI / 2026-12-20；结论 NEEDS_FIX；报告 文档/T1_独立复核_GPT6_2026-12-20.md
+  - 复核方（二审）：工具 Claude Code / 模型 GLM-5.3 / 家族 智谱 / 2026-12-21；结论 PASS；报告 文档/T1_独立复核_GLM_2026-12-21.md
+  ```
+  `A017` 自动对全部复核行家族取并集并执行逐行完整性核验：任意行显式 `UNKNOWN` 均保留并硬阻断，且任意非占位复核行若缺失家族不可被其他已填行静默掩盖（在结构化跨家族规则下同样触发 `A017` 硬阻断）；`A009` 逐行检验 ≤400 字。
+- **`r2+` 返修保留只读 `r1` 清单副本**：进入 `r2+` 返修时，严禁覆盖首轮 `r1` 生成的 manifest/指纹清单；须保留一份只读冻结副本（约定命名 `*_r1_frozen.json`），新轮输出另建独立 manifest，方便第三方独立复核核验 `r1` 零漂移。
+- **`STATUS.md` 纯追加防截断护栏**：收工向 `STATUS.md` 写入交接段时严格采用末尾纯追加方式，严禁截断、重写或删改既有历史交接段；体积超 40 KB 时一律运行 `python scripts/archive_status.py` 归档（保证非空行守恒）。
+- **`R3+` 返修收敛裁定线**：单卡返修达第 3 轮（R3+）仍未能收敛（`## 会出错` 仍有实质分歧或边界持续摇摆）时，立即停止继续循环返修，上报主控与用户作具约束力裁定（补登 `D-xx` 拍板、调整边界或拆新卡接续）。

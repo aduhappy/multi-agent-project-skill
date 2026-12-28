@@ -1200,22 +1200,23 @@ def test_041_d2_no_assets_pycache() -> None:
 
 
 def test_041_d3_versions_and_changelog() -> None:
-    """D3: All six scripts expose __version__ == '0.5.4' and --version; CHANGELOG.md documents 0.5.4 and upgrade guide."""
-    check(getattr(hl_mod, "__version__", None) == "0.5.4", "handoff_lib.__version__ must be '0.5.4'")
-    check(getattr(checker_mod, "__version__", None) == "0.5.4", "check_handoff.__version__ must be '0.5.4'")
-    check(getattr(archiver_mod, "__version__", None) == "0.5.4", "archive_status.__version__ must be '0.5.4'")
+    """D3: All six scripts expose __version__ == '0.6.0' and --version; CHANGELOG.md documents 0.6.0, 0.5.4, and upgrade history."""
+    check(getattr(hl_mod, "__version__", None) == "0.6.0", "handoff_lib.__version__ must be '0.6.0'")
+    check(getattr(checker_mod, "__version__", None) == "0.6.0", "check_handoff.__version__ must be '0.6.0'")
+    check(getattr(archiver_mod, "__version__", None) == "0.6.0", "archive_status.__version__ must be '0.6.0'")
 
-    for sname in ("check_handoff.py", "archive_status.py", "sync_board.py", "upgrade.py", "fingerprint.py"):
+    for sname in ("handoff_lib.py", "check_handoff.py", "archive_status.py", "sync_board.py", "upgrade.py", "fingerprint.py"):
         script = ASSETS_DIR / sname
         res = subprocess.run(
             [sys.executable, "-B", str(script), "--version"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
         )
         combined = (res.stdout + res.stderr).strip()
-        check(res.returncode == 0 and "0.5.4" in combined, f"{script.name} --version must output 0.5.4, got: {combined}")
+        check(res.returncode == 0 and "0.6.0" in combined, f"{script.name} --version must output 0.6.0, got: {combined}")
 
     changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
-    check(bool(re.search(r"(?m)^##\s+0\.5\.4\b", changelog)), "CHANGELOG.md must have a ## 0.5.4 section")
+    check(bool(re.search(r"(?m)^##\s+0\.6\.0\b", changelog)), "CHANGELOG.md must have a ## 0.6.0 section")
+    check(bool(re.search(r"(?m)^##\s+0\.5\.4\b", changelog)), "CHANGELOG.md must preserve ## 0.5.4 section")
     check(bool(re.search(r"(?m)^##\s+0\.5\.3\b", changelog)), "CHANGELOG.md must preserve ## 0.5.3 section")
     check(bool(re.search(r"(?m)^##\s+0\.5\.2\b", changelog)), "CHANGELOG.md must preserve ## 0.5.2 section")
     check(bool(re.search(r"(?m)^##\s+0\.5\.1\b", changelog)), "CHANGELOG.md must preserve ## 0.5.1 section")
@@ -2640,7 +2641,7 @@ def test_050_conv1_collab_rules() -> None:
     m = hl_mod.RULES_HEADER_RE.match(first_ln)
     check(bool(m and sep), f"assets/协作规矩.md line 1 must match fixed header format, got: {first_ln!r}")
     decl_ver, decl_sha = m.group(1), m.group(2).lower()
-    check(decl_ver == "0.5.4", f"assets/协作规矩.md line 1 version must be 0.5.4, got: {decl_ver}")
+    check(decl_ver == "0.6.0", f"assets/协作规矩.md line 1 version must be 0.6.0, got: {decl_ver}")
     actual_sha = hl_mod.compute_rules_body_sha256(raw_rules)
     check(actual_sha == decl_sha, f"assets/协作规矩.md body sha256 mismatch: header={decl_sha}, actual={actual_sha}")
 
@@ -4473,6 +4474,12 @@ def main(argv: list[str] | None = None) -> int:
     test_054_r4_practical_and_commonmark_guards()
     test_054_grill_interview_compat_and_legacy_054_upgrade()
 
+    test_060_builtin_and_custom_families()
+    test_060_multiline_reviewer_records()
+    test_060_cold_hot_tiering_and_a002_globs()
+    test_060_template_rules_docs_and_hygiene()
+    test_060_r2_adversarial_fixes()
+
     check(not (ASSETS_DIR / "__pycache__").exists(), "assets/__pycache__ must not exist at end of test suite")
     print("All skill self-tests passed.")
     return 0
@@ -5958,25 +5965,26 @@ def test_054_grill_interview_compat_and_legacy_054_upgrade() -> None:
     check("/grill-me" not in rules_txt, "assets/协作规矩.md must not bind to /grill-me")
     for kw in ("模糊需求与写死卡先逐题拍板", "一次 1 题＋推荐项", "纯文本编号选项", "不另建访谈文件"):
         check(kw in rules_txt, f"assets/协作规矩.md missing clause: {kw!r}")
-    ok_rules, detail_rules = hl_mod.verify_rules_file(ASSETS_DIR / "协作规矩.md", "0.5.4")
-    check(ok_rules and "v0.5.4" in detail_rules, f"assets/协作规矩.md verify_rules_file failed: {detail_rules}")
+    ok_rules, detail_rules = hl_mod.verify_rules_file(ASSETS_DIR / "协作规矩.md", "0.6.0")
+    check(ok_rules and "v0.6.0" in detail_rules, f"assets/协作规矩.md verify_rules_file failed: {detail_rules}")
 
     for doc_rel in ("README.md", "README.en.md"):
         check("(references/interview.md)" in texts[doc_rel], f"{doc_rel} must link to references/interview.md")
+    sec_060 = texts["CHANGELOG.md"].split("## 0.6.0", 1)[1].split("## 0.5.4", 1)[0]
+    check("升级速览" in sec_060, "CHANGELOG.md 0.6.0 section must include 升级速览")
     sec_054 = texts["CHANGELOG.md"].split("## 0.5.4", 1)[1].split("## 0.5.3", 1)[0]
     check("references/interview.md" in sec_054, "CHANGELOG.md 0.5.4 section must document references/interview.md")
-    check("## 0.5.5" not in texts["CHANGELOG.md"], "version must stay 0.5.4 (no 0.5.5 section)")
 
-    # 2. Construct a strictly self-contained legacy 0.5.4 协作规矩.md (same version v0.5.4, different valid body+sha256)
+    # 2. Construct a strictly self-contained legacy 0.5.4 协作规矩.md (v0.5.4 header + valid body sha256)
     legacy_lines = [ln for ln in rules_txt.splitlines() if "模糊需求与写死卡先逐题拍板" not in ln]
     check(len(legacy_lines) == len(rules_txt.splitlines()) - 1, "failed to derive legacy 0.5.4 rules body")
     legacy_rules_txt = hl_mod.stamp_rules_header("\n".join(legacy_lines) + "\n", "0.5.4")
     legacy_rules_bytes = legacy_rules_txt.encode("utf-8")
     current_rules_bytes = (ASSETS_DIR / "协作规矩.md").read_bytes()
-    check(legacy_rules_bytes != current_rules_bytes, "legacy 0.5.4 rules bytes must differ from current 0.5.4 bytes")
+    check(legacy_rules_bytes != current_rules_bytes, "legacy 0.5.4 rules bytes must differ from current 0.6.0 bytes")
     legacy_sha = hl_mod.compute_rules_body_sha256(legacy_rules_txt)
     current_sha = hl_mod.compute_rules_body_sha256(rules_txt)
-    check(legacy_sha != current_sha, "legacy and current 0.5.4 rules body sha256 must differ")
+    check(legacy_sha != current_sha, "legacy 0.5.4 and current 0.6.0 rules body sha256 must differ")
 
     def _install_current_scripts(target_dir: Path) -> None:
         for fn in ("handoff_lib.py", "check_handoff.py", "archive_status.py", "sync_board.py", "upgrade.py", "fingerprint.py"):
@@ -6011,7 +6019,7 @@ def test_054_grill_interview_compat_and_legacy_054_upgrade() -> None:
         if with_scripts:
             _install_current_scripts(line_dir)
 
-    # 3. Single-line project: zero-break without upgrade + preview + --apply backup/replace + idempotent 2nd run + post-upgrade check
+    # 3. Single-line project: zero-break with 0.6.0 scripts (only expected A016 version advisory) + upgrade + idempotency
     with tempfile.TemporaryDirectory() as temp:
         line = Path(temp) / "single_proj"
         _make_clean_line(line, with_scripts=True)
@@ -6019,11 +6027,16 @@ def test_054_grill_interview_compat_and_legacy_054_upgrade() -> None:
         status_before = (line / "STATUS.md").read_bytes()
         card_before = (line / "文档" / "任务卡" / "T1_初稿.md").read_bytes()
 
-        # 3a. Without upgrading: check_handoff.py --scope line passes rc==0 and A016 PASS
+        # 3a. Before upgrade: rc==0, 0 failures, only expected [A016] ⚠️ version-upgrade advisory
         rc_pre, out_pre = run(line, "--scope", "line")
+        pre_warns = [ln for ln in out_pre.splitlines() if "⚠️" in ln]
         check(
-            rc_pre == 0 and "[A016] ✅" in out_pre and legacy_sha[:12] in out_pre and "❌" not in out_pre,
-            f"legacy 0.5.4 project without upgrade must pass check_handoff and A016:\n{out_pre}",
+            rc_pre == 0
+            and "❌" not in out_pre
+            and len(pre_warns) == 1
+            and "[A016] ⚠️" in pre_warns[0]
+            and "版本低于脚本版本" in out_pre,
+            f"legacy 0.5.4 project under 0.6.0 scripts must pass rc==0 with ONLY A016 version-upgrade advisory:\n{out_pre}",
         )
 
         # 3b. upgrade.py preview detects exact 1 change (协作规矩.md) without writing
@@ -6036,7 +6049,7 @@ def test_054_grill_interview_compat_and_legacy_054_upgrade() -> None:
             f"upgrade.py preview must detect legacy 0.5.4 协作规矩.md without writing:\n{r_prev.stdout}",
         )
 
-        # 3c. upgrade.py --apply backs up legacy file, writes current bytes, leaves protected files untouched
+        # 3c. upgrade.py --apply backs up legacy file, writes current v0.6.0 bytes, leaves protected files untouched
         r_app = run_upg(line, "--apply")
         bak_fp = line / "文档" / "_作废" / f"升级前_{TODAY}" / "文档" / "协作规矩.md"
         check(
@@ -6057,14 +6070,19 @@ def test_054_grill_interview_compat_and_legacy_054_upgrade() -> None:
             f"second upgrade.py --apply must be idempotent (0 writes):\n{r_app2.stdout}",
         )
 
-        # 3e. Post-upgrade check_handoff.py passes all checks with new sha256
+        # 3e. Post-upgrade check_handoff.py passes all checks with v0.6.0 & 0 warnings
         rc_post, out_post = run(line, "--scope", "line")
         check(
-            rc_post == 0 and "[A016] ✅" in out_post and current_sha[:12] in out_post and "❌" not in out_post and "⚠️" not in out_post,
-            f"post-upgrade single-line project must be completely green:\n{out_post}",
+            rc_post == 0
+            and "[A016] ✅" in out_post
+            and "v0.6.0" in out_post
+            and current_sha[:12] in out_post
+            and "❌" not in out_post
+            and "⚠️" not in out_post,
+            f"post-upgrade single-line project must be completely green (v0.6.0, 0 warnings):\n{out_post}",
         )
 
-    # 4. Multi-line --all-lines scenario: upgrades both lines from legacy 0.5.4 to current 0.5.4 without touching root index
+    # 4. Multi-line --all-lines scenario: upgrades both lines from legacy 0.5.4 to current 0.6.0 without touching root index
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp) / "multi_proj"
         line_a = root / "01_线A"
@@ -6081,12 +6099,20 @@ def test_054_grill_interview_compat_and_legacy_054_upgrade() -> None:
         )
         root_agents_before = (root / "AGENTS.md").read_bytes()
 
-        # Pre-upgrade: root index and both legacy 0.5.4 lines pass
+        # Pre-upgrade: root index passes and both legacy 0.5.4 lines have rc==0 with ONLY A016 version advisory
         rc_ri, out_ri = run(root, "--scope", "index")
         check(rc_ri == 0 and "❌" not in out_ri, f"multi-line root index pre-upgrade failed:\n{out_ri}")
         for ld in (line_a, line_b):
             rc_l, out_l = run(ld, "--scope", "line")
-            check(rc_l == 0 and "[A016] ✅" in out_l and legacy_sha[:12] in out_l, f"legacy line {ld.name} pre-upgrade failed:\n{out_l}")
+            l_warns = [ln for ln in out_l.splitlines() if "⚠️" in ln]
+            check(
+                rc_l == 0
+                and "❌" not in out_l
+                and len(l_warns) == 1
+                and "[A016] ⚠️" in l_warns[0]
+                and "版本低于脚本版本" in out_l,
+                f"legacy line {ld.name} pre-upgrade must have rc==0 and ONLY A016 version advisory:\n{out_l}",
+            )
 
         # Preview --all-lines detects 2 changes without writing
         r_mp = run_upg(root, "--all-lines")
@@ -6123,14 +6149,963 @@ def test_054_grill_interview_compat_and_legacy_054_upgrade() -> None:
             f"multi-line second --all-lines --apply must be idempotent:\n{r_ma2.stdout}",
         )
 
-        # Post-upgrade root index and both lines pass with new sha256
+        # Post-upgrade root index and both lines pass with v0.6.0 & 0 warnings
         rc_ri2, out_ri2 = run(root, "--scope", "index")
         check(rc_ri2 == 0 and "❌" not in out_ri2, f"multi-line root index post-upgrade failed:\n{out_ri2}")
         for ld in (line_a, line_b):
             rc_l2, out_l2 = run(ld, "--scope", "line")
             check(
-                rc_l2 == 0 and "[A016] ✅" in out_l2 and current_sha[:12] in out_l2 and "❌" not in out_l2 and "⚠️" not in out_l2,
+                rc_l2 == 0
+                and "[A016] ✅" in out_l2
+                and "v0.6.0" in out_l2
+                and current_sha[:12] in out_l2
+                and "❌" not in out_l2
+                and "⚠️" not in out_l2,
                 f"multi-line {ld.name} post-upgrade check failed:\n{out_l2}",
+            )
+
+
+# =====================================================================
+# 0.6.0 Regression & Adversarial Tests
+# =====================================================================
+
+
+def test_060_builtin_and_custom_families() -> None:
+    """0.6.0 (a): 5 new built-in families + handoff_config.json custom_families (positive, anti-spoofing, full-chain propagation, & 9-key config validation)."""
+    import json as _json
+
+    # 1. Built-in 14 families (including 5 new: MiniMax/Xiaomi/Mistral/Meta/Cohere)
+    for fam in ("MiniMax", "Xiaomi", "Mistral", "Meta", "Cohere"):
+        check(fam in hl_mod.CANONICAL_FAMILIES, f"CANONICAL_FAMILIES missing {fam}")
+    check(len(hl_mod.CANONICAL_FAMILIES) == 14, f"expected 14 canonical families, got {len(hl_mod.CANONICAL_FAMILIES)}")
+
+    for raw, exp in (
+        ("MiniMax-M4", "MiniMax"),
+        ("稀宇科技", "MiniMax"),
+        ("海螺AI", "MiniMax"),
+        ("hailuo-pro", "MiniMax"),
+        ("abab6.5-chat", "MiniMax"),
+        ("Xiaomi", "Xiaomi"),
+        ("MiMo-7B", "Xiaomi"),
+        ("小米大模型", "Xiaomi"),
+        ("mistral-large", "Mistral"),
+        ("Mixtral-8x22B", "Mistral"),
+        ("codestral-latest", "Mistral"),
+        ("pixtral-12b", "Mistral"),
+        ("ministral-8b", "Mistral"),
+        ("meta-llama-3.3", "Meta"),
+        ("Meta", "Meta"),
+        ("Llama-4-Maverick", "Meta"),
+        ("Cohere", "Cohere"),
+        ("command-r-plus", "Cohere"),
+    ):
+        got = hl_mod.normalize_family_name(raw)
+        check(got == exp, f"normalize_family_name({raw!r}) -> {got!r}, expected {exp!r}")
+
+    # 2. Direct custom_families API + anti-spoofing (UNKNOWN can NEVER be overridden; 0-valid-alias skipped; literal re.escape + ASCII boundaries)
+    custom_ok = {
+        "AcmeLab": ["acme-pro", "星辰大模型", "acme.pro"],
+        "google": ["my-custom-gem"],  # normalizes to built-in Google
+        "Evil": ["UNKNOWN", "未知", "不明"],  # 0 valid aliases -> skipped
+        "UNKNOWN": ["sneaky-model"],  # forbidden canonical name -> skipped
+        "Bad+Split": ["split-alias"],  # delimiter in canonical name -> skipped
+    }
+    check(hl_mod.normalize_family_name("acme-pro", custom_ok) == "AcmeLab", "custom alias must normalize to AcmeLab")
+    check(hl_mod.normalize_family_name("星辰大模型-v2", custom_ok) == "AcmeLab", "CJK custom alias must match without ASCII boundary")
+    check(hl_mod.normalize_family_name("acme.pro", custom_ok) == "AcmeLab", "regex metacharacters in custom alias must be escaped literally")
+    check(hl_mod.normalize_family_name("acmeXpro", custom_ok) == "UNKNOWN", "dot in custom alias must be literal, not regex wildcard")
+    check(hl_mod.normalize_family_name("my-custom-gem", custom_ok) == "Google", "built-in casefold key must normalize to Google")
+    check(hl_mod.normalize_family_name("UNKNOWN", {"AcmeLab": ["UNKNOWN", "acme-pro"]}) == "UNKNOWN", "UNKNOWN must NEVER be overridden")
+    check(hl_mod.normalize_family_name("未知", {"AcmeLab": ["未知", "acme-pro"]}) == "UNKNOWN", "未知 must NEVER be overridden")
+    check(hl_mod.normalize_family_name("不明", {"AcmeLab": ["不明", "acme-pro"]}) == "UNKNOWN", "不明 must NEVER be overridden")
+    check(hl_mod.normalize_family_name("Evil", custom_ok) == "UNKNOWN", "0-valid-alias family must never register even by canonical name")
+    check(hl_mod.normalize_family_name("sneaky-model", custom_ok) == "UNKNOWN", "UNKNOWN canonical key must be ignored")
+    check(hl_mod.normalize_family_name("split-alias", custom_ok) == "UNKNOWN", "delimiter canonical key must be ignored")
+    # ASCII boundary checks
+    check(hl_mod.normalize_family_name("notacme-pro", custom_ok) == "UNKNOWN", "ASCII left boundary must prevent substring spoofing")
+    check(hl_mod.normalize_family_name("v10", {"NumLab": ["v1"]}) == "UNKNOWN", "ASCII digit right boundary must prevent v1 matching v10")
+    check(hl_mod.normalize_family_name("v1-beta", {"NumLab": ["v1"]}) == "NumLab", "ASCII digit boundary must allow hyphenated v1-beta")
+
+    # 3. Config loading & validation for all 4 new keys + 9-key unknown-key warning
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+
+        # 3a. Valid + invalid mixed config entries
+        (line / "handoff_config.json").write_text(
+            _json.dumps(
+                {
+                    "custom_families": {
+                        "AcmeLab": ["acme-pro", "UNKNOWN", "未知", "", "【待填】", 123],
+                        "google": ["my-gem-ext"],
+                        "Evil": ["UNKNOWN", "未知"],
+                        "EmptyLab": [],
+                        "UNKNOWN": ["x"],
+                        "未知": ["y"],
+                        "Bad+Name": ["z"],
+                        "   ": ["w"],
+                    },
+                    "archived_cards_dir": "文档/任务卡",  # invalid: equals cards_dir -> fallback
+                    "board_recent_closed": True,  # invalid bool -> fallback 0
+                    "a002_ignore_globs": ["scripts\\legacy\\**\\*.py", "/abs/*.py", "C:/win/*.py", "../up/*.py", ""],
+                    "extra_unknown_key": 1,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cfg = hl_mod.load_handoff_config(line)
+        check(cfg.custom_families == {"AcmeLab": ["acme-pro"], "Google": ["my-gem-ext"]}, f"unexpected custom_families: {cfg.custom_families}")
+        check(cfg.archived_cards_dir == "文档/任务卡/_归档", f"same-as-cards_dir must fallback, got {cfg.archived_cards_dir!r}")
+        check(cfg.board_recent_closed == 0, f"bool board_recent_closed must fallback to 0, got {cfg.board_recent_closed!r}")
+        check(cfg.a002_ignore_globs == ("scripts/legacy/**/*.py",), f"normalized globs mismatch: {cfg.a002_ignore_globs}")
+        joined_w = "\n".join(cfg.warnings)
+        for key_name in ("custom_families", "archived_cards_dir", "board_recent_closed", "a002_ignore_globs"):
+            check(key_name in joined_w, f"warnings must mention {key_name}:\n{joined_w}")
+        check("0 条" in joined_w and "Evil" in joined_w and "EmptyLab" in joined_w, f"0-valid-alias warning missing:\n{joined_w}")
+
+        # 3b. End-to-end A017 with built-in new families, custom_families, and member snapshots
+        (line / "handoff_config.json").write_text(
+            _json.dumps({"custom_families": {"AcmeLab": ["acme-pro"], "google": ["my-gem-ext"]}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+        snap_fp = line / "runs" / "T1" / "members.json"
+        snap_fp.parent.mkdir(parents=True, exist_ok=True)
+        snap_fp.write_text(
+            _json.dumps(
+                {
+                    "coordinator_model": "MiniMax-M4",
+                    "members": [
+                        {"name": "w1", "model": "acme-pro", "family": ""},
+                        {"name": "w2", "model": "MiMo-7B", "family": ""},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # Declared MiniMax + AcmeLab + Xiaomi vs Reviewer Cohere -> PASS
+        write(
+            c1,
+            "# T1 家族全链路\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：模型【MiniMax-M4 + acme-pro + MiMo-7B】｜家族：【MiniMax+AcmeLab+Xiaomi】｜成员快照：runs/T1/members.json\n"
+            "- 复核方：模型【command-r-plus】｜家族：【Cohere】\n",
+        )
+        rc_ok, out_ok = run(line)
+        check(rc_ok == 0 and "[A017] ✅" in out_ok, f"new built-in + custom family + snapshot superset must pass A017:\n{out_ok}")
+
+        # Under-reporting custom family AcmeLab from snapshot -> HARD FAIL rc==1
+        write(
+            c1,
+            "# T1 漏报自定义家族\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：家族：【MiniMax+Xiaomi】｜成员快照：runs/T1/members.json\n"
+            "- 复核方：家族：【Mistral】\n",
+        )
+        rc_under, out_under = run(line)
+        check(rc_under == 1 and "[A017] ❌" in out_under and "AcmeLab" in out_under and "漏报" in out_under,
+              f"under-reported custom family from snapshot must hard-block A017:\n{out_under}")
+
+        # Built-in alias extension catches same-family overlap (my-gem-ext -> Google vs Gemini -> Google) -> HARD FAIL rc==1
+        write(
+            c1,
+            "# T1 内置扩展同家族\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：家族：【my-gem-ext】\n"
+            "- 复核方：家族：【Gemini】\n",
+        )
+        rc_same, out_same = run(line)
+        check(rc_same == 1 and "[A017] ❌" in out_same and "同家族" in out_same and "Google" in out_same,
+              f"extended built-in Google alias vs Gemini must hard-block A017:\n{out_same}")
+
+
+def test_060_multiline_reviewer_records() -> None:
+    """0.6.0 (b): Native multi-line reviewer records (union, UNKNOWN/overlap hard-fail, anti-spoofing, per-line A009, & --role reviewer identity)."""
+    # 1. Union across labeled multi-line rows & anti-spoofing
+    card_union = (
+        "# T1 多轮复核\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+        "## 进度回写\n"
+        "- 状态：✅已收口\n"
+        "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n"
+        "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】\n"
+        "- 复核方（二审）：工具【CLI】/ 模型【DeepSeek-V4】/ 家族【DeepSeek】\n"
+        "- 复核方(R2)：工具【CLI】/ 模型【MiniMax-M4】/ 家族【MiniMax】\n"
+        "- **复核方（复验）**：工具【CLI】/ 模型【Claude】/ 家族【Anthropic】\n"
+        "- 复核方案：工具【假】/ 模型【GPT】/ 家族【OpenAI】\n"
+        "- 复核方式：工具【假】/ 模型【Qwen】/ 家族【Alibaba】\n"
+        "  - 复核方（缩进子项）：家族【xAI】\n"
+        "> - 复核方（引用块）：家族【Meta】\n"
+        "<!-- - 复核方（注释）：家族【Mistral】 -->\n"
+        "```markdown\n- 复核方（代码块）：家族【Cohere】\n```\n\n"
+        "## 其他节\n"
+        "- 复核方（节外）：家族【Cognition】\n"
+    )
+    fams = hl_mod.extract_card_role_families(card_union, "reviewer")
+    check(
+        fams == {"GLM", "DeepSeek", "MiniMax", "Anthropic"},
+        f"multi-line reviewer union must include only valid in-section top-level rows, got {fams}",
+    )
+
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+        c2 = line / "文档" / "任务卡" / "T2_方法.md"
+
+        # 2. End-to-end A017 with multi-line reviewers: disjoint PASS, overlap FAIL, UNKNOWN FAIL, placeholder ignored
+        write(c1, card_union)
+        rc_ok, out_ok = run(line)
+        check(rc_ok == 0 and "[A017] ✅" in out_ok, f"disjoint multi-line reviewers must pass A017:\n{out_ok}")
+
+        # Overlap on R2 -> HARD FAIL rc==1
+        write(
+            c1,
+            "# T1 二审同家族\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n"
+            "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】\n"
+            "- 复核方（二审）：工具【CLI】/ 模型【Gemini-Pro】/ 家族【Google】\n",
+        )
+        rc_ov, out_ov = run(line)
+        check(rc_ov == 1 and "[A017] ❌" in out_ov and "同家族" in out_ov, f"multi-line reviewer overlap on R2 must hard-block:\n{out_ov}")
+
+        # UNKNOWN on R2 -> HARD FAIL rc==1
+        write(
+            c1,
+            "# T1 二审未知\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n"
+            "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】\n"
+            "- 复核方(R2)：工具【CLI】/ 模型【未知】/ 家族【UNKNOWN】\n",
+        )
+        rc_unk, out_unk = run(line)
+        check(rc_unk == 1 and "[A017] ❌" in out_unk and "UNKNOWN" in out_unk, f"multi-line reviewer UNKNOWN on R2 must hard-block:\n{out_unk}")
+
+        # R1 filled + R2 untouched placeholder -> A017 PASS
+        write(
+            c1,
+            "# T1 二审占位\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n"
+            "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】\n"
+            "- 复核方（二审）：待触发\n",
+        )
+        rc_ph, out_ph = run(line)
+        check(rc_ph == 0 and "[A017] ✅" in out_ph, f"placeholder R2 row alongside valid R1 must pass A017:\n{out_ph}")
+
+        # 3. Per-line A009 <= 400 chars: two 300-char rows PASS; one 420-char row WARN; bare top-level >400 WARN
+        row1 = "- 复核方（一审）：" + "甲" * (300 - len("- 复核方（一审）："))
+        row2 = "- 复核方（二审）：" + "乙" * (300 - len("- 复核方（二审）："))
+        write(
+            c2,
+            f"# T2 方法\n> 依赖：无\n\n## 进度回写\n- 状态：🟡待复核\n{row1}\n{row2}\n\n"
+            "## 📋 执行方提示词\n做\n\n## 📋 复核方提示词\n核\n",
+        )
+        rc_a9_ok, out_a9_ok = run(line)
+        check(rc_a9_ok == 0 and "[A009] ✅" in out_a9_ok, f"two 300-char reviewer rows must pass A009:\n{out_a9_ok}")
+
+        row2_long = "- 复核方（二审）：" + "乙" * (420 - len("- 复核方（二审）："))
+        write(
+            c2,
+            f"# T2 方法\n> 依赖：无\n\n## 进度回写\n- 状态：🟡待复核\n{row1}\n{row2_long}\n\n"
+            "## 📋 执行方提示词\n做\n\n## 📋 复核方提示词\n核\n",
+        )
+        rc_a9_bad, out_a9_bad = run(line)
+        check(
+            rc_a9_bad == 0 and "[A009] ⚠️" in out_a9_bad and "复核方（二审）" in out_a9_bad and "420 字" in out_a9_bad,
+            f"420-char multi-line reviewer row must warn A009 with full label:\n{out_a9_bad}",
+        )
+
+        # Bare (non-bullet) top-level row > 400 chars must also be caught by A009
+        bare_long = "复核方（一审）：" + "丙" * (410 - len("复核方（一审）："))
+        write(
+            c2,
+            f"# T2 方法\n> 依赖：无\n\n## 进度回写\n- 状态：🟡待复核\n{bare_long}\n\n"
+            "## 📋 执行方提示词\n做\n\n## 📋 复核方提示词\n核\n",
+        )
+        rc_bare, out_bare = run(line)
+        check(rc_bare == 0 and "[A009] ⚠️" in out_bare and "410 字" in out_bare, f"bare >400-char reviewer row must not bypass A009:\n{out_bare}")
+
+        # 4. --role reviewer identity check on multi-line cards
+        write(
+            line / "STATUS.md",
+            f"# STATUS\n\n## Handoff（{TODAY}，T2 复核）\n"
+            "- **谁做的**：工具 CLI / 模型 GLM-5.3 / 家族 智谱；角色：复核方\n"
+            "- **改了什么**：完成复核。\n- **怎么验证的**：独立重算通过。\n- **没做什么**：无。\n- **不确定处**：无。\n",
+        )
+        # 4a. R1 filled + R2 pure placeholder -> PASS
+        write(
+            c2,
+            "# T2 方法\n> 依赖：无\n\n## 进度回写\n- 状态：🔵待收口\n"
+            "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】；结论：PASS\n"
+            "- 复核方（二审）：待触发\n\n## 📋 执行方提示词\n做\n\n## 📋 复核方提示词\n核\n",
+        )
+        rc_r1, out_r1 = run(line, "--role", "reviewer", "--card", "T2")
+        check(rc_r1 == 0 and "[A007] ✅" in out_r1, f"filled R1 + placeholder R2 must pass --role reviewer:\n{out_r1}")
+
+        # 4b. R1 filled + R2 partial (missing 模型/家族) -> FAIL
+        write(
+            c2,
+            "# T2 方法\n> 依赖：无\n\n## 进度回写\n- 状态：🔵待收口\n"
+            "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】\n"
+            "- 复核方（二审）：工具【CLI】/ 模型【】/ 家族【】\n\n## 📋 执行方提示词\n做\n\n## 📋 复核方提示词\n核\n",
+        )
+        rc_r2, out_r2 = run(line, "--role", "reviewer", "--card", "T2")
+        check(rc_r2 == 1 and "[A007] ❌" in out_r2, f"partial R2 reviewer row must fail --role reviewer:\n{out_r2}")
+
+        # 4c. 0 reviewer rows -> FAIL '缺少“复核方”行'
+        write(
+            c2,
+            "# T2 方法\n> 依赖：无\n\n## 进度回写\n- 状态：🔵待收口\n- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n",
+        )
+        rc_r0, out_r0 = run(line, "--role", "reviewer", "--card", "T2")
+        check(rc_r0 == 1 and "[A007] ❌" in out_r0 and "缺少“复核方”行" in out_r0, f"missing reviewer row must fail --role reviewer:\n{out_r0}")
+
+
+def test_060_cold_hot_tiering_and_a002_globs() -> None:
+    """0.6.0 (c): --archive-cards, --split-decisions, sync_board --recent-closed, --include-archived, and a002_ignore_globs."""
+    import json as _json
+
+    sb_script = ASSETS_DIR / "sync_board.py"
+
+    def run_sb(target: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-B", str(sb_script), str(target), *extra],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+
+    # 1. archive_status.py --archive-cards (safety invariant on ALL non-closed states, dry-run, collision skip, idempotency)
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        cards_dir = line / "文档" / "任务卡"
+        # 8 closed cards (dated 09-01..09-08)
+        for i in range(1, 9):
+            st = "🗄️作废" if i == 2 else "✅已收口"
+            write(
+                cards_dir / f"T{i}_旧任务{i}.md",
+                f"# T{i} 旧任务{i}\n> 依赖：无\n> 产物类型：格式整理\n\n## 进度回写\n- 状态：{st}\n- 主控收口：2026-09-{i:02d} 收口\n",
+            )
+        # All 8 non-closed states that MUST NEVER be moved
+        non_closed_specs = [
+            ("T20_可派.md", "- 状态：⬜可派"),
+            ("T21_执行中.md", "- 状态：⏳执行中"),
+            ("T22_待复核.md", "- 状态：🟡待复核"),
+            ("T23_待收口.md", "- 状态：🔵待收口"),
+            ("T24_退回.md", "- 状态：⛔退回"),
+            ("T25_待裁定.md", "- 状态：🟠待裁定"),
+            ("T26_暂缓.md", "- 状态：⏸️暂缓"),
+            ("T27_无状态.md", "- 执行方：未填状态行"),
+        ]
+        for fname, st_line in non_closed_specs:
+            write(cards_dir / fname, f"# {fname.split('_')[0]} 非收口\n> 依赖：无\n\n## 进度回写\n{st_line}\n\n## 📋 执行方提示词\n做\n\n## 📋 复核方提示词\n核\n")
+
+        # Invalid --keep-closed < 0 -> rc==2
+        rc_neg, _, _ = run_archiver(line, "--archive-cards", "--keep-closed", "-1")
+        check(rc_neg == 2, f"--keep-closed -1 must exit 2, got {rc_neg}")
+
+        # Dry-run moves 0 files
+        rc_dry, out_dry, _ = run_archiver(line, "--archive-cards", "--keep-closed", "3", "--dry-run")
+        check(rc_dry == 0 and "[DRY-RUN]" in out_dry and "将移动 5 张" in out_dry, f"dry-run archive-cards mismatch:\n{out_dry}")
+        check(not (cards_dir / "_归档").exists(), "dry-run must not create _归档 dir")
+
+        # Real run: moves T1..T5, keeps T6..T8 + all 8 non-closed cards, writes 归档索引.md
+        rc_mv, out_mv, _ = run_archiver(line, "--archive-cards", "--keep-closed", "3")
+        check(rc_mv == 0 and "已移动 5 张" in out_mv, f"archive-cards failed:\n{out_mv}")
+        arch_dir = cards_dir / "_归档"
+        for i in range(1, 6):
+            check((arch_dir / f"T{i}_旧任务{i}.md").is_file() and not (cards_dir / f"T{i}_旧任务{i}.md").exists(), f"T{i} must be archived")
+        for i in range(6, 9):
+            check((cards_dir / f"T{i}_旧任务{i}.md").is_file(), f"newest closed T{i} must stay in hot dir")
+        for fname, _ in non_closed_specs:
+            check((cards_dir / fname).is_file() and not (arch_dir / fname).exists(), f"non-closed card {fname} must NEVER be archived")
+        idx_fp = arch_dir / "归档索引.md"
+        check(idx_fp.is_file(), "归档索引.md must be created")
+        idx_txt = idx_fp.read_text(encoding="utf-8")
+        check("共归档 5 张" in idx_txt and "| T1 |" in idx_txt and "| T5 |" in idx_txt, f"归档索引.md content unexpected:\n{idx_txt}")
+
+        # Idempotent 2nd run
+        idx_before = idx_fp.read_bytes()
+        rc_mv2, out_mv2, _ = run_archiver(line, "--archive-cards", "--keep-closed", "3")
+        check(rc_mv2 == 0 and "已是最新" in out_mv2 and idx_fp.read_bytes() == idx_before, f"2nd archive-cards run must be idempotent:\n{out_mv2}")
+
+        # Filename collision protection: never overwrite existing archived file
+        orig_t1_bytes = (arch_dir / "T1_旧任务1.md").read_bytes()
+        write(cards_dir / "T1_旧任务1.md", "# T1 冲突新版\n> 依赖：无\n\n## 进度回写\n- 状态：✅已收口\n- 主控收口：2026-09-01\n")
+        rc_col, _, err_col = run_archiver(line, "--archive-cards", "--keep-closed", "0")
+        check(
+            rc_col == 0
+            and "跳过以避免覆盖" in err_col
+            and (arch_dir / "T1_旧任务1.md").read_bytes() == orig_t1_bytes
+            and (cards_dir / "T1_旧任务1.md").is_file(),
+            f"collision must warn and never overwrite archived file:\nstderr={err_col}",
+        )
+
+    # 2. archive_status.py --split-decisions (from AGENTS.md §3.5 AND from 决策登记表_全文.md)
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        write(line / "文档" / "关键数字.md", "# 关键数字\n")
+        write(line / "文档" / "对外名称对照.md", "# 对外名称对照\n")
+        dec_rows = []
+        for i in range(1, 13):
+            if i == 1:
+                dec_rows.append(f"| D-{i:02d} | SUPERSEDED | 旧方案{i} | 旧值{i} | 2026-09-01 | -- | D-02 |")
+            elif i == 2:
+                dec_rows.append(f"| D-{i:02d} | ACTIVE | 新方案{i} | 新值{i} | 2026-09-02 | D-01 | -- |")
+            else:
+                dec_rows.append(f"| D-{i:02d} | ACTIVE | 方案{i} | 口径{i} | 2026-09-{min(i, 15):02d} | -- | -- |")
+        ag_text = (
+            "# AGENTS\n\n> **Scope: line**\n\n> ⚡ **TL;DR**\n> - **当前阶段**：分卷（2026-09-15）\n> - **下一步**：推进\n> - **阻塞**：无\n\n"
+            "## 3. 现在在哪\n- 2026-09-15：完成\n\n"
+            "## 3.5 决策登记表\n"
+            "| ID | 状态 | 决策 | 取值/口径 | 日期 | 取代了谁 | 被谁取代 |\n"
+            "|---|---|---|---|---|---|---|\n"
+            + "\n".join(dec_rows)
+            + "\n\n## 4. 任务看板\n- [x] T1 初稿\n"
+        )
+        write(line / "AGENTS.md", ag_text)
+        ag_before_bytes = (line / "AGENTS.md").read_bytes()
+
+        # Invalid --decisions-per-volume < 1 -> rc==2
+        rc_bad_dpv, _, _ = run_archiver(line, "--split-decisions", "--decisions-per-volume", "0")
+        check(rc_bad_dpv == 2, f"--decisions-per-volume 0 must exit 2, got {rc_bad_dpv}")
+
+        # Dry-run from AGENTS.md §3.5
+        rc_sd_dry, out_sd_dry, _ = run_archiver(line, "--split-decisions", "--decisions-per-volume", "5", "--dry-run")
+        check(rc_sd_dry == 0 and "[DRY-RUN]" in out_sd_dry and "3 卷" in out_sd_dry, f"split-decisions dry-run mismatch:\n{out_sd_dry}")
+        check((line / "AGENTS.md").read_bytes() == ag_before_bytes, "dry-run must not modify AGENTS.md")
+
+        # Real split from AGENTS.md §3.5
+        rc_sd, out_sd, _ = run_archiver(line, "--split-decisions", "--decisions-per-volume", "5")
+        check(rc_sd == 0 and "已拆分 12 条决策" in out_sd and "3 卷" in out_sd, f"split-decisions failed:\n{out_sd}")
+        dec_dir = line / "文档" / "决策记录"
+        for v in ("01", "02", "03"):
+            check((dec_dir / f"决策登记表_第{v}卷.md").is_file(), f"volume {v} must exist")
+        act_idx = (dec_dir / "决策登记表_活跃索引.md").read_text(encoding="utf-8")
+        check(
+            "## 分卷目录" in act_idx
+            and "## 当前有效决策（ACTIVE）" in act_idx
+            and "| D-02 |" in act_idx
+            and "| D-12 |" in act_idx
+            and "| D-01 |" not in act_idx.split("## 当前有效决策（ACTIVE）", 1)[1],
+            f"活跃索引 must list only ACTIVE rows in ACTIVE table:\n{act_idx}",
+        )
+        ag_after_bytes = (line / "AGENTS.md").read_bytes()
+        check(len(ag_after_bytes) < len(ag_before_bytes), "AGENTS.md must shrink after --split-decisions")
+        rc_chk, out_chk = run(line)
+        check(rc_chk == 0 and "[A001] ✅" in out_chk and "[A013] ✅" in out_chk, f"post-split AGENTS must pass A001 & A013:\n{out_chk}")
+
+        # Idempotent 2nd run on AGENTS.md
+        rc_sd2, out_sd2, _ = run_archiver(line, "--split-decisions", "--decisions-per-volume", "5")
+        check(rc_sd2 == 0 and "跳过" in out_sd2 and (line / "AGENTS.md").read_bytes() == ag_after_bytes, f"2nd split-decisions must be idempotent:\n{out_sd2}")
+
+        # Source 2: split from 决策登记表_全文.md (preserves full file & does not touch AGENTS.md)
+        full_fp = dec_dir / "决策登记表_全文.md"
+        full_txt = (
+            "# 决策登记表全文\n\n"
+            "| ID | 状态 | 决策 | 取值/口径 | 日期 |\n"
+            "|---|---|---|---|---|\n"
+            + "\n".join(f"| D-{i:02d} | ACTIVE | 全文决策{i} | 值{i} | 2026-09-10 |" for i in range(1, 8))
+            + "\n"
+        )
+        write(full_fp, full_txt)
+        full_bytes = full_fp.read_bytes()
+        rc_full, out_full, _ = run_archiver(line, "--split-decisions", "--decisions-per-volume", "3")
+        check(
+            rc_full == 0
+            and "决策登记表_全文.md" in out_full
+            and "3 卷" in out_full
+            and full_fp.read_bytes() == full_bytes
+            and (line / "AGENTS.md").read_bytes() == ag_after_bytes,
+            f"split from 决策登记表_全文.md failed or touched AGENTS.md:\n{out_full}",
+        )
+
+    # 3. sync_board.py --recent-closed + A007 + check_handoff --include-archived + a002_ignore_globs
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        write(line / "文档" / "关键数字.md", "# 关键数字\n")
+        write(line / "文档" / "对外名称对照.md", "# 对外名称对照\n")
+        write(
+            line / "STATUS.md",
+            f"# STATUS\n\n## Handoff（{TODAY}，冷热同步）\n"
+            "- **谁做的**：主控\n- **改了什么**：归档旧卡并同步看板。\n- **怎么验证的**：脚本全绿。\n- **没做什么**：无。\n- **不确定处**：无。\n",
+        )
+        write(
+            line / "AGENTS.md",
+            "# AGENTS\n\n> **Scope: line**\n\n> ⚡ **TL;DR**\n> - **当前阶段**：冷热分层（2026-09-15）\n> - **下一步**：推进 T20\n> - **阻塞**：无\n\n"
+            "## 3. 现在在哪\n- 2026-09-15：归档完成\n\n## 3.5 决策登记表\n| ID | 决策 |\n|---|---|\n\n"
+            "## 4. 任务看板\n<!-- board:start -->\n<!-- board:end -->\n",
+        )
+        write(
+            line / "文档" / "任务卡_README.md",
+            "# 任务卡目录索引\n\n> 卡面规矩见 `文档/协作规矩.md`。\n\n## 任务卡清单\n\n"
+            "<!-- cards:start -->\n| 编号 | 任务名 | 状态 | 依赖 | 文件 |\n|---|---|---|---|---|\n<!-- cards:end -->\n",
+        )
+        cards_dir = line / "文档" / "任务卡"
+        arch_dir = cards_dir / "_归档"
+        # 5 hot closed cards + 2 active cards
+        for i in range(5, 10):
+            write(cards_dir / f"T{i}_已收口{i}.md", f"# T{i} 已收口{i}\n> 依赖：无\n> 产物类型：格式整理\n\n## 进度回写\n- 状态：✅已收口\n")
+        for i in (20, 21):
+            write(cards_dir / f"T{i}_活跃{i}.md", f"# T{i} 活跃{i}\n> 依赖：无\n> 产物类型：格式整理\n\n## 进度回写\n- 状态：⬜可派\n\n## 📋 执行方提示词\n做\n")
+        # 4 archived closed cards (T1 has an intentional A017 same-family violation to test default skip vs --include-archived!)
+        write(
+            arch_dir / "T1_历史头条.md",
+            "# T1 历史头条\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n- 执行方：家族：【Google】\n- 复核方：家族：【Google】\n",
+        )
+        for i in range(2, 5):
+            write(arch_dir / f"T{i}_历史{i}.md", f"# T{i} 历史{i}\n> 依赖：无\n> 产物类型：格式整理\n\n## 进度回写\n- 状态：✅已收口\n")
+        # Historical review report for archived card T2 lacking trailing PASS/NEEDS_FIX (in 文档/)
+        write(line / "文档" / "T2_复核_旧模型_2026-08-01.md", "# T2 旧复核\n结论：通过，无单独末行。\n")
+
+        # Configure board_recent_closed=2 and a002_ignore_globs
+        (line / "handoff_config.json").write_text(
+            _json.dumps({"board_recent_closed": 2, "a002_ignore_globs": ["scripts/legacy/**/*.py"]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        # Scripts for a002_ignore_globs test
+        write(line / "scripts" / "main.py", "ZONES = ['A', 'B']\n")
+        write(line / "scripts" / "active.py", "ZONES = ['A', 'B']\n")
+        write(line / "scripts" / "legacy" / "top.py", "ZONES = ['A', 'X']\n")
+        write(line / "scripts" / "legacy" / "sub" / "old.py", "ZONES = ['A', 'Y']\n")
+
+        # Invalid --recent-closed < 0 -> rc==2
+        r_neg_rc = run_sb(line, "--recent-closed", "-1")
+        check(r_neg_rc.returncode == 2, f"--recent-closed -1 must exit 2, got {r_neg_rc.returncode}")
+
+        # CLI precedence over config: --recent-closed 1 keeps 1 hot closed, folds 4 hot overflow + 4 archived = 8
+        r_cli1 = run_sb(line, "--recent-closed", "1")
+        check(r_cli1.returncode == 0, f"sync_board --recent-closed 1 failed:\n{r_cli1.stdout}\n{r_cli1.stderr}")
+        ag1 = (line / "AGENTS.md").read_text(encoding="utf-8")
+        check("共 8 张" in ag1 and "T9 已收口9" in ag1 and "T8 已收口8" not in ag1 and "T20 活跃20" in ag1, f"CLI --recent-closed 1 folding mismatch:\n{ag1}")
+
+        # Sync with config board_recent_closed=2: folds 3 hot overflow + 4 archived = 7
+        r_cfg = run_sb(line)
+        check(r_cfg.returncode == 0, f"sync_board with cfg.board_recent_closed=2 failed:\n{r_cfg.stdout}\n{r_cfg.stderr}")
+        ag2 = (line / "AGENTS.md").read_text(encoding="utf-8")
+        idx2 = (line / "文档" / "任务卡_README.md").read_text(encoding="utf-8")
+        check("共 7 张" in ag2 and "T8 已收口8" in ag2 and "T9 已收口9" in ag2 and "T7 已收口7" not in ag2, f"config board_recent_closed=2 mismatch:\n{ag2}")
+        check("| 归档汇总 |" in idx2 and "共 7 张" in idx2, f"index summary row missing:\n{idx2}")
+
+        # Re-run sync_board and --check: 0 noisy notices about 归档汇总, rc==0
+        r_re = run_sb(line)
+        check(r_re.returncode == 0 and "归档汇总" not in r_re.stdout and "归档汇总" not in r_re.stderr, f"归档汇总 must not emit noisy notices:\n{r_re.stdout}\n{r_re.stderr}")
+        r_chk_sb = run_sb(line, "--check")
+        check(r_chk_sb.returncode == 0, f"sync_board --check must pass:\n{r_chk_sb.stdout}\n{r_chk_sb.stderr}")
+
+        # Default check_handoff: skips archived T1 A017, skips archived T2 old review A012, A002 ignores legacy globs, A007 passes -> 0 failures, 0 warnings!
+        rc_def, out_def = run(line)
+        check(
+            rc_def == 0
+            and "[A002] ✅" in out_def
+            and "[A007] ✅" in out_def
+            and "[A012] ✅" in out_def
+            and "[A017] ✅" in out_def
+            and "❌" not in out_def
+            and "⚠️" not in out_def,
+            f"default check_handoff with cold/hot tiering & a002_ignore_globs must be 100% green:\n{out_def}",
+        )
+
+        # check_handoff --include-archived: surfaces BOTH archived T1 A017 hard-fail AND archived T2 old review A012 warning!
+        rc_inc, out_inc = run(line, "--include-archived")
+        check(
+            rc_inc == 1
+            and "[A017] ❌" in out_inc
+            and "T1" in out_inc
+            and "[A012] ⚠️" in out_inc
+            and "T2_复核_旧模型_2026-08-01.md" in out_inc,
+            f"--include-archived must audit archived T1 A017 and archived T2 review A012:\n{out_inc}",
+        )
+
+        # Unignored script drift MUST still be caught by A002
+        write(line / "scripts" / "active.py", "ZONES = ['A', 'D']\n")
+        rc_dr, out_dr = run(line)
+        check(
+            rc_dr == 0 and "[A002] ⚠️" in out_dr and "ZONES" in out_dr and "legacy" not in out_dr,
+            f"A002 must still catch drift in unignored scripts/active.py:\n{out_dr}",
+        )
+
+
+def test_060_template_rules_docs_and_hygiene() -> None:
+    """0.6.0 (d): Card template ordering, rules/SKILL byte limits & clauses, zero ~/.mirasim & private paths in assets/*.py, and upgrade.py guards."""
+    # 1. assets/任务卡_模板.md: ## 主控在立项前看过什么 AFTER all ## 🔒 and BEFORE ## 📋 执行方派发提示词
+    tpl_txt = (ASSETS_DIR / "任务卡_模板.md").read_text(encoding="utf-8")
+    pos_looked = tpl_txt.find("## 主控在立项前看过什么")
+    pos_exec_prompt = tpl_txt.find("## 📋 执行方派发提示词")
+    lock_positions = [m.start() for m in re.finditer(r"(?m)^## 🔒", tpl_txt)]
+    check(pos_looked > 0 and pos_exec_prompt > 0 and len(lock_positions) >= 2, "template headings missing")
+    check(
+        all(pos_looked > lp for lp in lock_positions) and pos_looked < pos_exec_prompt,
+        f"## 主控在立项前看过什么 ({pos_looked}) must appear after all ## 🔒 ({lock_positions}) and before ## 📋 执行方派发提示词 ({pos_exec_prompt})",
+    )
+
+    # 2. assets/协作规矩.md <= 16,000 B, v0.6.0, --verify-rules PASS, zero references/, v0.6.0 clauses
+    rules_bytes = (ASSETS_DIR / "协作规矩.md").read_bytes()
+    check(len(rules_bytes) <= 16_000, f"assets/协作规矩.md exceeded 16000B: {len(rules_bytes)}B")
+    rules_txt = rules_bytes.decode("utf-8")
+    check("references/" not in rules_txt, "assets/协作规矩.md must have zero references/ links")
+    for kw in ("复核方（一审）", "*_r1_frozen.json", "严禁截断或覆写历史交接段", "R3+", "custom_families", "--archive-cards", "--split-decisions", "--recent-closed"):
+        check(kw in rules_txt, f"assets/协作规矩.md missing v0.6.0 clause: {kw!r}")
+    res_vr = subprocess.run(
+        [sys.executable, "-B", str(HANDOFF_LIB), "--verify-rules", str(ASSETS_DIR / "协作规矩.md"), "--rules-version", "0.6.0"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+    )
+    check(res_vr.returncode == 0 and "PASS" in res_vr.stdout and "v0.6.0" in res_vr.stdout, f"handoff_lib --verify-rules failed:\n{res_vr.stdout}\n{res_vr.stderr}")
+
+    # 3. SKILL.md <= 15,000 B and documents v0.6.0 universal config & tiering commands
+    skill_bytes = (REPO / "SKILL.md").read_bytes()
+    check(len(skill_bytes) <= 15_000, f"SKILL.md exceeded 15000B: {len(skill_bytes)}B")
+    skill_txt = skill_bytes.decode("utf-8")
+    for kw in ("custom_families", "archived_cards_dir", "board_recent_closed", "a002_ignore_globs", "--archive-cards", "--split-decisions", "--recent-closed"):
+        check(kw in skill_txt, f"SKILL.md missing v0.6.0 keyword: {kw!r}")
+
+    # 4. All assets/*.py have ZERO ~/.mirasim / .mirasim refs, ZERO private paths, UTF-8 no-BOM, 0 CRLF
+    private_res = (
+        re.compile(r"[A-Za-z]:[/\\](?:Users|OneDrive)[/\\]", re.I),
+        re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/"),
+        re.compile(r"~/.mirasim|\.mirasim", re.I),
+    )
+    for py_fp in sorted(ASSETS_DIR.glob("*.py")):
+        raw = py_fp.read_bytes()
+        check(not raw.startswith(b"\xef\xbb\xbf"), f"{py_fp.name} has UTF-8 BOM")
+        check(b"\r\n" not in raw, f"{py_fp.name} contains CRLF")
+        txt = raw.decode("utf-8")
+        for pat in private_res:
+            m = pat.search(txt)
+            if m is not None:
+                check(False, f"assets/{py_fp.name} matched forbidden path/host pattern {pat.pattern!r}: {m.group(0)!r}")
+
+    # 5. upgrade.py protects archived_cards_dir & suggests --split-decisions when AGENTS.md §3.5 overflows
+    import upgrade as upg_mod  # noqa: E402
+
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        cfg = hl_mod.load_handoff_config(line)
+        blocked = False
+        try:
+            upg_mod._assert_never_protected(line / cfg.archived_cards_dir / "T1.md", line, cfg)
+        except RuntimeError:
+            blocked = True
+        check(blocked, "upgrade.py _assert_never_protected must block writes inside archived_cards_dir")
+
+        base_ag = (line / "AGENTS.md").read_text(encoding="utf-8")
+        big_tbl = "".join(f"| D-{i:03d} | {'长决策内容' * 40} |\n" for i in range(1, 140))
+        write(line / "AGENTS.md", base_ag.replace("| ID | 决策 |\n|---|---|\n", "| ID | 决策 |\n|---|---|\n" + big_tbl))
+        r_hint = subprocess.run(
+            [sys.executable, "-B", str(ASSETS_DIR / "upgrade.py"), str(line), "--skill-dir", str(ASSETS_DIR), "--today", TODAY],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+        check(r_hint.returncode == 0 and "--split-decisions" in r_hint.stdout, f"upgrade.py §3.5 overflow hint must suggest --split-decisions:\n{r_hint.stdout}")
+
+
+def test_060_r2_adversarial_fixes() -> None:
+    """0.6.0 R2 adversarial fixes: custom boundaries/longest-match, forbidden/strip chars, built-in key/alias conflicts, check_handoff --recent-closed, multi-line reviewer per-row completeness, and archived_cards_dir ancestor/docs_dir guard."""
+    import io as _io
+    import json as _json
+    from contextlib import redirect_stderr as _redirect_stderr
+    from datetime import date as _date
+
+    # 1. Custom family boundaries & longest-match anti-preemption
+    custom_boundary = {"AcmeLab": ["acme-pro"]}
+    check(hl_mod.normalize_family_name("acme-pro2", custom_boundary) == "UNKNOWN", "acme-pro must not match acme-pro2")
+    check(hl_mod.normalize_family_name("acme-pro_x", custom_boundary) == "UNKNOWN", "acme-pro must not match acme-pro_x")
+    check(hl_mod.normalize_family_name("acme-pro-v2", custom_boundary) == "AcmeLab", "acme-pro must match hyphenated acme-pro-v2")
+    check(hl_mod.normalize_family_name("ACME2", {"ACME": ["acme-base"]}) == "UNKNOWN", "ACME must not match ACME2")
+    check(hl_mod.normalize_family_name("ACME_x", {"ACME": ["acme-base"]}) == "UNKNOWN", "ACME must not match ACME_x")
+
+    custom_preempt = {
+        "ACME": ["acme-pro"],
+        "ACME2": ["acme2-lite"],
+        "ACME-Pro": ["acme-pro-ultra"],
+        "星辰": ["xingchen-base"],
+        "星辰大模型": ["xingchen-llm"],
+    }
+    check(hl_mod.normalize_family_name("ACME2", custom_preempt) == "ACME2", "ACME must not preempt ACME2")
+    check(hl_mod.normalize_family_name("ACME2-chat", custom_preempt) == "ACME2", "ACME must not preempt ACME2-chat")
+    check(hl_mod.normalize_family_name("ACME-Pro", custom_preempt) == "ACME-Pro", "exact canonical ACME-Pro must win over alias acme-pro")
+    check(hl_mod.normalize_family_name("ACME-Pro-v3", custom_preempt) == "ACME-Pro", "longest token ACME-Pro must win over ACME")
+    check(hl_mod.normalize_family_name("星辰大模型", custom_preempt) == "星辰大模型", "星辰 must not preempt 星辰大模型")
+    check(hl_mod.normalize_family_name("星辰大模型-v2", custom_preempt) == "星辰大模型", "longest CJK token 星辰大模型 must win over 星辰")
+    check(hl_mod.normalize_family_name("星辰-mini", custom_preempt) == "星辰", "星辰 must still match 星辰-mini")
+
+    # 2. Rejected forbidden / leading-trailing stripped chars in keys & aliases with explicit warnings
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        bad_aliases = ["a|b", "acme(ai)", "c++.pro", ".acme", "acme.", "(a+)+$", ".*"]
+        (line / "handoff_config.json").write_text(
+            _json.dumps(
+                {
+                    "custom_families": {
+                        "ValidLab": ["good.alias", *bad_aliases],
+                        "AllBadLab": bad_aliases,
+                        ".DotKey": ["ok-alias"],
+                        "Key(Bad)": ["ok-alias"],
+                        "Key.": ["ok-alias"],
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cfg_bad = hl_mod.load_handoff_config(line)
+        check(cfg_bad.custom_families == {"ValidLab": ["good.alias"]}, f"only good.alias should survive, got {cfg_bad.custom_families}")
+        w_txt = "\n".join(cfg_bad.warnings)
+        for ba in bad_aliases:
+            check(repr(ba) in w_txt, f"rejected alias {ba!r} must emit explicit warning:\n{w_txt}")
+        check("AllBadLab" in w_txt and "0 条" in w_txt, f"0-valid-alias family must emit skipped warning:\n{w_txt}")
+        for bk in (".DotKey", "Key(Bad)", "Key."):
+            check(repr(bk) in w_txt, f"rejected key {bk!r} must emit explicit warning:\n{w_txt}")
+
+        # 3. Built-in alias key normalization & compound/conflict rejection
+        (line / "handoff_config.json").write_text(
+            _json.dumps(
+                {
+                    "custom_families": {
+                        "Gemini": ["my-gem-alias"],
+                        "Claude": ["my-cld-alias"],
+                        "GPT": ["my-gpt-alias"],
+                        "智谱": ["my-zhipu-alias"],
+                        "Qwen": ["my-qwen-alias"],
+                        "Meta-Internal": ["meta-priv"],
+                        "Qwen-Fine": ["qwen-priv"],
+                        "GPT-4o": ["gpt-priv"],
+                        "AcmeLab": ["gemini-fork"],
+                        "MiniMax": ["minimax-m4-private"],
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cfg_bi = hl_mod.load_handoff_config(line)
+        check(
+            cfg_bi.custom_families
+            == {
+                "Google": ["my-gem-alias"],
+                "Anthropic": ["my-cld-alias"],
+                "OpenAI": ["my-gpt-alias"],
+                "GLM": ["my-zhipu-alias"],
+                "Alibaba": ["my-qwen-alias"],
+                "MiniMax": ["minimax-m4-private"],
+            },
+            f"built-in normalization & conflict filtering mismatch: {cfg_bi.custom_families}",
+        )
+        w_bi = "\n".join(cfg_bi.warnings)
+        for norm_key in ("'Gemini'", "'Claude'", "'GPT'", "'智谱'", "'Qwen'"):
+            check(norm_key in w_bi and "已规范化为内置家族" in w_bi, f"built-in alias key {norm_key} must emit normalization warning:\n{w_bi}")
+        for rej_key in ("'Meta-Internal'", "'Qwen-Fine'", "'GPT-4o'"):
+            check(rej_key in w_bi and "内置规则抢占" in w_bi, f"compound key {rej_key} must be rejected with warning:\n{w_bi}")
+        check("'gemini-fork'" in w_bi and "冲突" in w_bi and "AcmeLab" in w_bi, f"conflicting alias gemini-fork must emit warning:\n{w_bi}")
+        check("minimax-m4-private" not in w_bi, f"same-family built-in alias extension must emit 0 warnings:\n{w_bi}")
+
+        # Direct API check: built-in alias key normalizes so direct callers cannot bypass A017
+        check(hl_mod.normalize_family_name("my-gem-alias", {"Gemini": ["my-gem-alias"]}) == "Google", "direct API must normalize Gemini key -> Google")
+        check(hl_mod.normalize_family_name("priv-model-1", {"Meta-Internal": ["priv-model-1"]}) == "UNKNOWN", "direct API must reject compound key Meta-Internal")
+        check(hl_mod.normalize_family_name("gemini-fork", {"AcmeLab": ["gemini-fork"]}) == "Google", "conflicting alias must never map to AcmeLab")
+
+        # End-to-end A017 hard-fail when custom_families uses key "Gemini" to try bypassing Google vs Gemini
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+        write(
+            c1,
+            "# T1 别名键防绕过\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：家族：【my-gem-alias】\n"
+            "- 复核方：家族：【Google】\n",
+        )
+        rc_bi, out_bi = run(line)
+        check(rc_bi == 1 and "[A017] ❌" in out_bi and "同家族" in out_bi and "Google" in out_bi, f"Gemini key alias vs Google must hard-fail A017:\n{out_bi}")
+
+        # Pure valid MiniMax extension emits 0 config warnings
+        (line / "handoff_config.json").write_text(
+            _json.dumps({"custom_families": {"MiniMax": ["minimax-m4-private"]}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        cfg_mm = hl_mod.load_handoff_config(line)
+        check(cfg_mm.custom_families == {"MiniMax": ["minimax-m4-private"]} and not cfg_mm.warnings, f"MiniMax extension must have 0 warnings, got {cfg_mm.warnings}")
+
+    # 4. check_handoff.py --recent-closed aligned with sync_board.py --recent-closed & rc=2 on negative
+    sb_script = ASSETS_DIR / "sync_board.py"
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        write(line / "文档" / "关键数字.md", "# 关键数字\n")
+        write(line / "文档" / "对外名称对照.md", "# 对外名称对照\n")
+        write(
+            line / "STATUS.md",
+            f"# STATUS\n\n## Handoff（{TODAY}，对齐测试）\n"
+            "- **谁做的**：主控\n- **改了什么**：测试 --recent-closed。\n- **怎么验证的**：脚本通过。\n- **没做什么**：无。\n- **不确定处**：无。\n",
+        )
+        write(
+            line / "AGENTS.md",
+            "# AGENTS\n\n> **Scope: line**\n\n> ⚡ **TL;DR**\n> - **当前阶段**：对齐（2026-09-15）\n> - **下一步**：推进\n> - **阻塞**：无\n\n"
+            "## 3. 现在在哪\n- 2026-09-15：对齐\n\n## 3.5 决策登记表\n| ID | 决策 |\n|---|---|\n\n"
+            "## 4. 任务看板\n<!-- board:start -->\n<!-- board:end -->\n",
+        )
+        write(
+            line / "文档" / "任务卡_README.md",
+            "# 任务卡目录索引\n\n> 卡面规矩见 `文档/协作规矩.md`。\n\n## 任务卡清单\n\n"
+            "<!-- cards:start -->\n| 编号 | 任务名 | 状态 | 依赖 | 文件 |\n|---|---|---|---|---|\n<!-- cards:end -->\n",
+        )
+        cards_dir = line / "文档" / "任务卡"
+        for i in range(1, 5):
+            write(cards_dir / f"T{i}_旧卡{i}.md", f"# T{i} 旧卡{i}\n> 依赖：无\n> 产物类型：格式整理\n\n## 进度回写\n- 状态：✅已收口\n")
+        write(cards_dir / "T10_活跃.md", "# T10 活跃\n> 依赖：无\n> 产物类型：格式整理\n\n## 进度回写\n- 状态：⬜可派\n\n## 📋 执行方提示词\n做\n")
+
+        # Sync board with --recent-closed 1 (no config board_recent_closed set -> default 0)
+        r_sb = subprocess.run(
+            [sys.executable, "-B", str(sb_script), str(line), "--recent-closed", "1"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_clean_env(),
+        )
+        check(r_sb.returncode == 0, f"sync_board --recent-closed 1 failed:\n{r_sb.stdout}\n{r_sb.stderr}")
+
+        # Without --recent-closed flag -> A007 WARN (expects 0 = unfold all)
+        rc_noflag, out_noflag = run(line)
+        check(rc_noflag == 0 and "[A007] ⚠️" in out_noflag, f"check_handoff without --recent-closed must warn A007:\n{out_noflag}")
+
+        # With --recent-closed 1 -> A007 PASS and banner prints | recent_closed=1
+        rc_flag, out_flag = run(line, "--recent-closed", "1")
+        check(
+            rc_flag == 0
+            and "[A007] ✅" in out_flag
+            and " | recent_closed=1" in out_flag
+            and "❌" not in out_flag
+            and "⚠️" not in out_flag,
+            f"check_handoff --recent-closed 1 must pass A007 and show banner:\n{out_flag}",
+        )
+
+        # Negative --recent-closed -1 -> rc == 2
+        rc_neg, _ = run(line, "--recent-closed", "-1")
+        check(rc_neg == 2, f"check_handoff --recent-closed -1 must exit 2, got {rc_neg}")
+
+    # 5. Multi-line reviewer per-row completeness validation
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        write(line / "文档" / "协作规矩.md", (ASSETS_DIR / "协作规矩.md").read_text(encoding="utf-8"))
+        c1 = line / "文档" / "任务卡" / "T1_初稿.md"
+
+        # 5a. Cross-family: R1 filled + R2 partial (filled tool/model, empty 家族【】) -> HARD FAIL rc==1
+        write(
+            c1,
+            "# T1 多行半填跨家族\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n"
+            "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】\n"
+            "- 复核方（二审）：工具【CLI】/ 模型【DeepSeek-V4】/ 家族【】\n",
+        )
+        rc_p1, out_p1 = run(line)
+        check(
+            rc_p1 == 1 and "[A017] ❌" in out_p1 and "复核方（二审）" in out_p1 and "无法核验跨家族复核" in out_p1,
+            f"partial R2 on cross-family must hard-fail A017:\n{out_p1}",
+        )
+
+        # 5b. Independent (分析建模): R1 filled + R2 partial -> WARN rc==0
+        write(
+            c1,
+            "# T1 多行半填独立\n> 依赖：无\n> 产物类型：分析建模　成品给谁看：内部\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n"
+            "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】\n"
+            "- 复核方（二审）：工具【CLI】/ 模型【DeepSeek-V4】/ 家族【】\n",
+        )
+        rc_p2, out_p2 = run(line)
+        check(
+            rc_p2 == 0 and "[A017] ⚠️" in out_p2 and "复核方（二审）" in out_p2,
+            f"partial R2 on independent card must warn A017 (rc==0):\n{out_p2}",
+        )
+
+        # 5c. Cross-family: R1 filled + R2 pure placeholder 待触发 -> PASS
+        write(
+            c1,
+            "# T1 多行占位\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n"
+            "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】\n"
+            "- 复核方（二审）：待触发\n",
+        )
+        rc_p3, out_p3 = run(line)
+        check(rc_p3 == 0 and "[A017] ✅" in out_p3, f"pure placeholder R2 must pass A017:\n{out_p3}")
+
+        # 5d. Cross-family: R1 filled + R2 all-blank template without conclusion -> PASS
+        write(
+            c1,
+            "# T1 多行全空无结论\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n"
+            "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】\n"
+            "- 复核方（二审）：工具【】/ 模型【】/ 家族【】\n",
+        )
+        rc_p4, out_p4 = run(line)
+        check(rc_p4 == 0 and "[A017] ✅" in out_p4, f"all-blank R2 without conclusion must pass A017:\n{out_p4}")
+
+        # 5e. Cross-family: R1 filled + R2 blank-family with PASS -> HARD FAIL rc==1
+        write(
+            c1,
+            "# T1 多行空家族带PASS\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n"
+            "- 复核方（一审）：工具【CLI】/ 模型【GLM-5.3】/ 家族【智谱】\n"
+            "- 复核方（二审）：工具【】/ 模型【】/ 家族【】；结论：PASS\n",
+        )
+        rc_p5, out_p5 = run(line)
+        check(
+            rc_p5 == 1 and "[A017] ❌" in out_p5 and "复核方（二审）" in out_p5,
+            f"blank-family R2 with PASS must hard-fail A017:\n{out_p5}",
+        )
+
+        # 5f. Backward compatibility: historical single-row empty-family card stays WARN rc==0
+        write(
+            c1,
+            "# T1 历史单行空家族\n> 依赖：无\n> 产物类型：头条数字　成品给谁看：对外\n\n"
+            "## 进度回写\n- 状态：✅已收口\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini】/ 家族【Google】\n"
+            "- 复核方：工具【CLI】/ 模型【GLM-5.3】/ 家族【】\n",
+        )
+        rc_p6, out_p6 = run(line)
+        check(
+            rc_p6 == 0 and "[A017] ⚠️" in out_p6 and "复核方家族为空" in out_p6,
+            f"historical single-row empty-family card must stay WARN rc==0:\n{out_p6}",
+        )
+
+    # 6. archived_cards_dir ancestor & docs_dir guard (config + archive_status runtime guard)
+    with tempfile.TemporaryDirectory() as temp:
+        line = build(Path(temp))
+        # 6a. Ancestor "文档" for cards_dir="文档/任务卡" -> rejected + fallback
+        (line / "handoff_config.json").write_text(
+            _json.dumps({"archived_cards_dir": "文档"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        cfg_anc = hl_mod.load_handoff_config(line)
+        check(cfg_anc.archived_cards_dir == "文档/任务卡/_归档", f"ancestor archived_cards_dir must fallback, got {cfg_anc.archived_cards_dir!r}")
+        check(any("上级目录" in w for w in cfg_anc.warnings), f"ancestor warning missing: {cfg_anc.warnings}")
+
+        # 6b. archived_cards_dir == docs_dir (disjoint cards_dir) -> rejected + fallback
+        (line / "handoff_config.json").write_text(
+            _json.dumps({"docs_dir": "docs", "cards_dir": "cards", "archived_cards_dir": "docs"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        cfg_dd = hl_mod.load_handoff_config(line)
+        check(cfg_dd.archived_cards_dir == "cards/_归档", f"docs_dir archived_cards_dir must fallback, got {cfg_dd.archived_cards_dir!r}")
+        check(any("docs_dir" in w for w in cfg_dd.warnings), f"docs_dir warning missing: {cfg_dd.warnings}")
+
+        # 6c. Runtime guard in archive_status.archive_closed_cards refuses ancestor & same-dir even if HandoffConfig constructed directly
+        cards_dir = line / "文档" / "任务卡"
+        c_old = cards_dir / "T1_旧卡.md"
+        write(c_old, "# T1 旧卡\n> 依赖：无\n\n## 进度回写\n- 状态：✅已收口\n- 主控收口：2026-09-01\n")
+        for bad_arch in ("文档", "文档/任务卡"):
+            bad_cfg = hl_mod.HandoffConfig(cards_dir="文档/任务卡", archived_cards_dir=bad_arch)
+            err_buf = _io.StringIO()
+            with _redirect_stderr(err_buf):
+                archiver_mod.archive_closed_cards(line, bad_cfg, keep_closed=0, today=_date(2026, 9, 15), dry_run=False)
+            check(
+                c_old.is_file() and "拒绝执行任务卡归档" in err_buf.getvalue(),
+                f"archive_closed_cards runtime guard must refuse archived_cards_dir={bad_arch!r}, stderr={err_buf.getvalue()!r}",
             )
 
 

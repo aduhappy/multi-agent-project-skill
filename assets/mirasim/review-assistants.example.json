@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "default_port": 4970,
   "default_room": "general",
   "default_order": {
@@ -26,12 +26,19 @@
     "report",
     "writing"
   ],
+  "custom_families": {
+    "LocalLab": [
+      "locallab",
+      "local-llm"
+    ]
+  },
   "assistants": {
     "reviewer-code": {
       "id": "reviewer-code",
       "uid": "ai-reviewer-code",
       "name": "CodeReviewer",
       "family": "Cognition",
+      "source": "primary-gateway",
       "aliases": [
         "reviewer-code",
         "ai-reviewer-code",
@@ -39,19 +46,32 @@
         "cognition"
       ],
       "prompt_fallback": {
+        "source": "primary-gateway",
         "agent": "pi",
         "model": "pi-native:devin/swe-2.1",
         "effort": "max",
         "route": null,
         "assistant": null,
         "use_assistant": false
-      }
+      },
+      "fallbacks": [
+        {
+          "source": "backup-gateway",
+          "agent": "pi",
+          "model": "backup/swe-2.1",
+          "effort": "high",
+          "route": null,
+          "assistant": null,
+          "use_assistant": false
+        }
+      ]
     },
     "reviewer-prose": {
       "id": "reviewer-prose",
       "uid": "ai-reviewer-prose",
       "name": "ProseReviewer",
       "family": "DeepSeek",
+      "source": "primary-gateway",
       "aliases": [
         "reviewer-prose",
         "ai-reviewer-prose",
@@ -59,19 +79,41 @@
         "deepseek"
       ],
       "prompt_fallback": {
+        "source": "primary-gateway",
         "agent": "pi",
         "model": "deepseek-flash",
         "effort": "high",
         "route": null,
         "assistant": null,
         "use_assistant": false
-      }
+      },
+      "fallbacks": [
+        {
+          "source": "direct-api",
+          "agent": "pi",
+          "model": "direct/deepseek-flash",
+          "effort": "high",
+          "route": null,
+          "assistant": null,
+          "use_assistant": false
+        },
+        {
+          "source": "backup-gateway",
+          "agent": "pi",
+          "model": "backup/deepseek-flash",
+          "effort": "high",
+          "route": null,
+          "assistant": null,
+          "use_assistant": false
+        }
+      ]
     },
     "reviewer-alt": {
       "id": "reviewer-alt",
       "uid": "ai-reviewer-alt",
       "name": "AltReviewer",
       "family": "OpenAI",
+      "source": "primary-gateway",
       "aliases": [
         "reviewer-alt",
         "ai-reviewer-alt",
@@ -80,13 +122,15 @@
         "codex"
       ],
       "prompt_fallback": {
+        "source": "primary-gateway",
         "agent": "codex",
         "model": "gpt-6.2-sol",
         "effort": "xhigh",
         "route": null,
         "assistant": null,
         "use_assistant": false
-      }
+      },
+      "fallbacks": []
     }
   }
 }

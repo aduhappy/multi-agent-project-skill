@@ -7,6 +7,8 @@
     python scripts/check_handoff.py PATH --days 30                   # 指定根、放宽新鲜度窗口
     python scripts/check_handoff.py PATH --scope index               # 多线课题的根索引
     python scripts/check_handoff.py PATH --role executor --card T13d # 执行方/复核方收工自检（跳过 AGENTS.md）
+    python scripts/check_handoff.py PATH --include-archived          # 全量扫描 archived_cards_dir 内历史归档卡与旧复核报告
+    python scripts/check_handoff.py PATH --recent-closed 15          # 与 sync_board.py --recent-closed N 对齐进行 A007 校验
     python scripts/check_handoff.py --version                        # 查看脚本版本号
 
 线级检查（--scope line，默认）：
@@ -25,14 +27,14 @@
   H009 TL;DR 日期与 §3 不矛盾（任一方没日期则跳过）
   A001–A016、A018 只提示不阻断；A017 分级阻断（红线违例 ❌ FAIL 硬阻断 rc=1，历史空家族 ⚠️ WARN 只提示）：
        A001 决策登记表存在
-       A002 多脚本同名口径常量集合一致（只看列表、集合、元组字面量，识别字符串与数字成员；自动排除 *_COLORS 等显示/配色常量，支持 # noqa: A002 豁免）
+       A002 多脚本同名口径常量集合一致（只看列表、集合、元组字面量，识别字符串与数字成员；自动排除 *_COLORS 等显示/配色常量，支持 # noqa: A002 与 handoff_config.json 的 a002_ignore_globs 豁免）
        A003 入口与任务卡索引体积（AGENTS ≤25KB、STATUS ≤40KB、任务卡索引 ≤15KB）
        A004 §4 看板至少勾了一项（模板占位行不算）
        A005 在用任务卡提示词齐备（格式整理/数据与出图可单段执行，其余含执行与复核；跳过 ✅/🗄️/⏸️）
        A006 在用任务卡 ≤15KB、提示词段 ≤3（超限时列最大三节；跳过 ✅/🗄️/⏸️）
-       A007 卡面状态与 §4 看板／任务卡索引一致（状态行顶格写；只比收口与否，支持一行多卡内联状态）
+       A007 卡面状态与 §4 看板／任务卡索引一致（状态行顶格写；只比收口与否，支持一行多卡内联状态及 --recent-closed 对齐 sync_board）
        A008 §3 ≤5 条、不挂已收口卡的“待审查”
-       A009 在用任务卡“进度回写”单行 ≤400 字（跳过 ✅/🗄️/⏸️）
+       A009 在用任务卡“进度回写”单行 ≤400 字（支持多行 `复核方` 逐行核查；默认跳过 archived_cards_dir 及 ✅/🗄️/⏸️）
        A010 §3 单条 ≤600 字（顶层列表项连同缩进续行）
        A011 STATUS 最近 5 段交接（不足 5 段查全部）≤800 字且四节齐（阈值可在 handoff_config.json 用 handoff_max_chars 调整）
        A012 未收口或无对应卡的复核报告末尾有单独一行 PASS 或 NEEDS_FIX（跳过 ✅/🗄️ 对应卡报告）
@@ -41,7 +43,8 @@
        A015 任务卡目录存在且非空（缺失或 0 张卡时提示卡类检查未做）
        A016 协作规矩文件存在、版本不低于脚本版本且正文哈希与首行一致（被改过提示）
        A017 受控枚举（分析建模/参数选定/头条数字/论文结论）、结构化 `复核要求` 及可选成员快照合规
-            （结构化红线违例：UNKNOWN、跨家族集合重叠、显式成员快照缺失/格式错/漏报家族 -> ❌ FAIL 硬阻断 rc=1；历史空家族与自然语言兜底探测 -> ⚠️ WARN 只提示）
+            （支持 handoff_config.json 的 `custom_families` 与多行 `复核方` 家族并集校验；默认跳过 archived_cards_dir，可用 `--include-archived` 全量审计；
+             结构化红线违例：UNKNOWN、跨家族集合重叠、显式成员快照缺失/格式错/漏报家族 -> ❌ FAIL 硬阻断 rc=1；历史空家族与自然语言兜底探测 -> ⚠️ WARN 只提示）
        A018 关键数字表（关键数字.md）与对外名称对照表（对外名称对照.md）存在（只提示存在性）
 
 根索引检查（--scope index）：
@@ -56,11 +59,11 @@ import re
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.4"
+__version__ = "0.6.0"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -345,10 +348,15 @@ def check_status_h005(status: str, today: date) -> tuple[bool, str]:
     return False, "；".join(dedup[:4])
 
 
-def collect_review_files(root: Path, cfg: hl.HandoffConfig) -> list[Path]:
+def collect_review_files(
+    root: Path,
+    cfg: hl.HandoffConfig,
+    include_archived: bool = False,
+) -> list[Path]:
     found: list[Path] = []
     seen_paths: set[Path] = set()
     cards_resolved = (root / cfg.cards_dir).resolve()
+    archived_resolved = (root / cfg.archived_cards_dir).resolve()
     for sub in cfg.review_dirs:
         base = root / sub
         if not base.is_dir():
@@ -358,6 +366,10 @@ def collect_review_files(root: Path, cfg: hl.HandoffConfig) -> list[Path]:
             if fp_res in seen_paths:
                 continue
             if fp_res.parent == cards_resolved or cards_resolved in fp_res.parents:
+                continue
+            if not include_archived and (
+                fp_res.parent == archived_resolved or archived_resolved in fp_res.parents
+            ):
                 continue
             rel_parts = fp.relative_to(base).parts[:-1]
             if any(
@@ -370,6 +382,21 @@ def collect_review_files(root: Path, cfg: hl.HandoffConfig) -> list[Path]:
             if "复核" in fp.stem:
                 seen_paths.add(fp_res)
                 found.append(fp)
+    if include_archived:
+        arch_dir = root / cfg.archived_cards_dir
+        if arch_dir.is_dir():
+            for fp in sorted(arch_dir.rglob("*.md")):
+                fp_res = fp.resolve()
+                if fp_res in seen_paths:
+                    continue
+                rel_parts = fp.relative_to(arch_dir).parts[:-1]
+                if any(p.endswith("_DEPRECATED") for p in rel_parts):
+                    continue
+                if fp.stem.endswith("_DEPRECATED"):
+                    continue
+                if "复核" in fp.stem:
+                    seen_paths.add(fp_res)
+                    found.append(fp)
     return found
 
 
@@ -641,7 +668,14 @@ def card_states(cards: list[Path]) -> dict[str, tuple[str, str]]:
     return states
 
 
-def line_checks(root: Path, cfg: hl.HandoffConfig, days: int, today: date) -> None:
+def line_checks(
+    root: Path,
+    cfg: hl.HandoffConfig,
+    days: int,
+    today: date,
+    include_archived: bool = False,
+    recent_closed: Optional[int] = None,
+) -> None:
     agents = hl.read_utf8(root / "AGENTS.md")
     status = hl.read_utf8(root / "STATUS.md")
     agents_doc = hl.parse_markdown(agents)
@@ -753,10 +787,42 @@ def line_checks(root: Path, cfg: hl.HandoffConfig, days: int, today: date) -> No
     h009_rhs = f"§3 {sec3_date}" if sec3_date else (sec3_missing_msg if sec3_is_placeholder else "§3 None")
     add("H009", "TL;DR 日期与 §3 不矛盾", not conflict, f"TL;DR {tldr_date} vs {h009_rhs}")
 
-    advisories(root, cfg, agents, agents_doc, s3, board_items, status, blocks, today)
+    advisories(
+        root,
+        cfg,
+        agents,
+        agents_doc,
+        s3,
+        board_items,
+        status,
+        blocks,
+        today,
+        include_archived=include_archived,
+        recent_closed=recent_closed,
+    )
 
 
-def check_script_constants_a002(root: Path) -> tuple[bool, str]:
+def _compute_synced_bytes(
+    sb_mod: object,
+    raw_bytes: bytes,
+    span: object,
+    tag: str,
+    rows: list[object],
+    root: Path,
+    cfg: hl.HandoffConfig,
+    recent_closed: Optional[int] = None,
+) -> bytes:
+    try:
+        return sb_mod.compute_synced_bytes(
+            raw_bytes, span, tag, rows, root=root, cfg=cfg, recent_closed=recent_closed
+        )  # type: ignore[attr-defined]
+    except TypeError as exc:
+        if "unexpected keyword argument" not in str(exc):
+            raise
+        return sb_mod.compute_synced_bytes(raw_bytes, span, tag, rows)  # type: ignore[attr-defined]
+
+
+def check_script_constants_a002(root: Path, ignore_globs: Sequence[str] = ()) -> tuple[bool, str]:
     """检查 scripts/*.py 多脚本同名常量集合是否一致：只看列表、集合、元组字面量（含单层 {} 字面量），同时识别字符串与数字成员。"""
     const_re = re.compile(
         r"^([A-Z][A-Z0-9_]{2,})\s*=\s*(\{[^{}]*\}|\[[^\[\]]*\]|\([^()]*,[^()]*\))([^\n]*)$",
@@ -765,6 +831,13 @@ def check_script_constants_a002(root: Path) -> tuple[bool, str]:
     seen: dict[str, dict[tuple[str, ...], list[str]]] = {}
     scripts = root / "scripts"
     for fp in sorted(scripts.rglob("*.py")) if scripts.is_dir() else []:
+        rel_root = fp.relative_to(root).as_posix()
+        rel_scripts = fp.relative_to(scripts).as_posix()
+        if ignore_globs and any(
+            hl.glob_match_relpath(rel_root, pat) or hl.glob_match_relpath(rel_scripts, pat)
+            for pat in ignore_globs
+        ):
+            continue
         script_text = hl.read_utf8(fp)
         for m in const_re.finditer(script_text):
             cname, cbody = m.group(1), m.group(2)
@@ -802,11 +875,13 @@ def advisories(
     status: str,
     blocks: list[str],
     today: date,
+    include_archived: bool = False,
+    recent_closed: Optional[int] = None,
 ) -> None:
     registry = "决策登记表" in agents or "决策登记表" in status or (root / cfg.docs_dir / "决策登记表.md").is_file()
     add("A001", "决策登记表存在", registry, "" if registry else "具约束力的决策应收口到一张可 grep 的表", True)
 
-    a002_ok, a002_detail = check_script_constants_a002(root)
+    a002_ok, a002_detail = check_script_constants_a002(root, cfg.a002_ignore_globs)
     add("A002", "多脚本同名常量集合一致", a002_ok, a002_detail, True)
 
     index = hl.read_utf8(root / cfg.index_file)
@@ -855,15 +930,43 @@ def advisories(
 
     cards_dir = root / cfg.cards_dir
     cards_dir_exists = cards_dir.is_dir()
-    raw_cards = sorted(cards_dir.glob("*.md")) if cards_dir_exists else []
+    cards_dir_resolved = cards_dir.resolve()
+    archived_dir_resolved = (root / cfg.archived_cards_dir).resolve()
+    archived_is_ancestor_of_cards = archived_dir_resolved in cards_dir_resolved.parents
+    archived_cards = hl.list_archived_cards(root, cfg)
+
+    raw_cards_all = sorted(cards_dir.glob("*.md")) if cards_dir_exists else []
+    raw_cards: list[Path] = []
+    for fp in raw_cards_all:
+        if fp.name == hl.ARCHIVED_INDEX_FILENAME:
+            continue
+        fp_res = fp.resolve()
+        if not archived_is_ancestor_of_cards and (
+            fp_res == archived_dir_resolved
+            or fp_res.parent == archived_dir_resolved
+            or archived_dir_resolved in fp_res.parents
+        ):
+            continue
+        raw_cards.append(fp)
     misplaced_reviews = [fp for fp in raw_cards if "复核" in fp.stem]
     cards = [fp for fp in raw_cards if "复核" not in fp.stem]
+    if include_archived:
+        scan_cards: list[Path] = []
+        seen_scan: set[Path] = set()
+        for fp in [*cards, *archived_cards]:
+            fp_res = fp.resolve()
+            if fp_res not in seen_scan:
+                seen_scan.add(fp_res)
+                scan_cards.append(fp)
+    else:
+        scan_cards = list(cards)
+
     active_cards: list[tuple[Path, str]] = []
     unparsed_cards: list[str] = []
     lacking: list[str] = []
     closed_cnt = 0
     paused_cnt = 0
-    for fp in cards:
+    for fp in scan_cards:
         text = hl.read_utf8(fp)
         st_mark = hl.parse_card_state(text)
         if st_mark is None:
@@ -902,10 +1005,15 @@ def advisories(
         if unparsed_cards
         else ""
     )
+    empty_cards_note = (
+        f"0 张活跃卡（另有 {len(archived_cards)} 张已归档卡，默认跳过）"
+        if archived_cards
+        else "无任务卡（未检查）"
+    )
     skip_note = (
         f"{len(active_cards)} 张在用卡{skip_clause}{unparsed_note}"
         if skip_parts
-        else (f"{len(active_cards)} 张卡{unparsed_note}" if cards else "无任务卡（未检查）")
+        else (f"{len(active_cards)} 张卡{unparsed_note}" if scan_cards else empty_cards_note)
     )
     add(
         "A005",
@@ -946,10 +1054,12 @@ def advisories(
         True,
     )
 
-    states = card_states(cards)
+    active_dir_states = card_states(cards)
+    archived_states = card_states(archived_cards)
+    states = card_states(scan_cards)
     by_cid_files: dict[str, list[str]] = {}
     by_cid_disp: dict[str, str] = {}
-    for fp in cards:
+    for fp in scan_cards:
         cid = hl.extract_card_id(fp.stem)
         cu = cid.upper()
         by_cid_disp.setdefault(cu, cid)
@@ -994,6 +1104,8 @@ def advisories(
             drift.append("检测到看板标记但未找到 sync_board.py（请将 sync_board.py 一起复制到 scripts/）")
 
     # 1) 任务卡索引：有 cards 标记时调用 sync_board --check 逻辑；无标记时沿用 0.4.2 行为
+    effective_recent = recent_closed if recent_closed is not None else cfg.board_recent_closed
+    has_syncable_cards = bool(sb_rows) or bool(effective_recent > 0 and archived_cards)
     if cards_span is not None and cards_span.state != "missing":
         if cards_span.state == "malformed":
             drift.append(f"{index_disp} 标记错误：{cards_span.detail}")
@@ -1001,7 +1113,7 @@ def advisories(
             hdr_ok, hdr_err = _sb.validate_cards_marker_region(index_raw, cards_span)
             if not hdr_ok:
                 drift.append(f"{index_disp} {hdr_err}")
-            elif sb_rows and _sb.compute_synced_bytes(index_raw, cards_span, "cards", sb_rows) != index_raw:
+            elif has_syncable_cards and _compute_synced_bytes(_sb, index_raw, cards_span, "cards", sb_rows, root, cfg, recent_closed=recent_closed) != index_raw:
                 drift.append(f"{index_disp} cards 标记区与卡面不一致（请运行 python scripts/sync_board.py）")
     else:
         idx_doc = hl.parse_markdown(index)
@@ -1027,7 +1139,7 @@ def advisories(
             b_ok, b_err = _sb.validate_board_marker_region(agents_raw, board_span)
             if not b_ok:
                 drift.append(f"AGENTS.md {b_err}")
-            elif sb_rows and _sb.compute_synced_bytes(agents_raw, board_span, "board", sb_rows) != agents_raw:
+            elif has_syncable_cards and _compute_synced_bytes(_sb, agents_raw, board_span, "board", sb_rows, root, cfg, recent_closed=recent_closed) != agents_raw:
                 drift.append("AGENTS.md §4 board 标记区与卡面不一致（请运行 python scripts/sync_board.py）")
     else:
         drift.extend(sec4_card_drifts(board_items, states))
@@ -1052,7 +1164,7 @@ def advisories(
         not a007_issues,
         ("；".join(a007_issues) + "；对不上以卡面为准，主控收口时同步 §4 与索引")
         if a007_issues
-        else (f"{len(states)} 张卡有“进度回写”" if cards else "无任务卡（未检查）"),
+        else (f"{len(states)} 张卡有“进度回写”" if scan_cards else empty_cards_note),
         True,
     )
 
@@ -1170,15 +1282,29 @@ def advisories(
             )
         add("A011", f"STATUS 最近 5 段交接 ≤{max_handoff_chars} 字且四节齐", a011_ok, a011_detail, True)
 
-    review_files = collect_review_files(root, cfg)
+    review_files = collect_review_files(root, cfg, include_archived=include_archived)
     checked_reviews: list[Path] = []
     skipped_reviews = 0
     bad_reviews: list[str] = []
+    if include_archived:
+        a012_skip_states = active_dir_states
+    else:
+        a012_skip_states = dict(states)
+        seen_a012 = {k.upper() for k in a012_skip_states}
+        for cid, val in archived_states.items():
+            if cid.upper() not in seen_a012:
+                a012_skip_states[cid] = val
+                seen_a012.add(cid.upper())
     for fp in review_files:
-        rcid = review_card_id(fp, states)
-        if rcid is not None and states[rcid][0] in hl.CLOSED:
-            skipped_reviews += 1
-            continue
+        fp_res = fp.resolve()
+        in_archived_dir = (
+            fp_res.parent == archived_dir_resolved or archived_dir_resolved in fp_res.parents
+        )
+        if not (include_archived and in_archived_dir):
+            rcid = review_card_id(fp, a012_skip_states)
+            if rcid is not None and a012_skip_states[rcid][0] in hl.CLOSED:
+                skipped_reviews += 1
+                continue
         checked_reviews.append(fp)
         non_empty = [ln.strip() for ln in hl.read_utf8(fp).splitlines() if ln.strip()]
         if not non_empty or non_empty[-1] not in ("PASS", "NEEDS_FIX"):
@@ -1221,10 +1347,19 @@ def advisories(
     )
     if not cards_dir_exists:
         a015_ok, a015_detail = False, f"未找到 {cfg.cards_dir}/ 目录，卡类检查（A005—A009）均未执行"
+    elif not cards and archived_cards:
+        if misplaced_reviews:
+            a015_ok = False
+            a015_detail = f"0 张活跃卡（另有 {len(archived_cards)} 张已归档卡）{misplaced_note}"
+        else:
+            a015_ok = True
+            a015_detail = f"0 张活跃卡（另有 {len(archived_cards)} 张已归档卡）"
     elif not cards:
         a015_ok, a015_detail = False, f"{cfg.cards_dir}/ 下有 0 张任务卡，卡类检查（A005—A009）均未执行{misplaced_note}"
     elif misplaced_reviews:
         a015_ok, a015_detail = False, f"{len(cards)} 张任务卡{misplaced_note}"
+    elif archived_cards:
+        a015_ok, a015_detail = True, f"{len(cards)} 张任务卡（另有 {len(archived_cards)} 张已归档卡）"
     else:
         a015_ok, a015_detail = True, f"{len(cards)} 张任务卡"
     add("A015", "任务卡目录存在且非空", a015_ok, a015_detail, True)
@@ -1247,14 +1382,14 @@ def advisories(
     a017_hard_issues: list[str] = []
     a017_warn_issues: list[str] = []
     typed_closed_cnt = 0
-    for fp in cards:
+    for fp in scan_cards:
         text = hl.read_utf8(fp)
         st_mark = hl.parse_card_state(text)
         if st_mark != "✅":
             continue
         hdr = hl.parse_card_header(text, fp.stem)
         in_scope, need_cross, type_label, is_structured = classify_card_a017_detailed(text, hdr)
-        snap = hl.parse_member_snapshot_families(text, root)
+        snap = hl.parse_member_snapshot_families(text, root, custom_families=cfg.custom_families)
         invalid_rev_req = bool(hdr.review_requirement and hdr.review_requirement not in hl.VALID_REVIEW_REQUIREMENTS)
         has_dup_hdr = bool(hdr.duplicate_fields)
         if not in_scope and not snap.has_snapshot and not invalid_rev_req and not has_dup_hdr:
@@ -1271,8 +1406,8 @@ def advisories(
             a017_hard_issues.append(
                 f"{cid_label} 复核要求「{hdr.review_requirement}」不在受控枚举（可选｜独立｜跨家族）内，请修正拼写"
             )
-        exec_fams = hl.extract_card_role_families(text, "executor")
-        rev_fams = hl.extract_card_role_families(text, "reviewer")
+        exec_fams = hl.extract_card_role_families(text, "executor", custom_families=cfg.custom_families)
+        rev_fams = hl.extract_card_role_families(text, "reviewer", custom_families=cfg.custom_families)
         effective_exec_fams = set(exec_fams)
         exec_unknown_reported = False
 
@@ -1302,8 +1437,19 @@ def advisories(
             nlp_hint = "" if is_structured else "（自然语言探测仅提示；如需硬阻断请在卡头标 复核要求：跨家族/独立）"
             if not rev_fams:
                 a017_warn_issues.append(f"{cid_label}（{type_disp}）复核方家族为空")
-            elif "UNKNOWN" in rev_fams:
-                target_bucket.append(f"{cid_label}（{type_disp}）复核方家族含 UNKNOWN（不算通过）{nlp_hint}")
+            else:
+                if "UNKNOWN" in rev_fams:
+                    target_bucket.append(f"{cid_label}（{type_disp}）复核方家族含 UNKNOWN（不算通过）{nlp_hint}")
+                incomplete_rev_rows = hl.find_incomplete_reviewer_rows(text, custom_families=cfg.custom_families)
+                if incomplete_rev_rows:
+                    if is_structured and need_cross:
+                        a017_hard_issues.append(
+                            f"{cid_label}（{type_disp}）多行复核存在已填但家族为空的行（{'、'.join(incomplete_rev_rows)}），无法核验跨家族复核"
+                        )
+                    else:
+                        a017_warn_issues.append(
+                            f"{cid_label}（{type_disp}）多行复核存在已填但家族为空的行（{'、'.join(incomplete_rev_rows)}）{nlp_hint}"
+                        )
             if "UNKNOWN" in exec_fams and not exec_unknown_reported:
                 target_bucket.append(f"{cid_label}（{type_disp}）执行方家族含 UNKNOWN（不算通过）{nlp_hint}")
                 exec_unknown_reported = True
@@ -1424,7 +1570,15 @@ def role_checks(root: Path, cfg: hl.HandoffConfig, role: str, card_arg: Optional
     if card_arg:
         target_id = card_arg.strip()
         cards_dir = root / cfg.cards_dir
-        cards = [fp for fp in sorted(cards_dir.glob("*.md")) if "复核" not in fp.stem] if cards_dir.is_dir() else []
+        cards = (
+            [
+                fp
+                for fp in sorted(cards_dir.glob("*.md"))
+                if "复核" not in fp.stem and fp.name != hl.ARCHIVED_INDEX_FILENAME
+            ]
+            if cards_dir.is_dir()
+            else []
+        )
         matched = [fp for fp in cards if hl.extract_card_id(fp.stem).upper() == target_id.upper()]
         if not matched:
             matched = [fp for fp in cards if fp.stem.upper() == target_id.upper() or fp.name.upper() == target_id.upper()]
@@ -1470,9 +1624,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--scope", choices=("line", "index"), default="line")
     parser.add_argument("--role", choices=("controller", "executor", "reviewer"), default="controller")
     parser.add_argument("--card", help="指定任务卡卡号（如 T13d），配合 --role executor/reviewer 检查本卡")
+    parser.add_argument(
+        "--include-archived",
+        action="store_true",
+        default=False,
+        help="全量扫描 archived_cards_dir 内历史归档卡与旧复核报告（默认跳过）",
+    )
+    parser.add_argument(
+        "--recent-closed",
+        type=int,
+        default=None,
+        help="与 sync_board.py --recent-closed N 对齐进行 A007 校验（优先级：命令行 > handoff_config.json > 0）",
+    )
     parser.add_argument("--today", help="YYYY-MM-DD，覆盖检查日期（测试用）")
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
+    if args.recent_closed is not None and args.recent_closed < 0:
+        print("[H000] ❌ FAIL --recent-closed 必须为非负整数（>= 0）", file=sys.stderr)
+        return 2
     root = Path(args.root).expanduser().resolve()
     if not root.is_dir():
         print(f"[H000] ❌ FAIL 项目根不是目录：{root}", file=sys.stderr)
@@ -1496,9 +1665,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.scope == "index":
             index_checks(root)
         else:
-            line_checks(root, cfg, args.days, today)
+            line_checks(
+                root,
+                cfg,
+                args.days,
+                today,
+                include_archived=args.include_archived,
+                recent_closed=args.recent_closed,
+            )
         print("=" * 60)
-        print(f"  收工交接自检 | scope={args.scope} | today={today}")
+        print(
+            f"  收工交接自检 | scope={args.scope}"
+            + (" | include_archived" if args.include_archived else "")
+            + (f" | recent_closed={args.recent_closed}" if args.recent_closed is not None else "")
+            + f" | today={today}"
+        )
         print("=" * 60)
     failed = 0
     warned = 0
