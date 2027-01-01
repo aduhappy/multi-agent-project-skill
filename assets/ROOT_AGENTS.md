@@ -1,6 +1,7 @@
 # AGENTS.md — 课题根索引（多线项目专用）
 
 > **Scope: index**。本文件只做**跨线导航**，不是任何一条线的工作入口。线级 agent 必须进入具体线目录后，读取该线自己的 `AGENTS.md` 与 `STATUS.md`。
+> **路径锚点**：【待填：课题根名称，供云盘检索定位】
 
 ## 当前课题
 - **课题名称**：【待填】
@@ -24,4 +25,4 @@
 - 线级独有事实（详细 §3 快照、§4 看板、任务卡、执行/复核身份、产物版本）只写在线级 `AGENTS.md`、`STATUS.md` 或其指针文档中。
 - 不在根层复制任何一条线的数字、方法、独有口径或详细任务状态。
 - 新 agent 从根进入时：先按本表定位目标线，再切换到该线目录；进入线目录后以线级 `AGENTS.md` 为唯一工作入口。
-- 根层自检使用：`python scripts/check_handoff.py --scope index`；线级自检使用：`python ../scripts/check_handoff.py --scope line`。
+- 根层自检使用：`python scripts/check_handoff.py --scope index`；线级自检使用：`python ../scripts/check_handoff.py --scope line`；跨线批量查看/合入云端投递包使用：`python scripts/cloud_drop.py status --all-lines` / `apply --all-lines`。

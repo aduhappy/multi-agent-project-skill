@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 490" width="1120" height="490" role="img" aria-label="运行原理：多工具薄指针指向唯一权威入口 AGENTS.md">
+  <title>运行原理：多工具薄指针指向唯一权威入口 AGENTS.md</title>
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0d9488"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="488" rx="16" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <g id="header">
+    <text x="36" y="42" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="20" font-weight="700" fill="#0f172a">核心原理：多工具薄指针 → 唯一真相入口</text>
+    <text x="1084" y="41" text-anchor="end" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.5" fill="#64748b">换工具后先读同一份纯 Markdown，按记录继续工作</text>
+    <line x1="36" y1="58" x2="1084" y2="58" stroke="#e2e8f0" stroke-width="1.2"/>
+  </g>
+
+  <g id="column-labels" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#475569">
+    <text x="36" y="96">1. 各工具薄指针（只指路）</text>
+    <text x="352" y="96">2. 唯一真相与增量交接</text>
+    <text x="758" y="96">3. 细则下沉与零依赖脚本</text>
+  </g>
+
+  <g id="left-pointers">
+    <g id="tool-1">
+      <rect x="36" y="114" width="258" height="48" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
+      <rect x="36" y="114" width="6" height="48" rx="3" fill="#3b6998"/>
+      <text x="52" y="134" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.2" font-weight="600" fill="#0f172a">Claude Code</text>
+      <text x="52" y="152" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.2" fill="#475569">CLAUDE.md (@AGENTS.md)</text>
+      <path d="M 294 138 C 320 138, 326 208, 344 208" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3"/>
+    </g>
+    <g id="tool-2">
+      <rect x="36" y="174" width="258" height="48" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
+      <rect x="36" y="174" width="6" height="48" rx="3" fill="#3b6998"/>
+      <text x="52" y="194" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.2" font-weight="600" fill="#0f172a">Gemini CLI / Antigravity</text>
+      <text x="52" y="212" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.2" fill="#475569">GEMINI.md</text>
+      <path d="M 294 198 C 320 198, 326 208, 344 208" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3"/>
+    </g>
+    <g id="tool-3">
+      <rect x="36" y="234" width="258" height="48" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
+      <rect x="36" y="234" width="6" height="48" rx="3" fill="#3b6998"/>
+      <text x="52" y="254" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.2" font-weight="600" fill="#0f172a">Cursor</text>
+      <text x="52" y="272" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.2" fill="#475569">.cursor/rules/multi-agent.mdc</text>
+      <path d="M 294 258 C 320 258, 326 208, 344 208" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3"/>
+    </g>
+    <g id="tool-4">
+      <rect x="36" y="294" width="258" height="48" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
+      <rect x="36" y="294" width="6" height="48" rx="3" fill="#3b6998"/>
+      <text x="52" y="314" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.2" font-weight="600" fill="#0f172a">GitHub Copilot</text>
+      <text x="52" y="332" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.2" fill="#475569">.github/copilot-instructions.md</text>
+      <path d="M 294 318 C 320 318, 326 208, 344 208" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3"/>
+    </g>
+    <g id="tool-5">
+      <rect x="36" y="354" width="258" height="48" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
+      <rect x="36" y="354" width="6" height="48" rx="3" fill="#3b6998"/>
+      <text x="52" y="374" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.2" font-weight="600" fill="#0f172a">Codex / ZCode / 读盘客户端</text>
+      <text x="52" y="392" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.2" fill="#475569">直读 AGENTS.md</text>
+      <path d="M 294 378 C 320 378, 326 208, 344 208" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3"/>
+    </g>
+    <line x1="332" y1="208" x2="348" y2="208" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  </g>
+
+  <g id="center-truth">
+    <rect x="352" y="114" width="348" height="192" rx="12" fill="#ffffff" stroke="#2563eb" stroke-width="2"/>
+    <rect x="352" y="114" width="348" height="48" rx="12" fill="#1e3a5f"/>
+    <rect x="352" y="148" width="348" height="14" fill="#1e3a5f"/>
+    <text x="368" y="138" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="700" fill="#ffffff">AGENTS.md</text>
+    <text x="368" y="155" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.4" fill="#bfdbfe">唯一权威入口 · 软线 15 KB / 硬线 25 KB</text>
+      <rect x="368" y="176" width="72" height="22" rx="5" fill="#dbeafe"/>
+      <text x="404" y="191" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="600" fill="#1d4ed8">TL;DR</text>
+      <text x="450" y="191" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.0" fill="#1e293b">3 行看懂当前阶段与下一步</text>
+      <rect x="368" y="206" width="72" height="22" rx="5" fill="#dbeafe"/>
+      <text x="404" y="221" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="600" fill="#1d4ed8">§3 + §3.5</text>
+      <text x="450" y="221" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.0" fill="#1e293b">累计快照与 ACTIVE/SUPERSEDED 决策表</text>
+      <rect x="368" y="236" width="72" height="22" rx="5" fill="#dbeafe"/>
+      <text x="404" y="251" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="600" fill="#1d4ed8">§4</text>
+      <text x="450" y="251" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.0" fill="#1e293b">任务看板（sync_board.py 自动同步）</text>
+      <rect x="368" y="266" width="72" height="22" rx="5" fill="#dbeafe"/>
+      <text x="404" y="281" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="600" fill="#1d4ed8">§5–§7</text>
+      <text x="450" y="281" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.0" fill="#1e293b">行为铁律、路径分流（§5.5）与环境（§7）</text>
+
+    <rect x="352" y="324" width="348" height="96" rx="12" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.6"/>
+    <text x="368" y="352" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#0f766e">STATUS.md</text>
+    <text x="368" y="374" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.6" fill="#115e59">默认归档目标 5 段 / 15 KB · 每段 ≤800 字</text>
+    <text x="368" y="399" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.0" font-weight="600" fill="#134e4a">改了什么 · 怎么验证的 · 没做什么 · 不确定处</text>
+
+    <line x1="526" y1="306" x2="526" y2="322" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  </g>
+
+  <g id="connectors-mid-right">
+    <line x1="700" y1="184" x2="752" y2="184" stroke="#0d9488" stroke-width="2" marker-end="url(#arrow-teal)"/>
+    <line x1="700" y1="370" x2="752" y2="370" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  </g>
+
+  <g id="right-modules">
+    <rect x="758" y="114" width="326" height="148" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="774" y="136" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.8" font-weight="700" fill="#0f172a">文档/ 与各数据集来源文件</text>
+      <circle cx="774" cy="148" r="2.6" fill="#0d9488"/>
+      <text x="784" y="152" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.6" fill="#1e293b">文档/协作规矩.md — 独立规矩，带 SHA-256 校验</text>
+      <circle cx="774" cy="172" r="2.6" fill="#0d9488"/>
+      <text x="784" y="176" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.6" fill="#1e293b">文档/任务卡/T*.md — 一任务一卡（执行 + 复核）</text>
+      <circle cx="774" cy="196" r="2.6" fill="#0d9488"/>
+      <text x="784" y="200" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.6" fill="#1e293b">文档/关键数字.md · 对外名称对照.md — 单一口径</text>
+      <circle cx="774" cy="220" r="2.6" fill="#0d9488"/>
+      <text x="784" y="224" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.6" fill="#1e293b">&lt;数据集&gt;/来源.txt — 放各数据目录，记 DOI/单位</text>
+
+    <rect x="758" y="276" width="326" height="144" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="774" y="299" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.8" font-weight="700" fill="#0f172a">scripts/（7 个纯 Python 标准库脚本）</text>
+      <rect x="774" y="312" width="142" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="845" y="325" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="10.8" fill="#334155">check_handoff.py</text>
+      <rect x="924" y="312" width="142" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="995" y="325" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="10.8" fill="#334155">sync_board.py</text>
+      <rect x="774" y="336" width="142" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="845" y="349" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="10.8" fill="#334155">archive_status.py</text>
+      <rect x="924" y="336" width="142" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="995" y="349" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="10.8" fill="#334155">upgrade.py</text>
+      <rect x="774" y="360" width="142" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="845" y="373" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="10.8" fill="#334155">cloud_drop.py</text>
+      <rect x="924" y="360" width="142" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="995" y="373" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="10.8" fill="#334155">fingerprint.py</text>
+      <rect x="774" y="384" width="142" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="845" y="397" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="10.8" fill="#334155">handoff_lib.py</text>
+  </g>
+
+  <g id="footer">
+    <rect x="36" y="438" width="1048" height="32" rx="8" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1"/>
+    <text x="560" y="459" text-anchor="middle" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.2" font-weight="600" fill="#1e3a8a">文件续接判据：删光各客户端内置记忆，在可读仓库文档并运行脚本的新窗口中只读 Markdown 依然能接上。</text>
+  </g>
+</svg>

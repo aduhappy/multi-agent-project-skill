@@ -7,8 +7,16 @@ requires explicit `--apply` to execute `--action delete` (default) or `--action 
 
 Hardcoded 5 Fail-Closed Anti-Accidental-Deletion Guardrails:
   1. Workspace + Spawned-Child Only:
-     - Session canonical `workdir` MUST equal target `--workspace` canonical path.
-     - Top-level sessions without `spawnedFrom` are STRICTLY protected as
+     - Session canonical `workdir` MUST equal target `--workspace` canonical path
+       (paths containing NUL bytes fail closed).
+     - Exact raw `sessionKey` is required without whitespace stripping; keys with leading/
+       trailing whitespace, any Unicode `Cc` control character (ASCII C0/DEL and C1
+       U+0080–U+009F), or leading `-` (option-like strings) are protected fail-closed as
+       `malformed_session_entry`.
+     - When `--source managed` is explicitly requested, any returned session carrying an
+       explicit `"source"` key whose value is not `"managed"` (including explicit `null`)
+       is rejected fail-closed as `source_mismatch`.
+     - Top-level sessions without `spawnedFrom` / `spawned.from` are STRICTLY protected as
        `top_level_session`, even if their `sessionKey`/`clientRef` appears in a
        workspace ledger.
      - Only exact `sessionKey` or exact structured `clientRef` (with no conflicting
@@ -17,47 +25,91 @@ Hardcoded 5 Fail-Closed Anti-Accidental-Deletion Guardrails:
        valid deletion ownership and are explicitly protected (`quoted_ref_only`).
      - Protects ALL current-session identities from BOTH `--current-session` AND
        `MIRASIM_SESSION_KEY` (never lets one drop the other), and NEVER targets any
-       session referenced as another session's `spawnedFrom` parent.
+       session referenced as another session's `spawnedFrom` / `spawned.from` parent in
+       the visible session listing.
+     - Guardrail precedence is fixed: `malformed_session_entry` (pre-scan key/dup) >
+       `current_session` > `is_parent_session` > `other_workspace` / `malformed_session_entry`
+       (NUL workdir) > `source_mismatch` > `spawned_from_conflict` / `top_level_session` >
+       Guardrail 2 > Guardrail 3 (`card_filter_mismatch` before `open_card_active_session` /
+       `unconfirmable_card_status`) > Guardrail 4.
   2. Terminal State Only:
-     - `phase` MUST be in `{"completed", "incomplete", "failed"}`.
-     - Rejects any session with `running=True`, `streaming=True`, `settled=False`,
-       active `runState`, non-empty `interactions`/`pendingInteractions`, or
-       missing/unknown `phase`.
+     - Accepts explicit terminal `phase` in `{"completed", "incomplete", "failed"}`
+       (under an explicit terminal `phase`, missing/`None`/empty/whitespace-only `runState`
+       is treated as unset for backward compatibility), OR (matching Mirasim
+       `sessions --full` where finished sessions omit `phase`) `phase is None` with
+       explicit `runState` in `{"completed", "incomplete", "failed"}`.
+     - Rejects any session where `running` or `streaming` is present and not strictly
+       `None`/`False`, or where `settled` is present and not strictly `None`/`True`
+       (e.g. `False`, `0`, `1`, `"false"`, `"true"`, `{}`, `[]`), active/non-empty
+       non-terminal/non-string `runState`, non-empty `interactions`/`pendingInteractions`,
+       explicit non-terminal/non-string `phase`, or both `phase` and `runState` missing/empty.
+     - Rejects malformed non-string/non-null `spawnedFrom`, non-dict/non-null `spawned`,
+       or non-string/non-null `spawned.from` fail-closed (`spawned_from_conflict`) while
+       still protecting any valid parent session reference.
   3. Definitely Useless Only:
      - Loads THIS workspace's dispatch/review ledgers BEFORE any host calls; any
-       corrupted, unreadable, or structurally invalid existing ledger file fails
-       closed immediately (`ok=false`, `errors[]` with `reason="ledger_corrupted"`,
-       0 host calls).
+       corrupted, duplicate-key JSON, NUL-path, unreadable, or structurally invalid
+       existing ledger file fails closed immediately (`ok=false`, `errors[]` with
+       `reason="ledger_corrupted"`, 0 host calls).
      - Resolves live card files (including `_归档/`), requiring a unique visible
        `进度回写` section with a uniquely parsed status line (`✅已收口` or `🗄️作废`
-       for live bindings; cleanly parsed unique card required even for obsolete/history
-       bindings — missing `card_id`, missing card file, or unparseable/ambiguous card
-       status fails closed as `unconfirmable_card_status`).
+       for live bindings; live bindings with missing/unparseable card status fail closed as
+       `open_card_active_session`, while obsolete/history bindings lacking a uniquely parsed
+       workspace card fail closed as `unconfirmable_card_status`).
      - Eligible ONLY if ALL linked ledger bindings/cards are confirmed safe/obsolete
        (every live non-obsolete binding belongs to a confirmed closed/voided card, and
        zero live `pending` bindings exist).
      - Explicit `--card <C>` ONLY narrows scope (`card_filter_mismatch` for non-matching
        sessions); it NEVER bypasses open-card, active-session, or multi-card protection.
        Explicit blank/empty `--card` arguments (e.g. `""`, `", "`) are rejected fail-closed.
-  4. Worktree Protection (`session delete-info` + listing-item cross-check):
+  4. Worktree Protection (`session delete-info` + listing-item cross-check + per-item pre-apply re-verify):
+     - Queries `sessions --cwd <WS> --full` across ALL sources by default (`--source all`,
+       preserving complete cross-source parent visibility) with an independent generous
+       list timeout (`--list-timeout`, default `max(60, --timeout)` seconds). Explicit
+       `--source managed` opts into Mira-managed sessions only without fuzzy auto-fallback
+       (and rejects any returned item with explicit non-`"managed"` `source`).
+     - Rejects duplicate-key JSON, non-finite JSON values (including `NaN`/`Infinity` and
+       overflowing float literals like `1e999`), and error envelopes (`ok !== true`,
+       `success !== true`, or non-empty `error`) from `sessions` and `delete-info`.
      - Calls `mirasim ui-cli [--port N] session delete-info --session <KEY>` for EVERY
-       candidate passing Guardrails 1–3 (in BOTH `--dry-run` and `--apply`).
-     - Fail-closed: protects on non-zero rc, non-dict/error JSON, session key mismatch,
-       missing/whitespace/non-empty/non-string `worktreePath`, OR any worktree indicator
-       already present on the session listing item itself. NEVER passes `--remove-worktree`.
+       candidate passing Guardrails 1–3 (in BOTH `--dry-run` and `--apply`), executing
+       read-only probes concurrently (`--workers`, default 6) with at most 1 retry strictly
+       on read-only timeout (`rc == 124`), enforcing Windows `CREATE_SUSPENDED` + Job Object
+       atomic descendant containment / POSIX process-group termination on timeout, and
+       reassembling outputs in exact `raw_sessions` index order. Internal worker exceptions
+       (both initial and final probes) are recorded in `errors[]` (`ok=false`).
+     - In `--apply` mode, immediately before EACH candidate's mutation, runs a fresh
+       single-shot `delete-info` probe, then re-lists sessions, and FINALLY re-loads local
+       ledgers & live card files after all network waits complete; verifies full snapshot
+       stability (phase/runState/spawnedFrom/card/reason/all linked ledger entries unchanged).
+       Any changed/unconfirmable candidate is moved to `protected` with 0 mutation issued.
+       (Mutations are NEVER auto-retried and NEVER pass `--remove-worktree`; a tiny host-side
+       non-atomic window remains between the final read-only probe return and host mutation
+       handling because `ui-cli` lacks server-side CAS.)
+     - Fail-closed: protects on non-zero rc, non-dict/error/duplicate-key/non-finite JSON,
+       session key mismatch, missing/whitespace/non-empty/non-string `worktreePath`, OR any
+       worktree indicator already present on the session listing item itself.
   5. Structured Audit JSON:
-     - ALWAYS emits deterministic structured audit JSON (including on CLI parse errors,
-       early validation failures, corrupted ledgers, and malformed session entries)
-       detailing `scanned`, `candidates`, `executed`, `protected` (with exact
-       reason/detail/card/phase), and `errors`.
+     - Disables argparse long-option abbreviations (`allow_abbrev=False`) so `--ap` or
+       `--purge-n` can NEVER trigger destructive modes.
+     - ALWAYS emits strict RFC 8259 structured audit JSON (`allow_nan=False`, including
+       top-level `source` on all normal and early-exit paths: CLI parse errors, validation
+       failures, NUL paths, thread-pool/worker failures, corrupted ledgers, and malformed
+       entries) detailing `scanned`, `candidates`, `executed`, `protected` (with exact
+       reason/detail/card/phase and raw JSON `runState`), and `errors`.
      - In `--apply` mode, audits host `delete`/`archive` JSON receipts even when `rc == 0`:
-       structured failure payloads (`ok: false`, non-empty `error`, `success: false`,
-       `deleted: false`, `archived: false`) are recorded as `host_action_failed`, and
-       blank stdout, non-JSON/non-object payloads, receipts lacking explicit positive
-       confirmation (`ok: true` / `success: true` / `deleted: true` or `archived: true`),
-       or receipts with mismatched/non-string `sessionKey`/`session_key`/`key`/`id` are
-       recorded as `host_action_unconfirmed` in `errors[]` and NEVER counted in
-       `executed[]`.
+       structured failure payloads (present `ok !== true`, present `success !== true`,
+       non-empty `error`, `deleted === false`, `archived === false`) are recorded as
+       `host_action_failed`; blank stdout, non-JSON/duplicate-key/non-finite/non-object
+       payloads, receipts lacking explicit positive confirmation (`ok: true`, `success: true`,
+       or current-action `deleted: true` / `archived: true`), receipts where any present
+       `sessionKey`/`session_key`/`key`/`id` is not a non-empty string equal to target
+       `sessionKey`, receipts containing the opposite action field (`archived` for delete,
+       `deleted` for archive), OR receipts where the current-action field (`deleted` for
+       delete, `archived` for archive) is present and is neither strict boolean `true` nor a
+       non-empty string equal to target `sessionKey` (e.g. `null`, `0`, `1`, `{}`, `[]`, or
+       wrong key) are recorded as `host_action_unconfirmed` in `errors[]` and NEVER counted
+       in `executed[]`.
 
 Pure Python 3.10+ standard library; cross-platform; preserves Windows mapped drive letters
 (`X:\\...`) for `--cwd` unless `--expand-unc` is explicitly passed.
@@ -65,12 +117,18 @@ Pure Python 3.10+ standard library; cross-platform; preserves Windows mapped dri
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import ctypes
 import json
+import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -86,8 +144,16 @@ for _stream in (sys.stdout, sys.stderr):
 DEFAULT_PORT = 4970
 DEFAULT_STATE_DIR = Path.home() / ".mirasim"
 CLI_TIMEOUT_SEC = 20
+LIST_SESSIONS_TIMEOUT_SEC = 60
+MIN_TIMEOUT_SEC = 1
+MAX_TIMEOUT_SEC = 600
+DEFAULT_DELETE_INFO_WORKERS = 6
+MAX_DELETE_INFO_WORKERS = 16
+DELETE_INFO_TIMEOUT_RETRIES = 1
+DELETE_INFO_RETRY_BACKOFF_SEC = 0.25
+VALID_SESSION_SOURCES: tuple[str, ...] = ("all", "managed")
 
-TERMINAL_PHASES: frozenset[str] = frozenset({"completed", "incomplete", "failed"})
+TERMINAL_PHASES: frozenset[str] = frozenset({"completed", "done", "incomplete", "failed"})
 ACTIVE_RUN_STATES: frozenset[str] = frozenset({
     "running",
     "streaming",
@@ -178,13 +244,19 @@ class CardStatusInfo:
     parse_ok: bool
 
 
+def _has_embedded_nul(val: Any) -> bool:
+    return isinstance(val, str) and "\x00" in val
+
+
 def display_path(p: str | Path, *, expand_unc: bool = False) -> str:
     """Preserve Windows mapped drive letters (e.g. X:\\proj) unless --expand-unc is set."""
     raw = os.path.expanduser(str(p))
+    if "\x00" in raw:
+        raise ValueError("path contains embedded NUL byte")
     if expand_unc:
         try:
             return str(Path(raw).resolve())
-        except OSError:
+        except (OSError, ValueError):
             return os.path.abspath(raw)
     return os.path.abspath(raw)
 
@@ -192,9 +264,11 @@ def display_path(p: str | Path, *, expand_unc: bool = False) -> str:
 def canonical_path(p: str | Path) -> str:
     """Resolve symlinks/mapped drives for canonical equality checks."""
     raw = os.path.expanduser(str(p))
+    if "\x00" in raw:
+        raise ValueError("path contains embedded NUL byte")
     try:
         return str(Path(raw).resolve())
-    except OSError:
+    except (OSError, ValueError):
         return os.path.abspath(raw)
 
 
@@ -202,10 +276,34 @@ def norm_canonical(p: str | Path) -> str:
     return os.path.normcase(os.path.normpath(canonical_path(p)))
 
 
+def _validate_session_key(raw_skey: Any) -> tuple[str | None, str | None]:
+    """Validate raw sessionKey strictly without whitespace stripping or mutation.
+
+    Returns `(exact_key, error_detail)`. Rejects non-string, empty, leading/trailing whitespace,
+    any Unicode `Cc` control character (ASCII C0/DEL and C1 U+0080-U+009F), and option-like
+    keys starting with `-`.
+    """
+    if not isinstance(raw_skey, str) or not raw_skey:
+        return None, f"missing non-empty string sessionKey (value={raw_skey!r})"
+    if raw_skey != raw_skey.strip():
+        return None, f"sessionKey {raw_skey!r} has leading/trailing whitespace (fail-closed)"
+    if any(unicodedata.category(ch) == "Cc" for ch in raw_skey):
+        return None, f"sessionKey {raw_skey!r} contains Unicode Cc control character (fail-closed)"
+    if raw_skey.startswith("-"):
+        return None, f"sessionKey {raw_skey!r} starts with '-' (option-like key rejected fail-closed)"
+    return raw_skey, None
+
+
 def resolve_mirasim_cmd(override: str | None = None) -> list[str]:
     if override:
+        if "\x00" in override:
+            raise SystemExit("[ERROR] 指定的 Mirasim CLI 路径包含非法 NUL 字节。")
         p = Path(override).expanduser()
-        if p.exists():
+        try:
+            exists = p.exists()
+        except (OSError, ValueError):
+            exists = False
+        if exists:
             if p.suffix.lower() == ".py":
                 return [sys.executable, "-B", str(p)]
             return [str(p)]
@@ -220,7 +318,8 @@ def resolve_mirasim_cmd(override: str | None = None) -> list[str]:
 
     home_bin = Path.home() / ".mirasim" / "bin"
     if os.name == "nt":
-        candidates = (home_bin / "mirasim.cmd", home_bin / "mirasim.exe", home_bin / "mirasim")
+        # Prefer direct native executable over `.cmd` batch wrapper when present
+        candidates = (home_bin / "mirasim.exe", home_bin / "mirasim.cmd", home_bin / "mirasim")
     else:
         candidates = (home_bin / "mirasim",)
 
@@ -233,9 +332,32 @@ def resolve_mirasim_cmd(override: str | None = None) -> list[str]:
         return [which]
 
     raise SystemExit(
-        "[ERROR] 未找到 Mirasim CLI（已探测 ~/.mirasim/bin/mirasim[.cmd] 与 PATH）；"
+        "[ERROR] 未找到 Mirasim CLI（已探测 ~/.mirasim/bin/mirasim[.exe|.cmd] 与 PATH）；"
         "请确认已安装 Mirasim 或通过 --mirasim-bin 指定路径。"
     )
+
+
+def _strict_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Fail-closed JSON object_pairs_hook rejecting any duplicate keys inside an object."""
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON object key: {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _reject_nonfinite_json(token: str) -> Any:
+    """Fail-closed JSON parse_constant rejecting NaN/Infinity/-Infinity."""
+    raise ValueError(f"non-finite JSON constant not allowed: {token!r}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    """Fail-closed JSON parse_float rejecting overflow to +/-Infinity (e.g. 1e999)."""
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float overflow: {raw!r}")
+    return val
 
 
 def parse_json_any(stdout: str) -> Any:
@@ -249,7 +371,12 @@ def parse_json_any(stdout: str) -> Any:
         return None
     start = min(starts)
     try:
-        return json.loads(text[start:])
+        return json.loads(
+            text[start:],
+            object_pairs_hook=_strict_no_duplicate_keys,
+            parse_constant=_reject_nonfinite_json,
+            parse_float=_parse_finite_float,
+        )
     except Exception:
         return None
 
@@ -259,9 +386,183 @@ def parse_json_strict(stdout: str) -> Any:
     if not text:
         return None
     try:
-        return json.loads(text)
+        return json.loads(
+            text,
+            object_pairs_hook=_strict_no_duplicate_keys,
+            parse_constant=_reject_nonfinite_json,
+            parse_float=_parse_finite_float,
+        )
     except Exception:
         return None
+
+
+_WIN_JOB_API_READY = False
+_WIN_K32: Any = None
+_WIN_NTDLL: Any = None
+_WIN_EXT_LIMIT_CLS: Any = None
+_WIN_CREATE_SUSPENDED = 0x00000004
+
+if os.name == "nt":
+    try:
+        import ctypes.wintypes as _wt
+
+        class _WinIoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _WinJobBasicLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", _wt.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", _wt.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", _wt.DWORD),
+                ("SchedulingClass", _wt.DWORD),
+            ]
+
+        class _WinJobExtLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _WinJobBasicLimitInfo),
+                ("IoInfo", _WinIoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _k32.CreateJobObjectW.argtypes = [_wt.LPVOID, _wt.LPCWSTR]
+        _k32.CreateJobObjectW.restype = _wt.HANDLE
+        _k32.SetInformationJobObject.argtypes = [_wt.HANDLE, ctypes.c_int, _wt.LPVOID, _wt.DWORD]
+        _k32.SetInformationJobObject.restype = _wt.BOOL
+        _k32.AssignProcessToJobObject.argtypes = [_wt.HANDLE, _wt.HANDLE]
+        _k32.AssignProcessToJobObject.restype = _wt.BOOL
+        _k32.TerminateJobObject.argtypes = [_wt.HANDLE, _wt.UINT]
+        _k32.TerminateJobObject.restype = _wt.BOOL
+        _k32.CloseHandle.argtypes = [_wt.HANDLE]
+        _k32.CloseHandle.restype = _wt.BOOL
+
+        _ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        _ntdll.NtResumeProcess.argtypes = [_wt.HANDLE]
+        _ntdll.NtResumeProcess.restype = ctypes.c_long
+
+        _WIN_K32 = _k32
+        _WIN_NTDLL = _ntdll
+        _WIN_EXT_LIMIT_CLS = _WinJobExtLimitInfo
+        _WIN_JOB_API_READY = True
+    except Exception:
+        _WIN_JOB_API_READY = False
+
+
+def _create_win_kill_job() -> int | None:
+    """Create a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE."""
+    if not _WIN_JOB_API_READY or _WIN_K32 is None or _WIN_EXT_LIMIT_CLS is None:
+        return None
+    try:
+        job = _WIN_K32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _WIN_EXT_LIMIT_CLS()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = _WIN_K32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        if not ok:
+            _WIN_K32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _assign_win_job(job: int | None, proc: subprocess.Popen[str]) -> bool:
+    if not job or not _WIN_JOB_API_READY or _WIN_K32 is None:
+        return False
+    try:
+        proc_handle = getattr(proc, "_handle", None)
+        if not proc_handle:
+            return False
+        return bool(_WIN_K32.AssignProcessToJobObject(job, int(proc_handle)))
+    except Exception:
+        return False
+
+
+def _resume_win_process(proc: subprocess.Popen[str]) -> bool:
+    if not _WIN_JOB_API_READY or _WIN_NTDLL is None:
+        return False
+    try:
+        proc_handle = getattr(proc, "_handle", None)
+        if not proc_handle:
+            return False
+        return int(_WIN_NTDLL.NtResumeProcess(int(proc_handle))) == 0
+    except Exception:
+        return False
+
+
+def _close_win_job(job: int | None) -> None:
+    if job and _WIN_JOB_API_READY and _WIN_K32 is not None:
+        try:
+            _WIN_K32.CloseHandle(job)
+        except Exception:
+            pass
+
+
+def _terminate_process_tree(
+    proc: subprocess.Popen[str],
+    *,
+    win_job: int | None = None,
+    win_job_assigned: bool = False,
+) -> bool:
+    """Force-terminate a timed-out subprocess AND its full descendant tree (Job Object on Windows)."""
+    terminated_tree = False
+    if os.name == "nt":
+        if win_job and win_job_assigned and _WIN_JOB_API_READY and _WIN_K32 is not None:
+            try:
+                if _WIN_K32.TerminateJobObject(win_job, 1):
+                    terminated_tree = True
+            except Exception:
+                pass
+        if not terminated_tree:
+            try:
+                tk = subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                    check=False,
+                )
+                terminated_tree = tk.returncode == 0
+            except Exception:
+                pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            terminated_tree = True
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=1)
+    except Exception:
+        pass
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+    return terminated_tree
 
 
 def run_mirasim_json(
@@ -272,23 +573,131 @@ def run_mirasim_json(
     strict: bool = False,
 ) -> tuple[int, Any, str, str]:
     cmd = [*mirasim_cmd, "ui-cli", "--port", str(port), *subargs]
-    try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-        )
-    except subprocess.TimeoutExpired:
-        return 124, None, "", f"timeout after {timeout_sec}s"
-    except OSError as exc:
-        return 127, None, "", str(exc)
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
 
-    parsed = parse_json_strict(proc.stdout) if strict else parse_json_any(proc.stdout)
-    return proc.returncode, parsed, proc.stdout.strip(), proc.stderr.strip()
+    win_job = _create_win_kill_job() if os.name == "nt" else None
+    use_suspended = bool(os.name == "nt" and win_job is not None and _WIN_JOB_API_READY)
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if use_suspended:
+            flags |= _WIN_CREATE_SUSPENDED
+        popen_kwargs["creationflags"] = flags
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    win_job_assigned = False
+    try:
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        except (OSError, ValueError) as exc:
+            return 127, None, "", str(exc)
+
+        if use_suspended:
+            # Atomic containment: assign process to Job Object BEFORE any instruction runs
+            win_job_assigned = _assign_win_job(win_job, proc)
+            if not win_job_assigned:
+                _terminate_process_tree(proc, win_job=win_job, win_job_assigned=False)
+                return 127, None, "", "failed to assign suspended process to Windows Job Object (blocked fail-closed)"
+            if not _resume_win_process(proc):
+                _terminate_process_tree(proc, win_job=win_job, win_job_assigned=True)
+                return 127, None, "", "failed to resume suspended process after Job Object assignment"
+        elif win_job is not None:
+            win_job_assigned = _assign_win_job(win_job, proc)
+
+        try:
+            stdout_s, stderr_s = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            killed = _terminate_process_tree(proc, win_job=win_job, win_job_assigned=win_job_assigned)
+            kill_note = "" if killed else " (descendant kill unconfirmed)"
+            return 124, None, "", f"timeout after {timeout_sec}s{kill_note}"
+        except Exception as exc:
+            _terminate_process_tree(proc, win_job=win_job, win_job_assigned=win_job_assigned)
+            return 127, None, "", f"{type(exc).__name__}: {exc}"
+    finally:
+        _close_win_job(win_job)
+
+    stdout_s = stdout_s or ""
+    stderr_s = stderr_s or ""
+    parsed = parse_json_strict(stdout_s) if strict else parse_json_any(stdout_s)
+    return int(proc.returncode if proc.returncode is not None else 1), parsed, stdout_s.strip(), stderr_s.strip()
+
+
+def _extract_sessions_list_strict(parsed: Any) -> tuple[list[Any] | None, str | None]:
+    """Validate `sessions --full` JSON payload fail-closed against error envelopes."""
+    if isinstance(parsed, list):
+        return parsed, None
+    if isinstance(parsed, dict):
+        if "ok" in parsed and parsed["ok"] is not True:
+            return None, f"sessions response envelope reported ok={parsed['ok']!r}"
+        if "success" in parsed and parsed["success"] is not True:
+            return None, f"sessions response envelope reported success={parsed['success']!r}"
+        err_val = parsed.get("error")
+        if err_val is not None and err_val != "":
+            return None, f"sessions response envelope reported error={err_val!r}"
+        if isinstance(parsed.get("sessions"), list):
+            return parsed["sessions"], None
+    return None, "invalid JSON schema from `sessions --full`"
+
+
+def _list_workspace_sessions(
+    mirasim_cmd: list[str],
+    port: int,
+    ws_display: str,
+    *,
+    timeout_sec: int,
+    source: str = "all",
+) -> tuple[int, list[Any] | None, str]:
+    """Fetch workspace sessions for explicit `source` (`all` or `managed`) with strict envelope validation."""
+    subargs = ["sessions", "--cwd", ws_display]
+    if source == "managed":
+        subargs.extend(["--source", "managed"])
+    subargs.append("--full")
+    rc, parsed, out_s, err_s = run_mirasim_json(
+        mirasim_cmd,
+        port,
+        subargs,
+        timeout_sec=timeout_sec,
+        strict=True,
+    )
+    if rc != 0:
+        return rc, None, err_s or out_s or "failed to list sessions"
+    rows, schema_err = _extract_sessions_list_strict(parsed)
+    if schema_err is not None or rows is None:
+        return 0, None, schema_err or "invalid JSON schema from `sessions --full`"
+    return 0, rows, ""
+
+
+def _probe_delete_info(
+    mirasim_cmd: list[str],
+    port: int,
+    skey: str,
+    *,
+    timeout_sec: int,
+    max_timeout_retries: int = DELETE_INFO_TIMEOUT_RETRIES,
+) -> tuple[int, Any, str, str]:
+    """Read-only `session delete-info` probe with bounded retry strictly on timeout (rc=124)."""
+    attempts = 1 + max(0, int(max_timeout_retries))
+    last_res: tuple[int, Any, str, str] = (1, None, "", "delete-info not executed")
+    for attempt in range(attempts):
+        last_res = run_mirasim_json(
+            mirasim_cmd,
+            port,
+            ["session", "delete-info", "--session", skey],
+            timeout_sec=timeout_sec,
+            strict=True,
+        )
+        if last_res[0] != 124:
+            return last_res
+        if attempt + 1 < attempts:
+            time.sleep(DELETE_INFO_RETRY_BACKOFF_SEC)
+    return last_res
 
 
 def _extract_card_id_from_stem(stem: str) -> str:
@@ -1060,11 +1469,34 @@ _LEDGER_STR_FIELDS: tuple[str, ...] = (
 )
 
 
-def _record_matches_workspace(rec: dict[str, Any], ws_canon_norm: str) -> bool:
+def _record_matches_workspace(
+    rec: dict[str, Any],
+    ws_canon_norm: str,
+    norm_cache: dict[str, str | None] | None = None,
+) -> bool:
+    ws_is_unc = ws_canon_norm.startswith("\\\\") or ws_canon_norm.startswith("//")
     for key in _LEDGER_WORKSPACE_FIELDS:
         val = rec.get(key)
         if isinstance(val, str) and val.strip():
-            if norm_canonical(val.strip()) == ws_canon_norm:
+            raw = val.strip()
+            if "\x00" in raw:
+                continue
+            # Fast-path: on Windows, a UNC path never resolves to a local drive-letter canonical path
+            if os.name == "nt" and not ws_is_unc and (raw.startswith("\\\\") or raw.startswith("//")):
+                continue
+            # Fast-path exact string match avoids redundant filesystem/network resolve
+            if os.path.normcase(os.path.normpath(raw)) == ws_canon_norm:
+                return True
+            if norm_cache is not None and raw in norm_cache:
+                resolved = norm_cache[raw]
+            else:
+                try:
+                    resolved = norm_canonical(raw)
+                except (OSError, ValueError):
+                    resolved = None
+                if norm_cache is not None:
+                    norm_cache[raw] = resolved
+            if resolved == ws_canon_norm:
                 return True
     return False
 
@@ -1073,17 +1505,19 @@ def _first_nonempty_str(obj: dict[str, Any], *keys: str) -> str | None:
     for k in keys:
         val = obj.get(k)
         if isinstance(val, str) and val.strip():
-            return val.strip()
+            return val
     return None
 
 
 def _validate_ledger_fields(obj: dict[str, Any], label: str) -> str | None:
-    """Fail-closed type check on every present workspace/binding/identity/status key (no short-circuit)."""
+    """Fail-closed type & NUL-byte check on every present workspace/binding/identity/status key."""
     for field in _LEDGER_STR_FIELDS:
         if field in obj:
             val = obj[field]
             if val is not None and not isinstance(val, str):
                 return f"ledger record {label}.{field} must be string or null, got {type(val).__name__}"
+            if isinstance(val, str) and "\x00" in val:
+                return f"ledger record {label}.{field} contains embedded NUL byte"
     return None
 
 
@@ -1142,6 +1576,8 @@ def load_workspace_ledgers(
     state_dir: Path,
     dispatch_override: str | None,
     review_override: str | None,
+    *,
+    norm_cache: dict[str, str | None] | None = None,
 ) -> tuple[dict[str, list[LedgerEntry]], dict[str, list[LedgerEntry]], list[str], list[dict[str, Any]]]:
     """Load dispatch & review ledgers scoped strictly to this workspace (fail-closed on corruption).
 
@@ -1167,6 +1603,8 @@ def load_workspace_ledgers(
 
     by_skey: dict[str, list[LedgerEntry]] = {}
     by_cref: dict[str, list[LedgerEntry]] = {}
+    if norm_cache is None:
+        norm_cache = {}
     loaded_paths: list[str] = []
     ledger_errors: list[dict[str, Any]] = []
 
@@ -1197,7 +1635,12 @@ def load_workspace_ledgers(
             return
         try:
             raw_bytes = path.read_bytes()
-            data = json.loads(raw_bytes.decode("utf-8-sig"))
+            data = json.loads(
+                raw_bytes.decode("utf-8-sig"),
+                object_pairs_hook=_strict_no_duplicate_keys,
+                parse_constant=_reject_nonfinite_json,
+                parse_float=_parse_finite_float,
+            )
         except Exception as exc:
             _record_corrupt(path, kind, f"{type(exc).__name__}: {exc}")
             return
@@ -1209,7 +1652,7 @@ def load_workspace_ledgers(
 
         loaded_paths.append(str(path))
         for fp, rec in records:
-            if not _record_matches_workspace(rec, ws_canon_norm):
+            if not _record_matches_workspace(rec, ws_canon_norm, norm_cache):
                 continue
             card_id_raw = rec.get("card_id") or rec.get("card")
             card_id = str(card_id_raw).strip() if isinstance(card_id_raw, str) and card_id_raw.strip() else None
@@ -1293,8 +1736,11 @@ def match_session_to_ledger(
         if entry not in matched:
             matched.append(entry)
 
-    skey = str(sess.get("sessionKey") or "").strip()
-    if skey and skey in by_skey:
+    raw_skey = sess.get("sessionKey")
+    skey, skey_err = _validate_session_key(raw_skey)
+    if skey_err is not None or skey is None:
+        return matched
+    if skey in by_skey:
         for e in by_skey[skey]:
             _add(e)
 
@@ -1339,40 +1785,141 @@ def parse_card_filters(raw_cards: list[str] | None) -> list[str]:
     return out
 
 
+def _extract_spawned_from_info(item: dict[str, Any]) -> tuple[str, list[str], str | None]:
+    """Extract parent sessionKey from top-level `spawnedFrom` and/or nested `spawned.from`.
+
+    Returns `(resolved_parent, all_referenced_parents, conflict_detail)`.
+    Fail-closed on:
+      - conflicting non-empty `spawnedFrom` vs `spawned.from` (protects both parents),
+      - malformed non-string/non-null `spawnedFrom`,
+      - malformed non-dict/non-null `spawned`,
+      - malformed non-string/non-null `spawned.from`.
+    In all malformed/conflict cases, any valid parent reference on the other side is still
+    returned in `all_referenced_parents` so parent protection remains intact.
+    """
+    raw_top = item.get("spawnedFrom")
+    malformed_parts: list[str] = []
+    if raw_top is None:
+        top_s = ""
+    elif isinstance(raw_top, str):
+        top_s = raw_top.strip()
+    else:
+        top_s = ""
+        malformed_parts.append(f"spawnedFrom={raw_top!r} ({type(raw_top).__name__})")
+
+    sp_obj = item.get("spawned")
+    if sp_obj is None:
+        nest_s = ""
+    elif isinstance(sp_obj, dict):
+        raw_nested = sp_obj.get("from")
+        if raw_nested is None:
+            nest_s = ""
+        elif isinstance(raw_nested, str):
+            nest_s = raw_nested.strip()
+        else:
+            nest_s = ""
+            malformed_parts.append(f"spawned.from={raw_nested!r} ({type(raw_nested).__name__})")
+    else:
+        nest_s = ""
+        malformed_parts.append(f"spawned={sp_obj!r} ({type(sp_obj).__name__})")
+
+    refs: list[str] = []
+    if top_s:
+        refs.append(top_s)
+    if nest_s and nest_s not in refs:
+        refs.append(nest_s)
+
+    if malformed_parts:
+        return (
+            "",
+            refs,
+            f"malformed parent reference field(s): {', '.join(malformed_parts)} (fail-closed)",
+        )
+
+    if top_s and nest_s and top_s != nest_s:
+        return (
+            "",
+            refs,
+            f"conflicting parent references: spawnedFrom={top_s!r} != spawned.from={nest_s!r} (fail-closed)",
+        )
+    return (top_s or nest_s), refs, None
+
+
 def check_terminal_state(sess: dict[str, Any]) -> tuple[bool, str, str]:
     """Guardrail 2: fail-closed terminal state validation."""
-    if bool(sess.get("running")) is True:
-        return False, "active_session", "session has running=True"
-    if bool(sess.get("streaming")) is True:
-        return False, "active_session", "session has streaming=True"
-    if sess.get("settled") is False:
-        return False, "unsettled_session", "session has settled=False"
+    running_raw = sess.get("running")
+    if running_raw is not None and running_raw is not False:
+        return (
+            False,
+            "active_session",
+            f"session has running={running_raw!r} (expected False or omitted; fail-closed)",
+        )
+    streaming_raw = sess.get("streaming")
+    if streaming_raw is not None and streaming_raw is not False:
+        return (
+            False,
+            "active_session",
+            f"session has streaming={streaming_raw!r} (expected False or omitted; fail-closed)",
+        )
+    settled_raw = sess.get("settled")
+    if settled_raw is not None and settled_raw is not True:
+        return (
+            False,
+            "unsettled_session",
+            f"session has settled={settled_raw!r} (expected True or omitted; fail-closed)",
+        )
 
     for inter_key in ("interactions", "pendingInteractions"):
         val = sess.get(inter_key)
         if val:
             return False, "pending_interactions", f"session has non-empty {inter_key}"
 
-    run_state = str(sess.get("runState") or "").strip().lower()
-    if run_state:
-        if (
-            run_state in ACTIVE_RUN_STATES
-            or "running" in run_state
-            or "stream" in run_state
-            or "active" in run_state
-        ):
-            return False, "active_run_state", f"session runState={run_state!r} indicates active execution"
+    run_state_raw = sess.get("runState")
+    run_state = ""
+    if run_state_raw is not None:
+        if not isinstance(run_state_raw, str):
+            return (
+                False,
+                "non_terminal_run_state",
+                f"session runState={run_state_raw!r} is non-string (fail-closed)",
+            )
+        run_state = run_state_raw.strip().lower()
+        if run_state:
+            if (
+                run_state in ACTIVE_RUN_STATES
+                or "running" in run_state
+                or "stream" in run_state
+                or "active" in run_state
+            ):
+                return False, "active_run_state", f"session runState={run_state!r} indicates active execution"
+            if run_state not in TERMINAL_PHASES:
+                return (
+                    False,
+                    "non_terminal_run_state",
+                    f"session runState={run_state_raw!r} is not in allowed terminal states {sorted(TERMINAL_PHASES)}",
+                )
 
     phase_raw = sess.get("phase")
-    phase = str(phase_raw).strip().lower() if isinstance(phase_raw, str) else ""
-    if phase not in TERMINAL_PHASES:
-        return (
-            False,
-            "non_terminal_phase",
-            f"session phase={phase_raw!r} is not in allowed terminal phases {sorted(TERMINAL_PHASES)}",
-        )
+    if phase_raw is not None:
+        phase = phase_raw.strip().lower() if isinstance(phase_raw, str) else ""
+        if phase not in TERMINAL_PHASES:
+            return (
+                False,
+                "non_terminal_phase",
+                f"session phase={phase_raw!r} is not in allowed terminal phases {sorted(TERMINAL_PHASES)}",
+            )
+        detail = f"phase={phase}, runState={run_state}" if run_state else f"phase={phase}"
+        return True, "terminal", detail
 
-    return True, "terminal", f"phase={phase}"
+    # Modern Mirasim `sessions --full` omits `phase` for finished sessions while reporting terminal `runState`
+    if run_state in TERMINAL_PHASES:
+        return True, "terminal", f"runState={run_state}"
+
+    return (
+        False,
+        "non_terminal_phase",
+        f"session phase=None and runState={run_state_raw!r} are not in allowed terminal phases {sorted(TERMINAL_PHASES)}",
+    )
 
 
 def evaluate_usefulness(
@@ -1551,11 +2098,12 @@ def _collect_current_sessions(cli_values: list[str] | None) -> set[str]:
     return keys
 
 
-def _infer_argv_meta(raw_argv: list[str]) -> tuple[str, str, bool, str | None]:
+def _infer_argv_meta(raw_argv: list[str]) -> tuple[str, str, bool, str | None, str | None]:
     mode = "apply" if "--apply" in raw_argv else "dry-run"
     action = "delete"
     purge_native = "--purge-native" in raw_argv
     workspace: str | None = None
+    source: str | None = "all"
     for i, tok in enumerate(raw_argv):
         if tok == "--action" and i + 1 < len(raw_argv):
             cand = raw_argv[i + 1].strip()
@@ -1569,7 +2117,15 @@ def _infer_argv_meta(raw_argv: list[str]) -> tuple[str, str, bool, str | None]:
             workspace = raw_argv[i + 1]
         elif tok.startswith("--workspace="):
             workspace = tok.split("=", 1)[1]
-    return mode, action, purge_native, workspace
+        elif tok == "--source":
+            if i + 1 < len(raw_argv) and raw_argv[i + 1].strip() in VALID_SESSION_SOURCES:
+                source = raw_argv[i + 1].strip()
+            else:
+                source = None
+        elif tok.startswith("--source="):
+            cand_s = tok.split("=", 1)[1].strip()
+            source = cand_s if cand_s in VALID_SESSION_SOURCES else None
+    return mode, action, purge_native, workspace, source
 
 
 def _emit_audit_error(
@@ -1583,15 +2139,20 @@ def _emit_audit_error(
     detail: str,
     returncode: int,
     reason: str | None = None,
+    host_returncode: int | None = None,
+    source: str | None = None,
 ) -> int:
     err_entry: dict[str, Any] = {"stage": stage, "returncode": returncode, "detail": detail}
     if reason:
         err_entry["reason"] = reason
-    err_payload = {
+    if host_returncode is not None:
+        err_entry["host_returncode"] = host_returncode
+    err_payload: dict[str, Any] = {
         "ok": False,
         "mode": mode,
         "action": action,
         "purge_native": bool(purge_native),
+        "source": source,
         "workspace": workspace,
         "workspace_canonical": workspace_canonical,
         "summary": {"scanned": 0, "candidates": 0, "executed": 0, "protected": 0, "errors": 1},
@@ -1600,13 +2161,14 @@ def _emit_audit_error(
         "protected": [],
         "errors": [err_entry],
     }
-    print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+    print(json.dumps(err_payload, ensure_ascii=False, indent=2, allow_nan=False))
     return returncode if returncode != 0 else 1
 
 
 def build_parser() -> AuditArgumentParser:
     p = AuditArgumentParser(
-        description="Workspace-scoped Mirasim child-session lifecycle manager with 5 fail-closed guardrails."
+        description="Workspace-scoped Mirasim child-session lifecycle manager with 5 fail-closed guardrails.",
+        allow_abbrev=False,
     )
     p.add_argument("--workspace", required=True, help="Target workspace directory (REQUIRED, single-workspace scope)")
 
@@ -1655,6 +2217,30 @@ def build_parser() -> AuditArgumentParser:
         default=False,
         help="Expand mapped drive paths to UNC for --cwd (default False: preserve X:\\...)",
     )
+    p.add_argument(
+        "--timeout",
+        type=int,
+        default=CLI_TIMEOUT_SEC,
+        help=f"Per-session CLI timeout in seconds for delete-info/delete/archive (default {CLI_TIMEOUT_SEC}, range {MIN_TIMEOUT_SEC}-{MAX_TIMEOUT_SEC})",
+    )
+    p.add_argument(
+        "--list-timeout",
+        type=int,
+        default=None,
+        help=f"Timeout in seconds for `sessions --full` listing (default max({LIST_SESSIONS_TIMEOUT_SEC}, --timeout), range {MIN_TIMEOUT_SEC}-{MAX_TIMEOUT_SEC})",
+    )
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_DELETE_INFO_WORKERS,
+        help=f"Concurrent worker threads for read-only `session delete-info` probes (default {DEFAULT_DELETE_INFO_WORKERS}, range 1-{MAX_DELETE_INFO_WORKERS})",
+    )
+    p.add_argument(
+        "--source",
+        choices=VALID_SESSION_SOURCES,
+        default="all",
+        help="Session listing source scope: 'all' (default, full cross-source parent visibility) or 'managed' (Mira-managed sessions only, skips agent-native transcript scan)",
+    )
     return p
 
 
@@ -1664,7 +2250,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser.parse_args(raw_argv)
     except _CliParseError as exc:
-        mode_i, action_i, purge_i, ws_i = _infer_argv_meta(raw_argv)
+        mode_i, action_i, purge_i, ws_i, src_i = _infer_argv_meta(raw_argv)
         return _emit_audit_error(
             mode=mode_i,
             action=action_i,
@@ -1674,6 +2260,7 @@ def main(argv: list[str] | None = None) -> int:
             stage="parse_args",
             detail=exc.message,
             returncode=exc.returncode,
+            source=src_i,
         )
 
     mode = "apply" if args.apply else "dry-run"
@@ -1688,9 +2275,10 @@ def main(argv: list[str] | None = None) -> int:
             stage="validate_args",
             detail="--purge-native 仅适用于 --action delete，不可与 --action archive 同用。",
             returncode=2,
+            source=args.source,
         )
 
-    if not isinstance(args.workspace, str) or not args.workspace.strip():
+    if not isinstance(args.workspace, str) or not args.workspace.strip() or _has_embedded_nul(args.workspace):
         return _emit_audit_error(
             mode=mode,
             action=args.action,
@@ -1698,9 +2286,29 @@ def main(argv: list[str] | None = None) -> int:
             workspace=args.workspace if isinstance(args.workspace, str) else None,
             workspace_canonical=None,
             stage="validate_args",
-            detail="--workspace 不能为空或纯空白路径（拒绝静默回退到当前工作目录）。",
+            detail="--workspace 不能为空、纯空白或包含非法 NUL 字节（拒绝静默回退到当前工作目录）。",
             returncode=2,
+            source=args.source,
         )
+
+    for _flag_name, _flag_val in (
+        ("--state-dir", args.state_dir),
+        ("--dispatch-ledger", args.dispatch_ledger),
+        ("--review-ledger", args.review_ledger),
+        ("--mirasim-bin", args.mirasim_bin),
+    ):
+        if _has_embedded_nul(_flag_val):
+            return _emit_audit_error(
+                mode=mode,
+                action=args.action,
+                purge_native=bool(args.purge_native),
+                workspace=args.workspace.strip(),
+                workspace_canonical=None,
+                stage="validate_args",
+                detail=f"{_flag_name} 包含非法 NUL 字节。",
+                returncode=2,
+                source=args.source,
+            )
 
     if not (1 <= int(args.port) <= 65535):
         return _emit_audit_error(
@@ -1712,11 +2320,68 @@ def main(argv: list[str] | None = None) -> int:
             stage="validate_args",
             detail=f"--port 须位于 1–65535 之间：{args.port}",
             returncode=2,
+            source=args.source,
         )
 
-    ws_display = display_path(args.workspace.strip(), expand_unc=bool(args.expand_unc))
-    ws_path = Path(ws_display)
-    if not ws_path.is_dir():
+    op_timeout = int(args.timeout)
+    if not (MIN_TIMEOUT_SEC <= op_timeout <= MAX_TIMEOUT_SEC):
+        return _emit_audit_error(
+            mode=mode,
+            action=args.action,
+            purge_native=bool(args.purge_native),
+            workspace=args.workspace.strip(),
+            workspace_canonical=None,
+            stage="validate_args",
+            detail=f"--timeout 须位于 {MIN_TIMEOUT_SEC}–{MAX_TIMEOUT_SEC} 秒之间：{args.timeout}",
+            returncode=2,
+            source=args.source,
+        )
+
+    list_timeout = max(LIST_SESSIONS_TIMEOUT_SEC, op_timeout) if args.list_timeout is None else int(args.list_timeout)
+    if not (MIN_TIMEOUT_SEC <= list_timeout <= MAX_TIMEOUT_SEC):
+        return _emit_audit_error(
+            mode=mode,
+            action=args.action,
+            purge_native=bool(args.purge_native),
+            workspace=args.workspace.strip(),
+            workspace_canonical=None,
+            stage="validate_args",
+            detail=f"--list-timeout 须位于 {MIN_TIMEOUT_SEC}–{MAX_TIMEOUT_SEC} 秒之间：{args.list_timeout}",
+            returncode=2,
+            source=args.source,
+        )
+
+    di_workers = int(args.workers)
+    if not (1 <= di_workers <= MAX_DELETE_INFO_WORKERS):
+        return _emit_audit_error(
+            mode=mode,
+            action=args.action,
+            purge_native=bool(args.purge_native),
+            workspace=args.workspace.strip(),
+            workspace_canonical=None,
+            stage="validate_args",
+            detail=f"--workers 须位于 1–{MAX_DELETE_INFO_WORKERS} 之间：{args.workers}",
+            returncode=2,
+            source=args.source,
+        )
+
+    try:
+        ws_display = display_path(args.workspace.strip(), expand_unc=bool(args.expand_unc))
+        ws_path = Path(ws_display)
+        ws_is_dir = ws_path.is_dir()
+    except (OSError, ValueError) as exc:
+        return _emit_audit_error(
+            mode=mode,
+            action=args.action,
+            purge_native=bool(args.purge_native),
+            workspace=args.workspace.strip(),
+            workspace_canonical=None,
+            stage="validate_workspace",
+            detail=f"工作区路径非法：{exc}",
+            returncode=1,
+            source=args.source,
+        )
+    if not ws_is_dir:
         return _emit_audit_error(
             mode=mode,
             action=args.action,
@@ -1726,6 +2391,7 @@ def main(argv: list[str] | None = None) -> int:
             stage="validate_workspace",
             detail=f"工作区目录不存在：{ws_display}",
             returncode=1,
+            source=args.source,
         )
 
     ws_canon = canonical_path(ws_display)
@@ -1743,17 +2409,20 @@ def main(argv: list[str] | None = None) -> int:
             detail=str(exc),
             returncode=2,
             reason="invalid_card_filter",
+            source=args.source,
         )
     current_sessions = _collect_current_sessions(args.current_session)
 
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else DEFAULT_STATE_DIR
 
     # Load workspace-scoped ledgers BEFORE any host calls (fail-closed on any corrupted ledger)
+    ledger_norm_cache: dict[str, str | None] = {}
     by_skey, by_cref, _loaded_ledgers, ledger_errors = load_workspace_ledgers(
         ws_canon_norm,
         state_dir,
         args.dispatch_ledger,
         args.review_ledger,
+        norm_cache=ledger_norm_cache,
     )
     if ledger_errors:
         err_payload = {
@@ -1761,6 +2430,7 @@ def main(argv: list[str] | None = None) -> int:
             "mode": mode,
             "action": args.action,
             "purge_native": bool(args.purge_native),
+            "source": args.source,
             "workspace": ws_display,
             "workspace_canonical": ws_canon,
             "summary": {
@@ -1775,7 +2445,7 @@ def main(argv: list[str] | None = None) -> int:
             "protected": [],
             "errors": ledger_errors,
         }
-        print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+        print(json.dumps(err_payload, ensure_ascii=False, indent=2, allow_nan=False))
         return 1
 
     try:
@@ -1791,18 +2461,22 @@ def main(argv: list[str] | None = None) -> int:
             stage="resolve_mirasim_cli",
             detail=detail,
             returncode=1,
+            source=args.source,
         )
 
     # Load workspace card statuses
     card_map = scan_workspace_cards(ws_path)
 
-    # Fetch live sessions for this workspace using display path (preserves X:\... unless --expand-unc)
-    rc, parsed_sessions, out_s, err_s = run_mirasim_json(
+    # Fetch live sessions for this workspace using display path (preserves X:\... unless --expand-unc).
+    # Defaults to `--source all` (complete cross-source parent visibility) with generous list timeout.
+    list_rc, raw_sessions, list_err = _list_workspace_sessions(
         mirasim_cmd,
         int(args.port),
-        ["sessions", "--cwd", ws_display, "--full"],
+        ws_display,
+        timeout_sec=list_timeout,
+        source=args.source,
     )
-    if rc != 0:
+    if raw_sessions is None:
         return _emit_audit_error(
             mode=mode,
             action=args.action,
@@ -1810,24 +2484,10 @@ def main(argv: list[str] | None = None) -> int:
             workspace=ws_display,
             workspace_canonical=ws_canon,
             stage="list_sessions",
-            detail=err_s or out_s or "failed to list sessions",
+            detail=list_err or "failed to list sessions",
             returncode=1,
-        )
-
-    if isinstance(parsed_sessions, list):
-        raw_sessions = parsed_sessions
-    elif isinstance(parsed_sessions, dict) and isinstance(parsed_sessions.get("sessions"), list):
-        raw_sessions = parsed_sessions["sessions"]
-    else:
-        return _emit_audit_error(
-            mode=mode,
-            action=args.action,
-            purge_native=bool(args.purge_native),
-            workspace=ws_display,
-            workspace_canonical=ws_canon,
-            stage="list_sessions",
-            detail="invalid JSON schema from `sessions --full`",
-            returncode=1,
+            host_returncode=list_rc,
+            source=args.source,
         )
 
     candidates: list[dict[str, Any]] = []
@@ -1835,266 +2495,636 @@ def main(argv: list[str] | None = None) -> int:
     protected: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
-    def _protect(skey: str | None, reason: str, detail: str, card: str | None, phase: str | None) -> None:
-        protected.append({
+    # Slot maps indexed strictly by original raw_sessions position (0..len-1) for 100% deterministic ordering
+    raw_protected: dict[int, dict[str, Any]] = {}
+    raw_candidates: dict[int, dict[str, Any]] = {}
+
+    def _slot_protect(
+        raw_idx: int,
+        skey: str | None,
+        reason: str,
+        detail: str,
+        card: str | None,
+        phase: str | None,
+        run_state: Any = None,
+    ) -> None:
+        raw_protected[raw_idx] = {
             "sessionKey": skey,
             "reason": reason,
             "detail": detail,
             "card": card,
             "phase": phase,
-        })
+            "runState": run_state,
+        }
 
-    # Audit malformed/duplicate entries instead of silently dropping them, and collect all parent sessionKeys
-    sessions: list[dict[str, Any]] = []
-    seen_skeys: set[str] = set()
-    duplicate_skeys: set[str] = set()
-    parent_keys: set[str] = set()
-    for idx, item in enumerate(raw_sessions):
-        if not isinstance(item, dict):
-            _protect(
-                None,
-                "malformed_session_entry",
-                f"raw_sessions[{idx}] is not a JSON object (type={type(item).__name__})",
-                None,
-                None,
-            )
-            continue
-        sp_from = item.get("spawnedFrom")
-        if isinstance(sp_from, str) and sp_from.strip():
-            parent_keys.add(sp_from.strip())
-        raw_skey = item.get("sessionKey")
-        skey = raw_skey.strip() if isinstance(raw_skey, str) else ""
-        item_phase = str(item.get("phase")).strip() if item.get("phase") is not None else None
-        if not skey:
-            _protect(
-                None,
-                "malformed_session_entry",
-                f"raw_sessions[{idx}] missing non-empty string sessionKey (value={raw_skey!r})",
-                None,
-                item_phase,
-            )
-            continue
-        if skey in seen_skeys:
-            duplicate_skeys.add(skey)
-            _protect(
-                skey,
-                "malformed_session_entry",
-                f"raw_sessions[{idx}] duplicates earlier sessionKey {skey!r} (fail-closed)",
-                None,
-                item_phase,
-            )
-            continue
-        seen_skeys.add(skey)
-        sessions.append(item)
-
-    for sess in sessions:
-        skey = str(sess.get("sessionKey") or "").strip()
+    def _evaluate_in_memory(
+        sess: dict[str, Any],
+        skey: str,
+        *,
+        eval_parent_keys: set[str],
+        eval_duplicate_skeys: set[str],
+        eval_by_skey: dict[str, list[LedgerEntry]],
+        eval_by_cref: dict[str, list[LedgerEntry]],
+        eval_card_map: dict[str, CardStatusInfo],
+    ) -> tuple[bool, dict[str, Any]]:
+        """Run Guardrails 1-3 on a single valid session dict (shared by Stage 1 and Stage 2.5 re-verify)."""
         phase_val = str(sess.get("phase")).strip() if sess.get("phase") is not None else None
-        raw_sp = sess.get("spawnedFrom")
-        spawned_from = raw_sp.strip() if isinstance(raw_sp, str) else ""
-        matched_entries = match_session_to_ledger(
-            sess,
-            by_skey,
-            by_cref,
-        )
+        run_state_val = sess.get("runState")
+        spawned_from, _, sp_conflict = _extract_spawned_from_info(sess)
+        matched_entries = match_session_to_ledger(sess, eval_by_skey, eval_by_cref)
         quoted_refs = _extract_quoted_refs(sess)
         first_card = next((e.card_id for e in matched_entries if e.card_id), None)
 
-        if skey in duplicate_skeys:
-            _protect(
-                skey,
-                "malformed_session_entry",
-                f"sessionKey {skey!r} appeared multiple times in session listing (fail-closed)",
-                first_card,
-                phase_val,
-            )
-            continue
+        if skey in eval_duplicate_skeys:
+            return False, {
+                "sessionKey": skey,
+                "reason": "malformed_session_entry",
+                "detail": f"sessionKey {skey!r} appeared multiple times in session listing (fail-closed)",
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
 
         # Guardrail 1a: self-protection (protects BOTH --current-session AND MIRASIM_SESSION_KEY)
         if skey in current_sessions:
-            _protect(
-                skey,
-                "current_session",
-                "matches protected current session identity (--current-session / MIRASIM_SESSION_KEY)",
-                first_card,
-                phase_val,
-            )
-            continue
+            return False, {
+                "sessionKey": skey,
+                "reason": "current_session",
+                "detail": "matches protected current session identity (--current-session / MIRASIM_SESSION_KEY)",
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
 
         # Guardrail 1b: parent-session protection
-        if skey in parent_keys:
-            _protect(skey, "is_parent_session", "referenced as spawnedFrom parent by another session", first_card, phase_val)
-            continue
+        if skey in eval_parent_keys:
+            return False, {
+                "sessionKey": skey,
+                "reason": "is_parent_session",
+                "detail": "referenced as spawnedFrom parent by another session",
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
 
-        # Guardrail 1c: strict canonical workspace match
+        # Guardrail 1c: strict canonical workspace match (reject embedded NUL / invalid path fail-closed)
         s_workdir = sess.get("workdir")
         if not isinstance(s_workdir, str) or not s_workdir.strip():
-            _protect(skey, "other_workspace", "session missing workdir", first_card, phase_val)
-            continue
-        if norm_canonical(s_workdir.strip()) != ws_canon_norm:
-            _protect(
-                skey,
-                "other_workspace",
-                f"session workdir {s_workdir!r} != target workspace {ws_canon!r}",
-                first_card,
-                phase_val,
-            )
-            continue
+            return False, {
+                "sessionKey": skey,
+                "reason": "other_workspace",
+                "detail": "session missing workdir",
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
+        if "\x00" in s_workdir:
+            return False, {
+                "sessionKey": skey,
+                "reason": "malformed_session_entry",
+                "detail": "session workdir contains embedded NUL byte (fail-closed)",
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
+        try:
+            s_workdir_norm = norm_canonical(s_workdir.strip())
+        except (OSError, ValueError) as exc:
+            return False, {
+                "sessionKey": skey,
+                "reason": "malformed_session_entry",
+                "detail": f"session workdir invalid path ({exc}; fail-closed)",
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
+        if s_workdir_norm != ws_canon_norm:
+            return False, {
+                "sessionKey": skey,
+                "reason": "other_workspace",
+                "detail": f"session workdir {s_workdir!r} != target workspace {ws_canon!r}",
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
+
+        # Guardrail 1c2: explicit source conflict check when `--source managed` is requested (rejects explicit null too)
+        if args.source == "managed" and "source" in sess:
+            sess_src = sess.get("source")
+            if sess_src != "managed":
+                return False, {
+                    "sessionKey": skey,
+                    "reason": "source_mismatch",
+                    "detail": f"session carries explicit source={sess_src!r} while --source managed was requested (fail-closed)",
+                    "card": first_card,
+                    "phase": phase_val,
+                    "runState": run_state_val,
+                }
 
         # Guardrail 1d: spawned-child ONLY (strictly protect ALL top-level sessions without spawnedFrom)
+        if sp_conflict:
+            return False, {
+                "sessionKey": skey,
+                "reason": "spawned_from_conflict",
+                "detail": sp_conflict,
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
         if not spawned_from:
-            _protect(
-                skey,
-                "top_level_session",
-                "session has no spawnedFrom (top-level sessions are strictly protected even if referenced in workspace ledgers)",
-                first_card,
-                phase_val,
-            )
-            continue
+            return False, {
+                "sessionKey": skey,
+                "reason": "top_level_session",
+                "detail": "session has no spawnedFrom (top-level sessions are strictly protected even if referenced in workspace ledgers)",
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
 
         # Guardrail 2: terminal state ONLY
         is_term, term_reason, term_detail = check_terminal_state(sess)
         if not is_term:
-            _protect(skey, term_reason, term_detail, first_card, phase_val)
-            continue
+            return False, {
+                "sessionKey": skey,
+                "reason": term_reason,
+                "detail": term_detail,
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
 
         if args.action == "archive" and bool(sess.get("archived")) is True:
-            _protect(skey, "already_archived", "session is already archived", first_card, phase_val)
-            continue
+            return False, {
+                "sessionKey": skey,
+                "reason": "already_archived",
+                "detail": "session is already archived",
+                "card": first_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
 
         # Guardrail 3: definitely useless ONLY (--card narrows scope only, never bypasses safety)
         eligible, use_reason, use_detail, resolved_card = evaluate_usefulness(
             matched_entries,
-            card_map,
+            eval_card_map,
             cards_filter,
             quoted_refs=quoted_refs,
         )
         if not eligible:
-            _protect(skey, use_reason, use_detail, resolved_card, phase_val)
-            continue
+            return False, {
+                "sessionKey": skey,
+                "reason": use_reason,
+                "detail": use_detail,
+                "card": resolved_card,
+                "phase": phase_val,
+                "runState": run_state_val,
+            }
 
-        # Guardrail 4: worktree protection via `session delete-info` + listing-item cross-check (BOTH dry-run and apply!)
-        list_wt_evidence = _session_item_worktree_evidence(sess)
-        di_rc, di_parsed, di_out, di_err = run_mirasim_json(
-            mirasim_cmd,
-            int(args.port),
-            ["session", "delete-info", "--session", skey],
-            strict=True,
+        entry_sig = tuple(
+            sorted(
+                (e.kind, e.fp, e.card_id or "", e.status, e.session_key or "", e.client_ref or "", e.from_history)
+                for e in matched_entries
+            )
         )
+        return True, {
+            "skey": skey,
+            "phase_val": phase_val,
+            "run_state_val": run_state_val,
+            "spawned_from": spawned_from,
+            "resolved_card": resolved_card,
+            "use_reason": use_reason,
+            "use_detail": use_detail,
+            "list_wt_evidence": _session_item_worktree_evidence(sess),
+            "entry_sig": entry_sig,
+        }
+
+    # Pre-scan raw_sessions: audit malformed/duplicate entries at their exact raw_idx & collect all parent_keys
+    valid_entries: list[tuple[int, str, dict[str, Any]]] = []
+    seen_skeys: set[str] = set()
+    duplicate_skeys: set[str] = set()
+    parent_keys: set[str] = set()
+    for raw_idx, item in enumerate(raw_sessions):
+        if not isinstance(item, dict):
+            _slot_protect(
+                raw_idx,
+                None,
+                "malformed_session_entry",
+                f"raw_sessions[{raw_idx}] is not a JSON object (type={type(item).__name__})",
+                None,
+                None,
+                None,
+            )
+            continue
+        _, sp_refs, _ = _extract_spawned_from_info(item)
+        for sp_ref in sp_refs:
+            parent_keys.add(sp_ref)
+        raw_skey = item.get("sessionKey")
+        item_phase = str(item.get("phase")).strip() if item.get("phase") is not None else None
+        item_run_state = item.get("runState")
+        skey, skey_err = _validate_session_key(raw_skey)
+        if skey_err is not None or skey is None:
+            _slot_protect(
+                raw_idx,
+                raw_skey if isinstance(raw_skey, str) else None,
+                "malformed_session_entry",
+                f"raw_sessions[{raw_idx}] {skey_err}",
+                None,
+                item_phase,
+                item_run_state,
+            )
+            continue
+        if skey in seen_skeys:
+            duplicate_skeys.add(skey)
+            _slot_protect(
+                raw_idx,
+                skey,
+                "malformed_session_entry",
+                f"raw_sessions[{raw_idx}] duplicates earlier sessionKey {skey!r} (fail-closed)",
+                None,
+                item_phase,
+                item_run_state,
+            )
+            continue
+        seen_skeys.add(skey)
+        valid_entries.append((raw_idx, skey, item))
+
+    # Stage 1: in-memory Guardrails 1-3 (collect pre-candidates for read-only delete-info probes)
+    pre_candidates: list[dict[str, Any]] = []
+    for raw_idx, skey, sess in valid_entries:
+        ok_mem, info = _evaluate_in_memory(
+            sess,
+            skey,
+            eval_parent_keys=parent_keys,
+            eval_duplicate_skeys=duplicate_skeys,
+            eval_by_skey=by_skey,
+            eval_by_cref=by_cref,
+            eval_card_map=card_map,
+        )
+        if not ok_mem:
+            raw_protected[raw_idx] = info
+            continue
+        info["raw_idx"] = raw_idx
+        pre_candidates.append(info)
+
+    def _validate_delete_info_payload(
+        skey: str,
+        di_res: tuple[int, Any, str, str],
+        list_wt_evidence: str | None,
+    ) -> tuple[bool, str, str]:
+        """Validate a `session delete-info` response fail-closed. Returns `(ok, reason, detail)`."""
+        di_rc, di_parsed, di_out, di_err = di_res
         if di_rc != 0 or not isinstance(di_parsed, dict):
-            _protect(
-                skey,
-                "delete_info_failed",
-                f"session delete-info failed (rc={di_rc}): {di_err or di_out or 'invalid JSON'}",
-                resolved_card,
-                phase_val,
-            )
-            continue
+            return False, "delete_info_failed", f"session delete-info failed (rc={di_rc}): {di_err or di_out or 'invalid JSON'}"
 
-        if di_parsed.get("ok") is False or di_parsed.get("error"):
-            _protect(
-                skey,
+        if (
+            ("ok" in di_parsed and di_parsed["ok"] is not True)
+            or ("success" in di_parsed and di_parsed["success"] is not True)
+            or (di_parsed.get("error") is not None and di_parsed.get("error") != "")
+        ):
+            return (
+                False,
                 "delete_info_failed",
-                f"session delete-info returned error payload: {di_parsed.get('error') or 'ok=false'}",
-                resolved_card,
-                phase_val,
+                f"session delete-info returned error payload: error={di_parsed.get('error')!r}, ok={di_parsed.get('ok')!r}, success={di_parsed.get('success')!r}",
             )
-            continue
 
-        di_mismatch = None
         for id_key in ("sessionKey", "session_key", "key", "id"):
             if id_key in di_parsed:
                 id_val = di_parsed[id_key]
                 if not isinstance(id_val, str) or not id_val or id_val != skey:
-                    di_mismatch = (id_key, id_val)
-                    break
-        if di_mismatch is not None:
-            _protect(
-                skey,
-                "delete_info_session_mismatch",
-                f"session delete-info returned {di_mismatch[0]}={di_mismatch[1]!r} != queried sessionKey {skey!r}",
-                resolved_card,
-                phase_val,
-            )
-            continue
+                    return (
+                        False,
+                        "delete_info_session_mismatch",
+                        f"session delete-info returned {id_key}={id_val!r} != queried sessionKey {skey!r}",
+                    )
 
         if "worktreePath" not in di_parsed:
-            _protect(
-                skey,
+            return (
+                False,
                 "delete_info_inconclusive",
                 "session delete-info response missing required 'worktreePath' key (fail-closed)",
-                resolved_card,
-                phase_val,
             )
-            continue
 
         wt_path = di_parsed["worktreePath"]
         if wt_path is None or (isinstance(wt_path, str) and wt_path == ""):
             pass
         elif isinstance(wt_path, str):
             if not wt_path.strip():
-                _protect(
-                    skey,
+                return (
+                    False,
                     "delete_info_inconclusive",
                     f"session delete-info returned whitespace-only worktreePath={wt_path!r} (fail-closed)",
-                    resolved_card,
-                    phase_val,
                 )
-                continue
-            _protect(
-                skey,
+            return (
+                False,
                 "has_worktree",
                 f"session is bound to worktreePath={wt_path!r} (protected; never passes --remove-worktree)",
-                resolved_card,
-                phase_val,
             )
-            continue
         else:
-            _protect(
-                skey,
+            return (
+                False,
                 "delete_info_inconclusive",
                 f"session delete-info returned non-string non-null worktreePath={wt_path!r} (fail-closed)",
-                resolved_card,
-                phase_val,
             )
-            continue
 
         di_extra_wt = _session_item_worktree_evidence({
             k: v for k, v in di_parsed.items() if k in ("worktree", "hasWorktree", "worktreeBranch", "worktree_path")
         })
         if di_extra_wt is not None:
-            _protect(
-                skey,
+            return (
+                False,
                 "has_worktree",
                 f"session delete-info indicates active worktree ({di_extra_wt}; never passes --remove-worktree)",
-                resolved_card,
-                phase_val,
             )
-            continue
 
         if list_wt_evidence is not None:
-            _protect(
-                skey,
+            return (
+                False,
                 "worktree_evidence_conflict",
                 f"{list_wt_evidence}, conflicting with empty delete-info worktreePath (fail-closed)",
-                resolved_card,
-                phase_val,
             )
+
+        return True, "", ""
+
+    # Stage 2: Guardrail 4 — read-only `session delete-info` probes (concurrent when >1 candidate & workers >1)
+    di_results: dict[int, tuple[int, Any, str, str]] = {}
+    pc_by_idx: dict[int, dict[str, Any]] = {pc["raw_idx"]: pc for pc in pre_candidates}
+    if pre_candidates:
+        if len(pre_candidates) == 1 or di_workers == 1:
+            for pc in pre_candidates:
+                try:
+                    di_results[pc["raw_idx"]] = _probe_delete_info(
+                        mirasim_cmd,
+                        int(args.port),
+                        pc["skey"],
+                        timeout_sec=op_timeout,
+                    )
+                except (Exception, SystemExit) as exc:
+                    err_msg = f"worker exception: {type(exc).__name__}: {exc}"
+                    di_results[pc["raw_idx"]] = (1, None, "", err_msg)
+                    errors.append({
+                        "stage": "delete_info_worker",
+                        "sessionKey": pc["skey"],
+                        "reason": "delete_info_worker_exception",
+                        "error": err_msg,
+                    })
+        else:
+            max_w = min(di_workers, len(pre_candidates))
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
+                    fut_to_idx = {
+                        pool.submit(
+                            _probe_delete_info,
+                            mirasim_cmd,
+                            int(args.port),
+                            pc["skey"],
+                            timeout_sec=op_timeout,
+                        ): pc["raw_idx"]
+                        for pc in pre_candidates
+                    }
+                    for fut in concurrent.futures.as_completed(fut_to_idx):
+                        p_idx = fut_to_idx[fut]
+                        try:
+                            di_results[p_idx] = fut.result()
+                        except (Exception, SystemExit) as exc:
+                            err_msg = f"worker exception: {type(exc).__name__}: {exc}"
+                            di_results[p_idx] = (1, None, "", err_msg)
+                            errors.append({
+                                "stage": "delete_info_worker",
+                                "sessionKey": pc_by_idx[p_idx]["skey"],
+                                "reason": "delete_info_worker_exception",
+                                "error": err_msg,
+                            })
+            except Exception as exc:
+                errors.append({
+                    "stage": "delete_info_pool",
+                    "reason": "delete_info_pool_failed",
+                    "error": f"concurrent delete-info thread pool failed ({type(exc).__name__}: {exc}); unfinished candidates protected fail-closed",
+                })
+                for pc in pre_candidates:
+                    if pc["raw_idx"] not in di_results:
+                        di_results[pc["raw_idx"]] = (
+                            1,
+                            None,
+                            "",
+                            f"thread pool failure ({type(exc).__name__}: {exc})",
+                        )
+
+    # Replay Guardrail 4 decisions in exact raw_sessions order
+    raw_candidate_entry_sigs: dict[int, tuple[Any, ...]] = {}
+    for pc in pre_candidates:
+        raw_idx = pc["raw_idx"]
+        skey = pc["skey"]
+        phase_val = pc["phase_val"]
+        run_state_val = pc["run_state_val"]
+        spawned_from = pc["spawned_from"]
+        resolved_card = pc["resolved_card"]
+        use_reason = pc["use_reason"]
+        use_detail = pc["use_detail"]
+        list_wt_evidence = pc["list_wt_evidence"]
+
+        di_res = di_results.get(raw_idx, (1, None, "", "missing delete-info result (fail-closed)"))
+        di_ok, di_reason, di_detail = _validate_delete_info_payload(skey, di_res, list_wt_evidence)
+        if not di_ok:
+            _slot_protect(raw_idx, skey, di_reason, di_detail, resolved_card, phase_val, run_state_val)
             continue
 
-        cand_item = {
+        raw_candidate_entry_sigs[raw_idx] = pc["entry_sig"]
+        raw_candidates[raw_idx] = {
             "sessionKey": skey,
             "card": resolved_card,
             "phase": phase_val,
+            "runState": run_state_val,
             "reason": use_reason,
             "detail": use_detail,
             "spawnedFrom": spawned_from or None,
             "worktreePath": None,
         }
-        candidates.append(cand_item)
 
-        # Execute in --apply mode (NEVER pass --remove-worktree!)
-        if args.apply:
+    # Stage 3 (apply mode only): Per-Candidate Live Pre-Mutation Re-Verification + Sequential Execution
+    # Immediately before EACH candidate's mutation:
+    #   1) Fresh single-shot `delete-info` probe (catching internal worker exceptions cleanly),
+    #   2) Fresh session listing (catching active/running/parent/source changes during delete-info),
+    #   3) Local ledgers & live cards AFTER all network waits finish, verifying full snapshot stability
+    #      (phase, runState, spawnedFrom, card, reason, and all linked ledger entries).
+    # NEVER auto-retry mutations and NEVER pass `--remove-worktree`.
+    if args.apply and raw_candidates:
+        ordered_apply_indices = sorted(raw_candidates.keys())
+        abort_remaining = False
+        abort_detail = ""
+        for r_idx in ordered_apply_indices:
+            c_old = raw_candidates[r_idx]
+            skey = c_old["sessionKey"]
+            if abort_remaining:
+                raw_candidates.pop(r_idx)
+                _slot_protect(
+                    r_idx,
+                    skey,
+                    "stale_snapshot_protected",
+                    abort_detail,
+                    c_old["card"],
+                    c_old["phase"],
+                    c_old["runState"],
+                )
+                continue
+
+            # 1) Fresh single-shot `delete-info` probe FIRST (wrapped against unexpected internal exceptions)
+            try:
+                rv_di_res = _probe_delete_info(
+                    mirasim_cmd,
+                    int(args.port),
+                    skey,
+                    timeout_sec=op_timeout,
+                    max_timeout_retries=0,
+                )
+            except (Exception, SystemExit) as exc:
+                err_msg = f"final delete-info worker exception: {type(exc).__name__}: {exc}"
+                errors.append({
+                    "stage": "delete_info_worker",
+                    "sessionKey": skey,
+                    "reason": "delete_info_worker_exception",
+                    "error": err_msg,
+                })
+                raw_candidates.pop(r_idx)
+                _slot_protect(r_idx, skey, "delete_info_failed", f"pre-apply re-verification: {err_msg}", c_old["card"], c_old["phase"], c_old["runState"])
+                continue
+
+            # 2) Fresh session listing AFTER delete-info returns (catches host state changes during delete-info)
+            rv_list_rc, rv_raw_sessions, rv_list_err = _list_workspace_sessions(
+                mirasim_cmd,
+                int(args.port),
+                ws_display,
+                timeout_sec=list_timeout,
+                source=args.source,
+            )
+            if rv_raw_sessions is None:
+                errors.append({
+                    "stage": "pre_apply_reverify",
+                    "sessionKey": skey,
+                    "reason": "pre_apply_reverify_failed",
+                    "host_returncode": rv_list_rc,
+                    "error": rv_list_err or "failed to re-list sessions prior to mutation",
+                })
+                abort_remaining = True
+                abort_detail = "pre-apply re-verification failed (session list unavailable); mutation aborted fail-closed"
+                raw_candidates.pop(r_idx)
+                _slot_protect(r_idx, skey, "stale_snapshot_protected", abort_detail, c_old["card"], c_old["phase"], c_old["runState"])
+                continue
+
+            # 3) Local ledgers & live cards AFTER all network waits finish (closes mid-probe ledger/card race)
+            rv_by_skey, rv_by_cref, _rv_paths, rv_ledger_errors = load_workspace_ledgers(
+                ws_canon_norm,
+                state_dir,
+                args.dispatch_ledger,
+                args.review_ledger,
+                norm_cache=ledger_norm_cache,
+            )
+            if rv_ledger_errors:
+                errors.extend(rv_ledger_errors)
+                abort_remaining = True
+                abort_detail = "pre-apply re-verification detected corrupted ledger; mutation aborted fail-closed"
+                raw_candidates.pop(r_idx)
+                _slot_protect(r_idx, skey, "stale_snapshot_protected", abort_detail, c_old["card"], c_old["phase"], c_old["runState"])
+                continue
+
+            rv_card_map = scan_workspace_cards(ws_path)
+            rv_parent_keys: set[str] = set()
+            rv_seen_skeys: set[str] = set()
+            rv_dup_skeys: set[str] = set()
+            rv_by_live_skey: dict[str, dict[str, Any]] = {}
+            for rv_item in rv_raw_sessions:
+                if not isinstance(rv_item, dict):
+                    continue
+                _, rv_sp_refs, _ = _extract_spawned_from_info(rv_item)
+                for sp_ref in rv_sp_refs:
+                    rv_parent_keys.add(sp_ref)
+                rv_skey, rv_skey_err = _validate_session_key(rv_item.get("sessionKey"))
+                if rv_skey_err is not None or rv_skey is None:
+                    continue
+                if rv_skey in rv_seen_skeys:
+                    rv_dup_skeys.add(rv_skey)
+                    continue
+                rv_seen_skeys.add(rv_skey)
+                rv_by_live_skey[rv_skey] = rv_item
+
+            live_sess = rv_by_live_skey.get(skey)
+            if live_sess is None:
+                raw_candidates.pop(r_idx)
+                _slot_protect(
+                    r_idx,
+                    skey,
+                    "stale_snapshot_missing",
+                    "pre-apply re-verification: session no longer present in fresh listing (fail-closed)",
+                    c_old["card"],
+                    c_old["phase"],
+                    c_old["runState"],
+                )
+                continue
+
+            ok_rv, rv_info = _evaluate_in_memory(
+                live_sess,
+                skey,
+                eval_parent_keys=rv_parent_keys,
+                eval_duplicate_skeys=rv_dup_skeys,
+                eval_by_skey=rv_by_skey,
+                eval_by_cref=rv_by_cref,
+                eval_card_map=rv_card_map,
+            )
+            if not ok_rv:
+                raw_candidates.pop(r_idx)
+                rv_info["detail"] = f"pre-apply re-verification: {rv_info['detail']}"
+                raw_protected[r_idx] = rv_info
+                continue
+
+            # Detect any state/parent/card/reason/linked-ledger-records drift -> protect fail-closed
+            old_sig = (
+                c_old["phase"],
+                c_old["runState"],
+                c_old["spawnedFrom"],
+                c_old["card"],
+                c_old["reason"],
+                raw_candidate_entry_sigs.get(r_idx, ()),
+            )
+            new_sig = (
+                rv_info["phase_val"],
+                rv_info["run_state_val"],
+                rv_info["spawned_from"] or None,
+                rv_info["resolved_card"],
+                rv_info["use_reason"],
+                rv_info["entry_sig"],
+            )
+            if old_sig != new_sig:
+                raw_candidates.pop(r_idx)
+                _slot_protect(
+                    r_idx,
+                    skey,
+                    "stale_snapshot_changed",
+                    f"pre-apply re-verification detected state/ownership/ledger drift (fail-closed)",
+                    rv_info["resolved_card"],
+                    rv_info["phase_val"],
+                    rv_info["run_state_val"],
+                )
+                continue
+
+            rv_di_ok, rv_di_reason, rv_di_detail = _validate_delete_info_payload(
+                skey, rv_di_res, rv_info["list_wt_evidence"]
+            )
+            if not rv_di_ok:
+                raw_candidates.pop(r_idx)
+                _slot_protect(
+                    r_idx,
+                    skey,
+                    rv_di_reason,
+                    f"pre-apply re-verification: {rv_di_detail}",
+                    rv_info["resolved_card"],
+                    rv_info["phase_val"],
+                    rv_info["run_state_val"],
+                )
+                continue
+
+            # 3) All live checks passed -> execute mutation ONCE (NEVER pass --remove-worktree, NEVER auto-retry)
+            resolved_card = c_old["card"]
+            phase_val = c_old["phase"]
+            use_reason = c_old["reason"]
             if args.action == "delete":
                 act_subargs = ["session", "delete", "--session", skey]
                 if args.purge_native:
@@ -2106,6 +3136,7 @@ def main(argv: list[str] | None = None) -> int:
                 mirasim_cmd,
                 int(args.port),
                 act_subargs,
+                timeout_sec=op_timeout,
                 strict=True,
             )
             if act_rc != 0:
@@ -2138,7 +3169,7 @@ def main(argv: list[str] | None = None) -> int:
                     "action": args.action,
                     "card": resolved_card,
                     "reason": "host_action_unconfirmed",
-                    "error": f"host {args.action} returned unparseable non-JSON receipt",
+                    "error": f"host {args.action} returned unparseable, non-finite, or duplicate-key JSON receipt",
                     "returncode": act_rc,
                     "stderr": act_err,
                     "stdout": act_out,
@@ -2156,19 +3187,19 @@ def main(argv: list[str] | None = None) -> int:
                     "stdout": act_out,
                 })
             elif (
-                act_parsed.get("ok") is False
-                or bool(act_parsed.get("error"))
-                or act_parsed.get("success") is False
-                or (args.action == "delete" and act_parsed.get("deleted") is False)
-                or (args.action == "archive" and act_parsed.get("archived") is False)
+                ("ok" in act_parsed and act_parsed["ok"] is not True)
+                or ("success" in act_parsed and act_parsed["success"] is not True)
+                or (act_parsed.get("error") is not None and act_parsed.get("error") != "")
+                or act_parsed.get("deleted") is False
+                or act_parsed.get("archived") is False
             ):
                 receipt_err = act_parsed.get("error")
                 if not receipt_err:
-                    if act_parsed.get("ok") is False:
-                        receipt_err = "host receipt returned ok=false"
-                    elif act_parsed.get("success") is False:
-                        receipt_err = "host receipt returned success=false"
-                    elif args.action == "delete" and act_parsed.get("deleted") is False:
+                    if "ok" in act_parsed and act_parsed["ok"] is not True:
+                        receipt_err = f"host receipt returned ok={act_parsed['ok']!r}"
+                    elif "success" in act_parsed and act_parsed["success"] is not True:
+                        receipt_err = f"host receipt returned success={act_parsed['success']!r}"
+                    elif act_parsed.get("deleted") is False:
                         receipt_err = "host receipt returned deleted=false"
                     else:
                         receipt_err = "host receipt returned archived=false"
@@ -2184,29 +3215,48 @@ def main(argv: list[str] | None = None) -> int:
                     "stdout": act_out,
                 })
             else:
+                act_id_key = "deleted" if args.action == "delete" else "archived"
+                other_act_key = "archived" if args.action == "delete" else "deleted"
+                conflict_err: str | None = None
+                if other_act_key in act_parsed:
+                    conflict_err = (
+                        f"host {args.action} receipt contains conflicting opposite action field "
+                        f"{other_act_key}={act_parsed[other_act_key]!r}"
+                    )
+                id_mismatch: tuple[str, Any] | None = None
+                if conflict_err is None:
+                    for id_key in ("sessionKey", "session_key", "key", "id"):
+                        if id_key in act_parsed:
+                            id_val = act_parsed[id_key]
+                            if not isinstance(id_val, str) or not id_val or id_val != skey:
+                                id_mismatch = (id_key, id_val)
+                                break
+                if conflict_err is None and id_mismatch is None:
+                    if act_id_key in act_parsed:
+                        act_id_val = act_parsed[act_id_key]
+                        if act_id_val is True:
+                            pass
+                        elif isinstance(act_id_val, str) and act_id_val and act_id_val == skey:
+                            pass
+                        else:
+                            id_mismatch = (act_id_key, act_id_val)
                 positive_confirmed = (
                     act_parsed.get("ok") is True
                     or act_parsed.get("success") is True
-                    or (args.action == "delete" and act_parsed.get("deleted") is True)
-                    or (args.action == "archive" and act_parsed.get("archived") is True)
+                    or act_parsed.get(act_id_key) is True
+                    or (
+                        isinstance(act_parsed.get(act_id_key), str)
+                        and bool(act_parsed[act_id_key])
+                        and act_parsed[act_id_key] == skey
+                    )
                 )
-                id_mismatch: tuple[str, Any] | None = None
-                for id_key in ("sessionKey", "session_key", "key", "id"):
-                    if id_key in act_parsed:
-                        id_val = act_parsed[id_key]
-                        if not isinstance(id_val, str) or not id_val or id_val != skey:
-                            id_mismatch = (id_key, id_val)
-                            break
-                if not positive_confirmed:
+                if conflict_err is not None:
                     errors.append({
                         "sessionKey": skey,
                         "action": args.action,
                         "card": resolved_card,
                         "reason": "host_action_unconfirmed",
-                        "error": (
-                            f"host {args.action} JSON receipt lacks explicit positive boolean confirmation "
-                            f"(expected ok=true, success=true, or {'deleted' if args.action == 'delete' else 'archived'}=true)"
-                        ),
+                        "error": conflict_err,
                         "result": act_parsed,
                         "returncode": act_rc,
                         "stderr": act_err,
@@ -2227,6 +3277,21 @@ def main(argv: list[str] | None = None) -> int:
                         "stderr": act_err,
                         "stdout": act_out,
                     })
+                elif not positive_confirmed:
+                    errors.append({
+                        "sessionKey": skey,
+                        "action": args.action,
+                        "card": resolved_card,
+                        "reason": "host_action_unconfirmed",
+                        "error": (
+                            f"host {args.action} JSON receipt lacks explicit positive confirmation "
+                            f"(expected ok=true, success=true, or {act_id_key}=true/{skey!r})"
+                        ),
+                        "result": act_parsed,
+                        "returncode": act_rc,
+                        "stderr": act_err,
+                        "stdout": act_out,
+                    })
                 else:
                     executed.append({
                         "sessionKey": skey,
@@ -2238,12 +3303,20 @@ def main(argv: list[str] | None = None) -> int:
                         "result": act_parsed,
                     })
 
-    # Guardrail 5: structured audit JSON
+    # Assemble protected[] and candidates[] strictly in raw_sessions index order (0..len-1)
+    for raw_idx in range(len(raw_sessions)):
+        if raw_idx in raw_protected:
+            protected.append(raw_protected[raw_idx])
+        elif raw_idx in raw_candidates:
+            candidates.append(raw_candidates[raw_idx])
+
+    # Guardrail 5: structured audit JSON (strict RFC 8259 via allow_nan=False)
     audit_payload = {
         "ok": len(errors) == 0,
         "mode": mode,
         "action": args.action,
         "purge_native": bool(args.purge_native),
+        "source": args.source,
         "workspace": ws_display,
         "workspace_canonical": ws_canon,
         "summary": {
@@ -2258,7 +3331,7 @@ def main(argv: list[str] | None = None) -> int:
         "protected": protected,
         "errors": errors,
     }
-    print(json.dumps(audit_payload, ensure_ascii=False, indent=2))
+    print(json.dumps(audit_payload, ensure_ascii=False, indent=2, allow_nan=False))
     return 0 if audit_payload["ok"] else 1
 
 

@@ -1,5 +1,40 @@
 # Version notes
 
+## 0.6.1 — 2026-12-28
+
+> **升级速览（给使用者）**：新增第 7 个纯标准库治理脚本 `cloud_drop.py` 与 `check_handoff.py` 的 `A019` 巡检项，打通 **Google Drive 云同步目录 ⇄ 云端沙箱（如 Gemini Web 任务模式）** 的防覆盖回传闭环（云端打单包投递至 `文档/_云端投递/`，本地 `cloud_drop.py apply` 两阶段乐观锁增量合入，检测到基线或并发冲突即停止写盘，提交失败时尝试回滚并报告未恢复路径）；入口模板支持可选 `路径锚点`、任务卡头支持可选 `运行载体` 分流，上游仓库新增 `devtools/pack_gemini_web.py` 一键导出洁净的网页版技能包。既有 `v0.6.0` 项目完全向后兼容，按需运行 `python <技能目录>/assets/upgrade.py <项目根> [--all-lines] --apply` 即可无损分发新脚本与 `v0.6.1` 协作规矩。
+
+### 新增
+- **`assets/cloud_drop.py`（云端沙箱单包投递与本地乐观锁合入，纯标准库；单文件写入采用临时文件原子替换）**：
+  - `pack`：云端沙箱过完闸门后将新增交付物、锁定非进度回写区哈希的 `card_patch` 及仅含新增四节交接段的 `status_append.md` 打为唯一命名的二进制 `.zip` 投递包（避免云盘接口无法原地覆写正文导致的同名重复文件、双同步盘冲突与自动格式转换，并在打包期前置拦截 `A009`/`A011`/`A017` 及 `成员快照` 违例）。
+  - `status` / `apply`（支持单线、`--json` 及多线课题根 `--all-lines`）：两阶段冲突预检（检测到基线或并发冲突即停止写盘）、全字段 64 位 SHA-256 与 ZIP 实体 1:1 双射核验、随包新建 `成员快照` 隔离临时目录物化预检、Zip-Slip/符号链接/受保护治理文件拦截、`路径锚点` 串线拦截、并发乐观锁校验、`STATUS.md` 保持原 CRLF/LF/BOM 与尾部提示块的幂等纯追加、任务卡仅改 `## 进度回写`、自动联动 `sync_board.py`；双通道（外部收件箱 `--drop` 与项目内 `文档/_云端投递/`）统一在全部提交成功后将原包搬入项目 `<cloud_drop_dir>/_已合入/`（保留 `--keep-zip`/`--no-archive` 逃生开关，覆盖备份按 `<drop_id>__bak_*` 按需落盘），以临时文件原子替换写入纯文本台账 `<cloud_drop_dir>/applied_ledger.jsonl`（UTF-8 无 BOM + LF，每行 1 条紧凑 JSON，兼具 `drop_id` 跨收口机器防重放与损坏/重复 fail-closed；提交失败时尝试回滚并报告未恢复路径，原无则删），并在外部 `YYYY-MM-DD` 日期目录搬空且通过软链/联接/根祖先安全守卫后自动 `rmdir` 清理空日期目录、保留上级 `<项目>` 目录。
+  - `purge`（收口卸重清理，支持 `--card T<N>` / `--closed` / `--dry-run` / `--apply` / `--json`）：默认只读预览，仅放行确认为 `✅已收口` 或 `🗄️作废` 的任务卡（兼容 `archived_cards_dir` 归档卡），在办卡或无法判定状态一律 `skipped_protected` 硬拒；老项目无台账的旧 `_已合入/` 包先自动回填台账（预览标 `backfill_ledger: true`）并回读复核再删原包；精准清理本卡 `_已合入/*.zip` 与关联 `_覆盖备份/<drop_id>*`（防前缀碰撞与软链/联接），永久保留 `applied_ledger.jsonl`。
+  - `inbox`（只读全局扫件，支持 `--inbox` / `--json`）：严格按 `--inbox` > 环境变量 `MAP_CLOUD_INBOX` > `handoff_config.json` 的 `cloud_inbox_dir` 三级优先级定位全局云盘收件箱（皆空返非零并给配置提示），只读扫描全部项目待合入包，损坏 ZIP 标 `INVALID` 不中断扫描，绝不跨项目写盘。
+- **`check_handoff.py` 新增 `A019` 提醒项**：自动扫描 `cloud_drop_dir`（默认 `<docs_dir>/_云端投递`）提示待合入云端投递包，并校验在用任务卡可选 `运行载体` 受控枚举（`本地｜云端沙箱｜双端`）；复核报告扫描自动排除 `cloud_drop_dir`。
+- **`handoff_lib.py` 配置与解析扩展**：
+  - `handoff_config.json` 新增第 10、11 个可选键：`cloud_drop_dir`（含防越界与防覆盖 `docs_dir`/`cards_dir`/`archived_cards_dir` 校验）与 `cloud_inbox_dir`（允许绝对路径与 `~`，拒非字符串/NUL/控制字符/`..` 段）。
+  - `parse_card_header` 支持解析可选 `运行载体` 字段与别名归一化；新增 `extract_scope_anchor` 提取入口 `路径锚点`。
+- **`devtools/pack_gemini_web.py` & `tests/test_v061_cloud_drive.py`**：支持从上游 Git 仓库一键导出剥离本机专属 `assets/mirasim/`、映射薄指针后缀并通过 7 脚本版本一致性与 A016 哈希核验的网页版技能包；新增涵盖台账防重放与回滚、外部合入搬回项目＋空日期目录清理、`purge` 收口卸重、`inbox` 全局扫件及软链/目录联接/Win32 边界的全量端到端与对抗单测。
+
+### 更新
+- **`upgrade.py`**：升级脚本清单纳入 `cloud_drop.py`（共 7 个核心脚本随 `--apply` / `--all-lines` 自动分发）。
+- **`assets/mirasim/manage_sessions.py`（新版 Mira 协议兼容、防 20s 超时、并发 `delete-info` 提速与深度 Fail-Closed 加固）**：
+  - 兼容新版 Mirasim `sessions --full` 对已结束会话省略 `phase`（改以终态 `runState` 表达）与嵌套 `spawned.from` 父会话字段；对 `spawnedFrom` / `spawned.from` 冲突或畸形字段一律 fail-closed（`spawned_from_conflict`）并保护合法父会话；收紧 `running`/`streaming` 仅放行缺失/`null`/严格布尔 `false`、`settled` 仅放行缺失/`null`/严格布尔 `true`；严格校验原始 `sessionKey`（拒首尾空白、Unicode `Cc` 控制字符含 C1 `U+0080–U+009F`、`-` 开头选项形态）与 NUL 路径，拒绝重复 JSON 键、非有限数值（`NaN`/`Infinity` 及 `1e999` 浮点溢出）、错误信封与非法或错键 `deleted`/`archived` 回执，关闭 argparse 长选项前缀缩写（`allow_abbrev=False`），全路径含 `source` 输出严格 RFC 8259 审计 JSON，并按 `raw_sessions` 原始下标顺序回放且保留 `runState` JSON 原值。
+  - 防 20s 超时与提速：默认 `--source all` 保持完整跨来源父引用可见性（显式 `--source managed` 可选跳过 agent-native transcripts 扫描，拒绝宿主返回显式非 `managed` 含 `null` 冲突项且不做模糊自动降级；原过渡参数 `--all-sources` 收归为默认 `--source all`），独立宽松列表超时 `--list-timeout`（默认 `max(60, --timeout)` 秒）与单会话 `--timeout`（默认 20 秒），超时通过 Windows `CREATE_SUSPENDED`＋Job Object 原子纳管（回退 `taskkill /F /T`）/ POSIX `killpg` 强杀整棵后代进程树防突破时限；只读 `session delete-info` 改为线程池并发（`--workers`，默认 6，范围 `1–16`，调度及首轮/最终 worker 内部异常均记入 `errors[]` 置 `ok: false`）并在仅限超时（`rc == 124`）时最多退避重试 1 次；`--apply` 改为**逐项**变更前实时重验（先单次 `delete-info`、再重拉列表、最后重读本地账本与卡面并校验含全部关联记录的全量快照稳定），变更类 `delete`/`archive` 保持按序串行且绝不自动重试。
+- **模板与规范文档**：更新 `assets/协作规矩.md`（签算 `v0.6.1` 首行 SHA-256）、`assets/AGENTS.md`、`assets/ROOT_AGENTS.md`、`assets/STATUS.md`、`assets/任务卡_模板.md`、`assets/任务卡_README.md`、`assets/scripts_README.md`、`assets/环境坑.md`、`references/gemini_drive_bridge.md`、`references/advanced.md`、`references/mirasim.md`、`assets/mirasim/README.md` 与 `SKILL.md`。
+- **实机缺陷修复与派审韧性改进（`assets/check_handoff.py`、`assets/handoff_lib.py`、`assets/mirasim/manage_sessions.py`、`assets/mirasim/trigger_review.py`）**：
+  - `check_handoff.py` / `handoff_lib.py`：`parse_markdown` 升级为单趟 $O(N)$ 围栏与原始 HTML 块（CommonMark Type-1 `pre`/`script`/`style`/`textarea` 及 Type-3/4/5）解析，保留未闭合围栏区间（`is_closed=False`）并收紧闭栏尾仅允 ASCII 空格/Tab（拒 `U+00A0` 假闭栏），并记录未闭合 `<!--` 歧义区间（保留旧卡正文可读性同时在复核方行提取与提示词围栏校验中拒绝采信歧义区内容，`find_prompt_sections_without_fence` 同步优化为单趟线性扫描），防止未闭合围栏、未闭合 HTML 注释或原始 HTML 块泄出假围栏、标题或复核身份；`A005` 增补在用卡每段 `## 📋 ...提示词` 须含至少 1 个已闭合非空围栏代码块校验；`H002` 排除代码与原始 HTML 块后支持 `0–3` 空格缩进的 `> **Scope：line/index**`（保留 4 列/Tab 缩进代码负例），并对未声明 `Scope：line` 的老多线根索引提示补 `Scope：index` 改用 `--scope index`。
+  - `handoff_lib.py` / `trigger_review.py`：复核行识别统一兼容受控前缀多轮写法（如 `- 二审复核方：`、`- 终审复核方：`、`- R2 复核方：` 等，联动 `A009`/`A017`/`--role reviewer` 与派审解析，严防误匹配非复核行与节外/注释/代码块/原始 HTML 文本）。
+  - `assets/mirasim/manage_sessions.py`：`TERMINAL_PHASES` 纳入 `"done"`（仍严守运行态与 `settled=false` 拦截）；`--apply` 校验回执时先拒绝冲突另一动作字段（删除含 `archived`、归档含 `deleted`）、异键或畸形值再判正向确认，保留纯 `{"ok": true}` 及精确目标键字符串回执 `{"deleted": "<sessionKey>"}` / `{"archived": "<sessionKey>"}` 合法兼容。
+  - `assets/mirasim/trigger_review.py`：`--void`/`--fail` 成功 JSON 在保留全部既有顶层键与退出码前提下新增可选 `suggested_recovery` 与结构化参数数组 `suggested_recovery_argv`（最多 2 条脱敏可复用命令；保留字 `primary`/`next`、纯数字、`-` 开头及重名歧义源名自动改用数字索引并在生成前通过 `resolve_delivery_source` 回验选中源与家族，显示命令按目标 shell 做字面量单引号转义防 PowerShell `$env:`/`$var` 展开）；同时 `LOCKED_FOR_MCP` 输出本轮 `client_ref` 与 `lock_token`（`--commit`/`--fail`/`--void` 支持可选 `--client-ref`/`--lock-token` 轮次归属校验并在不匹配时 fail-closed 保留新账与新锁），`--reconcile` 孤儿锁回收、派发主路径结果写回（success/failure，遇新轮次返回 `ROUND_SUPERSEDED`）及异常退出清理 `release_lock_safely` 全部串行于 `<state_path>.lock` 内重读当前记录并核验归属，杜绝同指纹跨轮次误改新账或误删新锁。
+
+- **入口与状态文件防膨胀滑动窗口与分级门控改造（`assets/handoff_lib.py`、`assets/archive_status.py`、`assets/check_handoff.py`、`assets/sync_board.py`、`assets/cloud_drop.py`、`assets/STATUS.md`、`references/advanced.md`）**：
+  - `handoff_lib.py`：`HandoffConfig` 新增 5 个向后兼容可选键（`status_keep_blocks=5`、`status_max_bytes=15000`、`status_min_keep_blocks=2`、`auto_archive_on_sync=False`、`a003_strict=True`）并补全范围与严格布尔校验（缺失任意新键的老 `v0.5.4`/`v0.6.0`/`v0.6.1` 配置零报错平滑取默认，且解析捕获超长整数 `ValueError` 与深层嵌套 `RecursionError` 告警回退）；新增 `atomic_write_bytes()`（支持写完刷盘关闭临时文件后紧贴 `os.replace` 前的 `pre_replace_check` 回调，并在 `os.fdopen` 失败时先 `os.close(fd)` 再删 `.tmp` 保证 Windows 零临时文件残留）与内核级进程退出自动释放协同锁 `acquire_status_lock`/`status_lock`（Windows `msvcrt.locking` / POSIX `fcntl.flock` + inode 双验，锁句柄覆盖整个临界区、进程强退 `os._exit` 立即自动释放零死锁）及共享归档事务恢复函数 `reconcile_status_archive_txn`。
+  - `archive_status.py`：落地「段数（默认 `--keep 5`）+ UTF-8 字节（新增 `--max-bytes 15000`，`0` 关闭）」双阈无损滑动窗口与 `--min-keep 2` 保底（含 `pinned_arch` 在用卡钉住段在内的归档后保留总段数触及 `min_keep` 即停，运行时夹紧 `<= keep`、绝不滚空、不强删在办卡记录；优先级 `CLI > handoff_config.json > 默认`；按可识别日期稳定选留最新段并保原文顺序，遇无日期/边界同日方向不明 fail-closed 停止提示；跨层 `##`+`###` 分组容器正文仅放唯一一处且落盘前执行非空行 `Counter` 精确守恒校验；与 `cloud_drop.py apply` 共用内核级协同锁覆盖读取→组装→校验→提交，先备妥并刷盘关闭 `STATUS.md` 临时文件再紧贴 `os.replace` 前复验源快照未变；异常处理彻底移除内存布尔标记，严格按磁盘两份文件实际 SHA-256 裁定已提交/回退归档/保留日志待恢复，防中断丢段或半写重试重复追加）。
+  - `check_handoff.py`：`A003` 升级为软/硬分级门控（仅 `--scope line` 主控执行，`--role executor/reviewer` 永不阻断；直接采用磁盘字节数 `stat().st_size` 消除带 BOM 老文件 3 字节偏差）：`STATUS > 40,000 B` 或 `AGENTS > 25,000 B` 在 `a003_strict=true` 时判 `❌ FAIL`（`rc=1`）、`false` 时降级 `⚠️ WARN`（`rc=0`）并附精确字节数与一键修复命令；`STATUS/AGENTS > 15,000 B`、任务卡索引 `> 10,000 B`、存在且 `> 20,000 B` 的 `关键数字.md`/`环境坑.md` 均判 `⚠️ WARN`（`rc=0`）。
+  - `sync_board.py` + `cloud_drop.py`：`sync_board.py` 新增互斥三态参数 `--auto-archive` / `--no-auto-archive`（优先级 `CLI > auto_archive_on_sync > False`），写入前严格校验 `board` 标记仅位于 `§4` 看板章节内（拒改 `§3`/`§3.5`），仅在任务卡目录存在且有可读任务卡、无错误、无重复卡、无未解析状态卡、无缺失标记跳过目标且写后只读复检一致时才联动归档 `STATUS.md`（缺/空卡目录与无标记老项目保留原有返回码 0 与看板内容不动且禁用本次自动归档，`--check` 严格零写盘）；`sync_project` 新增 `on_before_write` 与 `on_file_written` 回调，`cloud_drop.py apply` 显式传 `auto_archive=False`、持锁前先安全清理/回滚崩溃残留归档事务、全路径（含 `_write_status_under_held_lock`、看板/索引、投递物、任务卡、搬包与台账）在替换前登记原值与预期快照，回滚按磁盘三态指纹逐项核对验真并在状态未知或未恢复时明确报告未恢复。
+  - `assets/STATUS.md` 与 `references/advanced.md`：增补「原始事实直传」槽位提示、16 键 `handoff_config.json` 完整说明、`A003` 分级阈值表、`关键数字.md`/`环境坑.md` 冷热分片指南与 `STATUS.md` 内核级协同锁/非协作写入系统限制说明，并重打 `dist/multi-agent-project-gemini-web.zip`（零改动 `SKILL.md` 与 `assets/协作规矩.md`）。
+
 ## 0.6.0 — 2026-12-27
 
 > **升级速览（给使用者）**
@@ -95,7 +130,7 @@
 - **升级备份 `AGENTS.md` 与决策表迁全文提示（`assets/upgrade.py`）**：
   - `upgrade.py --apply` 在写盘时把 `AGENTS.md` 一并复制进 `文档/_作废/升级前_<日期>/`（只复制备份，绝不修改原 `AGENTS.md`）。
   - 当 `AGENTS.md` 超过 25 KB 且 §3.5 决策登记表为最大节时，手工整理清单新增“按 §3.5 规矩把决策表全文迁到 `文档/决策记录/决策登记表_全文.md`”提示。
-- **收口 T13e 复查 R1 的 4 条建议**：
+- **规矩探测与标记区校验加固**：
   - 疑似规矩节探测关键词补充“规则”“要求”“约束”，并把一级标题（`# …`）纳入扫描。
   - `AGENTS.md` 的 `board` 标记区写盘前与 `cards` 对齐校验内容：标记内若含非看板勾选行（如表格、标题、普通段落或无勾选框列表）拒绝写入并说明原因，A007 同步提示。
   - 升级汇总遇到 `cards` 或 `board` 标记格式有误时，提示运行 `python scripts/sync_board.py --check` 查看具体错误。
@@ -116,7 +151,7 @@
   - 新增 `assets/关键数字.md` 与 `assets/对外名称对照.md`（规矩文件“权威层”统一指 `文档/关键数字.md` 与 §3.5 决策登记表；检查器新增 A018 仅提示两表是否存在）。
   - 新增纯标准库脚本 `assets/fingerprint.py`（`snapshot` 记目录/文件 SHA-256 到 JSON，`compare` 列出新增、删除、改动）。
   - 仓库新增 `.gitattributes` 统一 `*.py`、`*.md` 为 `eol=lf`。
-  - 合入 T13d 复核建议：标题含“归档”二字的真实交接（如 `## Handoff（…，T5 归档整理）`）不再被排除；最新交接日期改为逐段按“标题优先、无则正文”求日期后再取最大；`handoff_config.json` 拒绝绝对路径与 `..` 越界路径并提示；缺库提示收窄为仅 `handoff_lib` 模块缺失时触发，不掩盖内部异常。
+  - 解析与配置健壮性加固：标题含“归档”二字的真实交接（如 `## Handoff（…，T5 归档整理）`）不再被排除；最新交接日期改为逐段按“标题优先、无则正文”求日期后再取最大；`handoff_config.json` 拒绝绝对路径与 `..` 越界路径并提示；缺库提示收窄为仅 `handoff_lib` 模块缺失时触发，不掩盖内部异常。
 
 ### 从 0.4.x 升级
 
@@ -156,7 +191,7 @@
   - **A8**：新增提示项 A014，按节统计 `AGENTS.md` 剩余 `【待填】` 数量，§5“不可混用的维度”未填单独点名。
   - **A9**：新增提示项 A015，缺失 `文档/任务卡/` 或 0 张任务卡时明确提示卡类检查（A005–A009）未执行。
   - **A10**：结尾汇总区分阻断失败数与提示条数（如 `0 项失败，N 条提示。`），有提示时不再笼统显示“全部通过”。
-  - **R1–R4、S1–S3 & 复核增强**：`##` 与 `###` 交接标题各自独立成段并取所有交接标题最新日期（检查器与归档脚本一致，`####` 及更深的标题不算交接段）；**行为变更说明**：裸写 `## 交回`（无 `T<卡号>+日期` 且不以日期开头）不再算交接段（避免 `## 交回说明` 等普通说明节被误判，`## T13c 交回（2026-11-11）` 或以日期开头的标题仍正常识别）；读任务卡“进度回写”的“状态：”行前先剥离围栏代码块与 `<!-- -->` 注释（含多行），再只认行首顶格状态行（缩进的一律不算，容许冒号前空格与无列表符；规矩写明“状态行顶格写”），状态仍无法解析时在 A007 等提示中点名；交接日期兼容 `YYYY/MM/DD`、`YYYY.MM.DD`、`YYYY年MM月DD日` 并细化 H005/H006 失败说明；§3（含 `## 3` 标题行）与 TL;DR 提取日期时按占位片段剔除 `【待填…】` 等括号占位与字面 `YYYY-MM-DD`（保留同行的真实日期），§3 全为占位时提示“§3 还是模板占位”；A013 决策 ID 归一化比对（`D38` ↔ `D-38`）；索引模板 A011 表述同步为“最近 5 段”；测试子进程统一显式 UTF-8。
+  - **交接标题、卡面状态与日期解析加固**：`##` 与 `###` 交接标题各自独立成段并取所有交接标题最新日期（检查器与归档脚本一致，`####` 及更深的标题不算交接段）；**行为变更说明**：裸写 `## 交回`（无 `T<卡号>+日期` 且不以日期开头）不再算交接段（避免 `## 交回说明` 等普通说明节被误判，`## T13c 交回（2026-11-11）` 或以日期开头的标题仍正常识别）；读任务卡“进度回写”的“状态：”行前先剥离围栏代码块与 `<!-- -->` 注释（含多行），再只认行首顶格状态行（缩进的一律不算，容许冒号前空格与无列表符；规矩写明“状态行顶格写”），状态仍无法解析时在 A007 等提示中点名；交接日期兼容 `YYYY/MM/DD`、`YYYY.MM.DD`、`YYYY年MM月DD日` 并细化 H005/H006 失败说明；§3（含 `## 3` 标题行）与 TL;DR 提取日期时按占位片段剔除 `【待填…】` 等括号占位与字面 `YYYY-MM-DD`（保留同行的真实日期），§3 全为占位时提示“§3 还是模板占位”；A013 决策 ID 归一化比对（`D38` ↔ `D-38`）；索引模板 A011 表述同步为“最近 5 段”；测试子进程统一显式 UTF-8。
 - **归档脚本 `assets/archive_status.py`（`0.4.1`，新增 `--version`）**：
   - **B1 & 归档守恒**：检测并保持原文件换行符（LF 或 CRLF），新建归档文件与 `STATUS.md` 一致，Windows 下归档不再把 LF 改写成 CRLF；被归档段前面的非交接小节和散文字随被归档段一并迁入归档文件（归档前后所有非空行守恒）；同步支持 `##`/`###` 交接段（`####` 及更深不算）与多种日期标题格式。
 - **模板与文档**：

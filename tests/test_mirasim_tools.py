@@ -9,9 +9,12 @@ Compatible with both `pytest` and Python standard library `unittest`.
 """
 from __future__ import annotations
 
+import argparse
 import ast
 import concurrent.futures
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -40,8 +43,10 @@ MIRASIM_DOC = PACK_ROOT / "references" / "mirasim.md"
 MOCK_CLI_CODE = textwrap.dedent(
     """\
     #!/usr/bin/env python3
+    import hashlib
     import json
     import os
+    import re
     import sys
     import time
     from pathlib import Path
@@ -64,9 +69,42 @@ MOCK_CLI_CODE = textwrap.dedent(
         except Exception:
             stdin_data = ""
 
-    # Log invocation atomically via append
-    with open(log_file, "a", encoding="utf-8", newline="\\n") as fh:
-        fh.write(json.dumps({"args": args, "stdin": stdin_data}, ensure_ascii=False) + "\\n")
+    # Log invocation with cross-process O_EXCL lock so concurrent appends never drop or interleave lines
+    _log_bytes = (json.dumps({"args": args, "stdin": stdin_data}, ensure_ascii=False) + "\\n").encode("utf-8")
+    _lock_path = log_file.parent / (log_file.name + ".lock")
+    _lock_fd = None
+    _deadline = time.monotonic() + 10.0
+    while time.monotonic() < _deadline:
+        try:
+            _lock_fd = os.open(str(_lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(str(_lock_path)) > 15.0:
+                    os.unlink(str(_lock_path))
+                    continue
+            except OSError:
+                pass
+            time.sleep(0.01)
+        except OSError as _exc:
+            sys.stderr.write(f"mock log lock failed: {_exc}\\n")
+            raise SystemExit(99)
+    if _lock_fd is None:
+        sys.stderr.write("mock log lock timeout\\n")
+        raise SystemExit(99)
+    try:
+        os.close(_lock_fd)
+        with open(log_file, "ab") as fh:
+            fh.write(_log_bytes)
+            fh.flush()
+    except OSError as _exc:
+        sys.stderr.write(f"mock log append failed: {_exc}\\n")
+        raise SystemExit(99)
+    finally:
+        try:
+            os.unlink(str(_lock_path))
+        except OSError:
+            pass
 
     # Strip leading `ui-cli --port N`
     cmd = list(args)
@@ -186,16 +224,69 @@ MOCK_CLI_CODE = textwrap.dedent(
         raise SystemExit(0)
 
     if cmd[0] == "sessions":
+        sess_delay = float(behavior.get("sessions_delay_sec", 0))
+        if sess_delay > 0:
+            time.sleep(sess_delay)
+        if behavior.get("sessions_reject_source_managed") and "--source" in cmd:
+            rc_rej = int(behavior.get("sessions_reject_source_rc", 2))
+            sys.stderr.write(behavior.get("sessions_reject_source_msg", "error: unknown option '--source'\\n"))
+            raise SystemExit(rc_rej)
         if behavior.get("sessions_fail"):
             sys.stderr.write("no local access token\\n")
             raise SystemExit(1)
-        print(json.dumps(behavior.get("sessions", [])))
+        if "sessions_raw_stdout" in behavior:
+            sys.stdout.write(behavior["sessions_raw_stdout"])
+            raise SystemExit(int(behavior.get("sessions_raw_rc", 0)))
+        if "sessions_sequence" in behavior:
+            seq_file = behavior_file.parent / "_mock_sessions_seq.txt"
+            idx_seq = int(seq_file.read_text(encoding="utf-8").strip()) if seq_file.exists() else 0
+            seq_list = behavior["sessions_sequence"]
+            chosen = seq_list[min(idx_seq, len(seq_list) - 1)]
+            seq_file.write_text(str(idx_seq + 1), encoding="utf-8")
+            rows = chosen
+        else:
+            rows = behavior.get("sessions", [])
+        if isinstance(rows, list) and "--source" in cmd:
+            src_idx = cmd.index("--source")
+            src_val = cmd[src_idx + 1] if src_idx + 1 < len(cmd) else ""
+            if src_val == "managed":
+                rows = [r for r in rows if not isinstance(r, dict) or r.get("source", "managed") == "managed"]
+        print(json.dumps(rows))
         raise SystemExit(0)
 
     if cmd[0] == "session" and len(cmd) >= 2:
         sub = cmd[1]
         skey = cmd[cmd.index("--session") + 1] if "--session" in cmd else ""
         if sub == "delete-info":
+            # Optional TOCTOU side-effect trigger during delete-info probe
+            hook = behavior.get("on_delete_info_mutate")
+            if isinstance(hook, dict) and hook.get("trigger_key") == skey:
+                if "rewrite_card_path" in hook and "rewrite_card_text" in hook:
+                    Path(hook["rewrite_card_path"]).write_text(hook["rewrite_card_text"], encoding="utf-8", newline="\\n")
+                if "rewrite_ledger_path" in hook and "rewrite_ledger_text" in hook:
+                    Path(hook["rewrite_ledger_path"]).write_text(hook["rewrite_ledger_text"], encoding="utf-8", newline="\\n")
+                if "attach_worktree_key" in hook and "attach_worktree_path" in hook:
+                    wt_file = behavior_file.parent / "_mock_dynamic_wt.json"
+                    wt_obj = json.loads(wt_file.read_text(encoding="utf-8")) if wt_file.exists() else {}
+                    wt_obj[hook["attach_worktree_key"]] = hook["attach_worktree_path"]
+                    wt_file.write_text(json.dumps(wt_obj), encoding="utf-8")
+            di_delay_map = behavior.get("delete_info_delay_by_key", {})
+            di_delay = float(di_delay_map.get(skey, behavior.get("delete_info_delay_sec", 0)))
+            once_timeout_keys = set(behavior.get("delete_info_timeout_once_keys", []))
+            if skey in once_timeout_keys:
+                marker_dir = behavior_file.parent / "_mock_di_once"
+                marker_dir.mkdir(parents=True, exist_ok=True)
+                marker = marker_dir / (hashlib.sha256(skey.encode("utf-8")).hexdigest()[:24] + ".seen")
+                try:
+                    fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.close(fd)
+                    first_call = True
+                except FileExistsError:
+                    first_call = False
+                if first_call:
+                    time.sleep(float(behavior.get("delete_info_timeout_sleep_sec", 2.5)))
+            if di_delay > 0:
+                time.sleep(di_delay)
             custom_map = behavior.get("delete_info_by_key", {})
             if skey in custom_map:
                 spec = custom_map[skey]
@@ -211,10 +302,24 @@ MOCK_CLI_CODE = textwrap.dedent(
             if behavior.get("delete_info_fail") or skey in fail_keys:
                 sys.stderr.write(f"delete-info refused for {skey}\\n")
                 raise SystemExit(1)
-            wt_map = behavior.get("worktree_map", {})
+            wt_map = dict(behavior.get("worktree_map", {}))
+            dyn_wt_file = behavior_file.parent / "_mock_dynamic_wt.json"
+            if dyn_wt_file.exists():
+                try:
+                    wt_map.update(json.loads(dyn_wt_file.read_text(encoding="utf-8")))
+                except Exception:
+                    pass
             print(json.dumps({"sessionKey": skey, "worktreePath": wt_map.get(skey)}))
             raise SystemExit(0)
         if sub == "delete":
+            del_hook = behavior.get("on_delete_mutate")
+            if isinstance(del_hook, dict) and del_hook.get("trigger_key") == skey:
+                if "rewrite_card_path" in del_hook and "rewrite_card_text" in del_hook:
+                    Path(del_hook["rewrite_card_path"]).write_text(del_hook["rewrite_card_text"], encoding="utf-8", newline="\\n")
+            del_delay_map = behavior.get("delete_delay_by_key", {})
+            del_delay = float(del_delay_map.get(skey, behavior.get("delete_delay_sec", 0)))
+            if del_delay > 0:
+                time.sleep(del_delay)
             custom_del = behavior.get("delete_by_key", {})
             if skey in custom_del:
                 spec = custom_del[skey]
@@ -6207,7 +6312,7 @@ class TestManageReviewers(MirasimToolsTestBase):
         shutil.copy2(EXAMPLE_CONFIG, cfg_p)
         orig_bytes = cfg_p.read_bytes()
 
-        # 1. Exact Codex R3 #4 repro + all @UNKNOWN / internal-whitespace variants on --add-reviewer
+        # 1. @UNKNOWN / internal-whitespace variants on --add-reviewer must fail closed
         bad_add_reviewer_cases = [
             ("rid_at_unknown", ["@UNKNOWN", "--name", "Vone", "--family", "OpenAI", "--agent", "pi", "--model", "gpt-6"]),
             ("rid_wrapped_unknown", ["【@UNKNOWN】", "--name", "Vone", "--family", "OpenAI", "--agent", "pi", "--model", "gpt-6"]),
@@ -8093,7 +8198,7 @@ class TestManageSessions(MirasimToolsTestBase):
             self.assertTrue(any(e.get("reason") == "ledger_corrupted" for e in d["errors"]), msg=f"{label}: {d}")
             self.assertEqual(self.read_mock_calls(), [], msg=f"{label} must make 0 host calls")
 
-        # 3. Dual-container dict merge protection control (GLM R4 suggestion #3):
+        # 3. Dual-container dict merge protection control:
         #    same sessionKey in both dispatch records (closed T1) and dispatches (open T2) -> protected, 0 delete calls
         if self.log_file.exists():
             self.log_file.unlink()
@@ -8895,7 +9000,7 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
                 "```\n"
             )
 
-        # 1. manage_sessions E2E: exact Codex R3 Setext (=== and ---) on real ⏳执行中 + fake ✅已收口 -> 0 host delete
+        # 1. manage_sessions E2E: Setext (=== and ---) on real ⏳执行中 + fake ✅已收口 -> 0 host delete
         (cards_dir / "TS1_open_eq.md").write_text(_exact_setext_repro("TS1", "⏳执行中", "✅已收口", "==="), encoding="utf-8", newline="\n")
         (cards_dir / "TS2_open_dash.md").write_text(_exact_setext_repro("TS2", "⏳执行中", "✅已收口", "---"), encoding="utf-8", newline="\n")
         (cards_dir / "TS3_closed_ok.md").write_text(_exact_setext_repro("TS3", "✅已收口", "⏳执行中", "==="), encoding="utf-8", newline="\n")
@@ -9378,16 +9483,16 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
             )
 
         cases: list[tuple[str, str, list[str], list[str]]] = [
-            # Codex R5 repro #1: multiline inline code span across blockquote lazy continuation + Setext
-            ("r5_bq_lazy_multiline_codespan", _card_with_prefix("> `a\nb <!--\n> c`\n> ==="), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
-            ("r5_bq_lazy_double_backtick_codespan", _card_with_prefix("> ``a\nb <!--\n> c``\n> ==="), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
-            ("r5_top_multiline_codespan", _card_with_prefix("`a\nb <!--\nc`"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
-            # Codex R5 repro #2: empty list item inside nested/top blockquote resets paragraph so next 4-sp line is indented code
-            ("r5_nested_bq_empty_list_4sp", _card_with_prefix("> foo\nbar\n> > -\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
-            ("r5_bq_empty_list_4sp", _card_with_prefix("> foo\n> -\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
-            ("r5_top_empty_list_dash_4sp", _card_with_prefix("foo\n\n-\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
-            ("r5_top_empty_list_ordered_4sp", _card_with_prefix("foo\n\n1.\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
-            ("r5_nested_multi_empty_list_4sp", _card_with_prefix("> foo\nbar\n> > + *\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
+            # Multiline inline code span across blockquote lazy continuation + Setext
+            ("bq_lazy_multiline_codespan", _card_with_prefix("> `a\nb <!--\n> c`\n> ==="), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
+            ("bq_lazy_double_backtick_codespan", _card_with_prefix("> ``a\nb <!--\n> c``\n> ==="), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
+            ("top_multiline_codespan", _card_with_prefix("`a\nb <!--\nc`"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
+            # Empty list item inside nested/top blockquote resets paragraph so next 4-sp line is indented code
+            ("nested_bq_empty_list_4sp", _card_with_prefix("> foo\nbar\n> > -\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
+            ("bq_empty_list_4sp", _card_with_prefix("> foo\n> -\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
+            ("top_empty_list_dash_4sp", _card_with_prefix("foo\n\n-\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
+            ("top_empty_list_ordered_4sp", _card_with_prefix("foo\n\n1.\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
+            ("nested_multi_empty_list_4sp", _card_with_prefix("> foo\nbar\n> > + *\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
             # Negative controls: unclosed backtick does NOT form a code span, so `<!--` IS a real comment (without fences inside)
             ("neg_unclosed_backtick_real_comment", _card_real_comment_no_fence("> `a\nb <!--\n> c"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
             ("neg_nonempty_list_para_4sp_real_comment", _card_real_comment_no_fence("- item\n    <!--"), ["## 进度回写", "- 状态：⏳执行中"], ["- 状态：✅已收口"]),
@@ -9425,20 +9530,20 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
                 compat_lines = mod._lex_markdown_lines(amb_sample, fail_on_comment_fence_ambiguity=False)
                 self.assertEqual(len(compat_lines), len(amb_sample.splitlines()))
 
-    def test_r6_codex_r5_repro_and_comment_fence_ambiguity_three_script_cli_e2e(self) -> None:
-        ws = self.tmp / "ws_r6_e2e"
+    def test_multiline_codespan_empty_list_and_comment_fence_ambiguity_three_script_cli_e2e(self) -> None:
+        ws = self.tmp / "ws_lex_e2e"
         cards_dir = ws / "文档" / "任务卡"
         cards_dir.mkdir(parents=True)
 
-        codex_r5_prefixes = [
+        edge_prefixes = [
             ("bq_lazy_codespan", "> `a\nb <!--\n> c`\n> ==="),
             ("nested_bq_empty_list", "> foo\nbar\n> > -\n    <!--"),
             ("top_empty_list", "foo\n\n-\n    <!--"),
         ]
 
-        def _r6_prefix_card(card_id: str, prefix: str, real_status: str, fake_status: str) -> str:
+        def _prefix_card(card_id: str, prefix: str, real_status: str, fake_status: str) -> str:
             return (
-                f"# 任务卡 {card_id}：R6 Codex R5 回归\n\n"
+                f"# 任务卡 {card_id}：词法边界回归\n\n"
                 "> 产物类型：分析建模（须跨模型家族独立复核）\n\n"
                 f"{prefix}\n\n"
                 "## 进度回写\n\n"
@@ -9492,15 +9597,15 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
         ]
 
         # 1. manage_sessions E2E:
-        #    - Codex R5 repros on open ⏳执行中 cards -> open_card_active_session, 0 delete
+        #    - Lexer edge prefixes on open ⏳执行中 cards -> open_card_active_session, 0 delete
         #    - Cross-fence comment ambiguity cards -> unconfirmable_card_status, 0 delete
-        #    - Closed ✅已收口 positive control with Codex R5 prefix -> deleted cleanly
+        #    - Closed ✅已收口 positive control with edge prefix -> deleted cleanly
         ms_records: dict[str, dict] = {}
         ms_sessions: list[dict] = []
-        for idx, (label, pref) in enumerate(codex_r5_prefixes, start=1):
+        for idx, (label, pref) in enumerate(edge_prefixes, start=1):
             cid = f"TM6P{idx}"
             (cards_dir / f"{cid}_{label}.md").write_text(
-                _r6_prefix_card(cid, pref, "⏳执行中", "✅已收口"), encoding="utf-8", newline="\n"
+                _prefix_card(cid, pref, "⏳执行中", "✅已收口"), encoding="utf-8", newline="\n"
             )
             ms_records[f"fp_{cid}"] = {"card_id": cid, "workspace": str(ws), "status": "success", "sessionKey": f"kid-{label}"}
             ms_sessions.append({"sessionKey": f"kid-{label}", "workdir": str(ws), "phase": "completed", "spawnedFrom": "coord"})
@@ -9519,7 +9624,7 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
         ms_sessions.append({"sessionKey": "kid-amb-voided", "workdir": str(ws), "phase": "completed", "spawnedFrom": "coord"})
 
         (cards_dir / "TM6OK_closed.md").write_text(
-            _r6_prefix_card("TM6OK", codex_r5_prefixes[0][1], "✅已收口", "⏳执行中"), encoding="utf-8", newline="\n"
+            _prefix_card("TM6OK", edge_prefixes[0][1], "✅已收口", "⏳执行中"), encoding="utf-8", newline="\n"
         )
         ms_records["fp_TM6OK"] = {"card_id": "TM6OK", "workspace": str(ws), "status": "success", "sessionKey": "kid-closed-ok"}
         ms_sessions.append({"sessionKey": "kid-closed-ok", "workdir": str(ws), "phase": "completed", "spawnedFrom": "coord"})
@@ -9540,13 +9645,13 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
         dms = json.loads(p_ms.stdout)
         self.assertEqual([e["sessionKey"] for e in dms["executed"]], ["kid-closed-ok"])
         prot = {x["sessionKey"]: x for x in dms["protected"]}
-        for label, _ in codex_r5_prefixes:
-            self.assertEqual(prot.get(f"kid-{label}", {}).get("reason"), "open_card_active_session", msg=f"R6 manage_sessions {label}: {dms}")
+        for label, _ in edge_prefixes:
+            self.assertEqual(prot.get(f"kid-{label}", {}).get("reason"), "open_card_active_session", msg=f"manage_sessions {label}: {dms}")
         for idx, (label, _, _) in enumerate(ambiguity_fences, start=1):
             entry = prot.get(f"kid-{label}", {})
-            self.assertEqual(entry.get("reason"), "open_card_active_session", msg=f"R6 manage_sessions {label}: {dms}")
-            self.assertIn(f"TM6A{idx}(unconfirmable_card_status)", entry.get("detail", ""), msg=f"R6 manage_sessions {label}: {dms}")
-        self.assertEqual(prot.get("kid-amb-voided", {}).get("reason"), "unconfirmable_card_status", msg=f"R6 manage_sessions voided amb: {dms}")
+            self.assertEqual(entry.get("reason"), "open_card_active_session", msg=f"manage_sessions {label}: {dms}")
+            self.assertIn(f"TM6A{idx}(unconfirmable_card_status)", entry.get("detail", ""), msg=f"manage_sessions {label}: {dms}")
+        self.assertEqual(prot.get("kid-amb-voided", {}).get("reason"), "unconfirmable_card_status", msg=f"manage_sessions voided amb: {dms}")
         del_keys = [
             c["args"][c["args"].index("--session") + 1]
             for c in self.read_mock_calls()
@@ -9554,8 +9659,8 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
         ]
         self.assertEqual(del_keys, ["kid-closed-ok"])
 
-        # 2. dispatch_executor E2E: seed committed parent dispatch, then verify Codex R5 repros & ambiguity attacks all block (0 nonce/0 lock/0 host calls)
-        de_state_dir = self.tmp / "de_r6_e2e_state"
+        # 2. dispatch_executor E2E: seed committed parent dispatch, then verify lexer edge prefixes & ambiguity attacks all block (0 nonce/0 lock/0 host calls)
+        de_state_dir = self.tmp / "de_lex_e2e_state"
         de_state_dir.mkdir(parents=True, exist_ok=True)
         td_card = cards_dir / "TD6_work.md"
         td_card.write_text(make_card_text(card_id="TD6", status="⬜可派"), encoding="utf-8", newline="\n")
@@ -9591,8 +9696,8 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
             self.log_file.unlink()
 
         de_attack_cards = [
-            (label, _r6_prefix_card("TD6", pref, "✅已收口", "🔵待收口"))
-            for label, pref in codex_r5_prefixes
+            (label, _prefix_card("TD6", pref, "✅已收口", "🔵待收口"))
+            for label, pref in edge_prefixes
         ] + [
             (label, _r6_ambiguity_card("TD6", fopen, fclose, "✅已收口", "🔵待收口"))
             for label, fopen, fclose in ambiguity_fences
@@ -9608,16 +9713,16 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
                     "--state-dir", str(de_state_dir), "--mirasim-cmd", str(self.mock_cli),
                 ],
             )
-            self.assertEqual(p_de.returncode, 1, msg=f"R6 dispatch {label} must block: {p_de.stdout}\n{p_de.stderr}")
-            self.assertIn("BLOCKED", p_de.stderr, msg=f"R6 dispatch {label} missing BLOCKED: {p_de.stderr}")
+            self.assertEqual(p_de.returncode, 1, msg=f"dispatch {label} must block: {p_de.stdout}\n{p_de.stderr}")
+            self.assertIn("BLOCKED", p_de.stderr, msg=f"dispatch {label} missing BLOCKED: {p_de.stderr}")
             self.assertNotIn("DRY_RUN_CONFIRMATION_CREATED", p_de.stdout)
             cur_de_files = sorted(str(p.relative_to(de_state_dir)) for p in de_state_dir.rglob("*") if p.is_file())
-            self.assertEqual(cur_de_files, orig_de_files, msg=f"R6 dispatch {label} leaked contract/nonce")
+            self.assertEqual(cur_de_files, orig_de_files, msg=f"dispatch {label} leaked contract/nonce")
             self.assertEqual((de_state_dir / "executor-dispatcher-state.json").read_bytes(), orig_de_ledger)
             self.assertEqual(self.read_mock_calls(), [])
 
-        # Positive control for dispatch_executor with Codex R5 prefix and real 🔵待收口
-        td_card.write_text(_r6_prefix_card("TD6", codex_r5_prefixes[0][1], "🔵待收口", "✅已收口"), encoding="utf-8", newline="\n")
+        # Positive control for dispatch_executor with edge prefix and real 🔵待收口
+        td_card.write_text(_prefix_card("TD6", edge_prefixes[0][1], "🔵待收口", "✅已收口"), encoding="utf-8", newline="\n")
         p_de_ok = self.run_script(
             DISPATCH_SCRIPT,
             [
@@ -9630,16 +9735,16 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
         self.assertEqual(p_de_ok.returncode, 0, msg=p_de_ok.stdout + p_de_ok.stderr)
         self.assertEqual(json.loads(p_de_ok.stdout)["action"], "DRY_RUN_CONFIRMATION_CREATED")
 
-        # 3. trigger_review E2E: Codex R5 repros & cross-fence ambiguity attacks all block (0 lock/0 state/0 host calls)
-        tr_state = self.tmp / "tr_r6_e2e_state.json"
-        tr_locks = self.tmp / "tr_r6_e2e_locks"
+        # 3. trigger_review E2E: lexer edge prefixes & cross-fence ambiguity attacks all block (0 lock/0 state/0 host calls)
+        tr_state = self.tmp / "tr_lex_e2e_state.json"
+        tr_locks = self.tmp / "tr_lex_e2e_locks"
         tr_card = cards_dir / "TR6E_work.md"
         if self.log_file.exists():
             self.log_file.unlink()
 
         tr_attack_cards = [
-            (label, _r6_prefix_card("TR6E", pref, "✅已收口", "🟡待复核"), False)
-            for label, pref in codex_r5_prefixes
+            (label, _prefix_card("TR6E", pref, "✅已收口", "🟡待复核"), False)
+            for label, pref in edge_prefixes
         ] + [
             (label, _r6_ambiguity_card("TR6E", fopen, fclose, "✅已收口", "🟡待复核"), True)
             for label, fopen, fclose in ambiguity_fences
@@ -9657,17 +9762,17 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
                     "--skip-check", "--mode", "mcp-lock",
                 ],
             )
-            self.assertNotEqual(p_tr.returncode, 0, msg=f"R6 trigger {label} must block: {p_tr.stdout}\n{p_tr.stderr}")
-            self.assertIn("BLOCKED", p_tr.stderr, msg=f"R6 trigger {label} missing BLOCKED: {p_tr.stderr}")
+            self.assertNotEqual(p_tr.returncode, 0, msg=f"trigger {label} must block: {p_tr.stdout}\n{p_tr.stderr}")
+            self.assertIn("BLOCKED", p_tr.stderr, msg=f"trigger {label} missing BLOCKED: {p_tr.stderr}")
             if is_amb:
-                self.assertIn("独立复核", p_tr.stderr, msg=f"R6 trigger {label} missing 独立复核: {p_tr.stderr}")
+                self.assertIn("独立复核", p_tr.stderr, msg=f"trigger {label} missing 独立复核: {p_tr.stderr}")
             self.assertNotIn("LOCKED_FOR_MCP", p_tr.stdout)
-            self.assertFalse(tr_state.exists(), msg=f"R6 trigger {label} created state ledger")
-            self.assertFalse(tr_locks.exists() and any(tr_locks.iterdir()), msg=f"R6 trigger {label} created lock")
+            self.assertFalse(tr_state.exists(), msg=f"trigger {label} created state ledger")
+            self.assertFalse(tr_locks.exists() and any(tr_locks.iterdir()), msg=f"trigger {label} created lock")
             self.assertEqual(self.read_mock_calls(), [])
 
-        # Positive control for trigger_review with Codex R5 prefix and real 🟡待复核
-        tr_card.write_text(_r6_prefix_card("TR6E", codex_r5_prefixes[1][1], "🟡待复核", "✅已收口"), encoding="utf-8", newline="\n")
+        # Positive control for trigger_review with edge prefix and real 🟡待复核
+        tr_card.write_text(_prefix_card("TR6E", edge_prefixes[1][1], "🟡待复核", "✅已收口"), encoding="utf-8", newline="\n")
         p_tr_ok = self.run_script(
             TRIGGER_SCRIPT,
             [
@@ -9756,7 +9861,7 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
                 self.assertIn("- 状态：✅已收口", joined, msg=f"{label} missing real status")
                 self.assertNotIn("- 状态：⏳执行中", joined, msg=f"{label} failed to terminate at next heading")
 
-        # 3. Full 3-script CLI E2E matrix (Codex R6 bold/indent/Setext duplicate repros + positive controls)
+        # 3. Full 3-script CLI E2E matrix (bold/indent/Setext duplicate heading cases + positive controls)
         ws = self.tmp / "ws_r7_e2e"
         cards_dir = ws / "文档" / "任务卡"
         cards_dir.mkdir(parents=True)
@@ -9979,6 +10084,2121 @@ class TestR3CommonMarkLexerMatrix(MirasimToolsTestBase):
         )
         self.assertEqual(p_tr_ok.returncode, 0, msg=p_tr_ok.stdout + p_tr_ok.stderr)
         self.assertEqual(json.loads(p_tr_ok.stdout)["action"], "LOCKED_FOR_MCP")
+
+    def test_manage_sessions_phase_omitted_terminal_runstate_and_spawned_from(self) -> None:
+        """Modern Mirasim `sessions --full` omits `phase` for finished sessions while setting `runState`
+        to completed/incomplete/failed, and also provides `spawned.from`. Verify positive handling AND
+        fail-closed rejection of non-terminal/conflicting/malformed runState, phase, and parent refs."""
+        import importlib.util
+        import typing
+
+        spec = importlib.util.spec_from_file_location("manage_sessions_mod", str(MANAGE_SESSIONS_SCRIPT))
+        assert spec and spec.loader
+        ms_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = ms_mod
+        try:
+            spec.loader.exec_module(ms_mod)
+            # Ensure ALL module-level functions & classes resolve runtime type hints cleanly
+            import inspect
+            checked_targets = 0
+            for _, obj in inspect.getmembers(ms_mod):
+                if getattr(obj, "__module__", None) != ms_mod.__name__:
+                    continue
+                if inspect.isfunction(obj):
+                    typing.get_type_hints(obj)
+                    checked_targets += 1
+                elif inspect.isclass(obj):
+                    typing.get_type_hints(obj)
+                    checked_targets += 1
+            self.assertGreaterEqual(checked_targets, 25)
+            # Unit matrix: terminal phases x legacy empty/null/blank vs non-string runState + settled/spawned fail-closed
+            for term_p in ("completed", "incomplete", "failed"):
+                for ok_rs in (None, "", "   "):
+                    ok, reason, _ = ms_mod.check_terminal_state({"phase": term_p, "runState": ok_rs})
+                    self.assertTrue(ok, msg=f"phase={term_p} runState={ok_rs!r} should pass: {reason}")
+                for bad_rs in (0, False, 123, ["completed"], {"s": "completed"}):
+                    ok, reason, _ = ms_mod.check_terminal_state({"phase": term_p, "runState": bad_rs})
+                    self.assertFalse(ok, msg=f"phase={term_p} runState={bad_rs!r} must block")
+                    self.assertEqual(reason, "non_terminal_run_state")
+            for bad_settled in (False, 0, 1, "false", "true", []):
+                ok, reason, _ = ms_mod.check_terminal_state({"phase": "completed", "settled": bad_settled})
+                self.assertFalse(ok, msg=f"settled={bad_settled!r} must fail-closed")
+                self.assertEqual(reason, "unsettled_session")
+            # Malformed spawnedFrom / spawned / spawned.from fail-closed while preserving valid parent protection
+            p_res, p_refs, p_err = ms_mod._extract_spawned_from_info({"spawnedFrom": 123, "spawned": {"from": "P2"}})
+            self.assertEqual(p_res, "")
+            self.assertEqual(p_refs, ["P2"])
+            self.assertIsNotNone(p_err)
+            p_res2, p_refs2, p_err2 = ms_mod._extract_spawned_from_info({"spawnedFrom": "P1", "spawned": "bad"})
+            self.assertEqual(p_res2, "")
+            self.assertEqual(p_refs2, ["P1"])
+            self.assertIsNotNone(p_err2)
+            p_res3, p_refs3, p_err3 = ms_mod._extract_spawned_from_info({"spawnedFrom": "P1", "spawned": {"from": 456}})
+            self.assertEqual(p_res3, "")
+            self.assertEqual(p_refs3, ["P1"])
+            self.assertIsNotNone(p_err3)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        ws = self.tmp / "ws_phase_omitted"
+        cards_dir = ws / "文档" / "任务卡"
+        cards_dir.mkdir(parents=True)
+        (cards_dir / "T6_closed.md").write_text(
+            "# T6 闭环测试\n\n## 进度回写\n\n- 状态：✅已收口\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (cards_dir / "T7_open.md").write_text(
+            "# T7 复核中\n\n## 进度回写\n\n- 状态：🟡待复核\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        # Register all test child sessions in dispatch ledger under T6 (closed) and T7 (open)
+        t6_keys = [
+            "antigravity:t6-completed-no-phase",
+            "minimax:t6-incomplete-no-phase",
+            "antigravity:t6-failed-null-phase",
+            "antigravity:t6-nested-spawned-only",
+            "antigravity:t6-both-terminal",
+            "antigravity:t6-legacy-completed-empty-runstate",
+            "antigravity:t6-running-no-phase",
+            "antigravity:t6-idle-no-phase",
+            "antigravity:t6-blank-runstate-no-phase",
+            "antigravity:t6-missing-both",
+            "antigravity:t6-nonstring-runstate",
+            "antigravity:t6-conflict-phase-runstate",
+            "antigravity:t6-explicit-blank-phase",
+            "antigravity:t6-explicit-nonterm-phase",
+            "antigravity:t6-unsettled-completed",
+            "antigravity:t6-interactions-completed",
+            "antigravity:t6-spawned-conflict",
+            "antigravity:t6-nested-parent-target",
+        ]
+        disp_records = {}
+        for idx, sk in enumerate(t6_keys):
+            disp_records[f"fp-t6-{idx}"] = {
+                "card_id": "T6",
+                "workspace": str(ws),
+                "status": "success",
+                "session_key": sk,
+                "client_ref": f"ref-t6-{idx}",
+            }
+        disp_records["fp-t7-0"] = {
+            "card_id": "T7",
+            "workspace": str(ws),
+            "status": "success",
+            "session_key": "dsh:t7-completed-no-phase",
+            "client_ref": "ref-t7-0",
+        }
+        state_dir = self.tmp / "ms_phase_state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "executor-dispatcher-state.json").write_text(
+            json.dumps({"records": disp_records}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        # Mock live sessions matching real Mirasim `sessions --full` schema
+        live_sessions = [
+            {"sessionKey": "antigravity:coord-top", "workdir": str(ws), "runState": "running", "phase": "streaming"},
+            # Nested parent must be protected because t6-nested-spawned-only references it via spawned.from
+            {"sessionKey": "antigravity:t6-nested-parent-target", "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            # 5 positive T6 candidates
+            {"sessionKey": "antigravity:t6-completed-no-phase", "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top", "spawned": {"from": "antigravity:coord-top"}},
+            {"sessionKey": "minimax:t6-incomplete-no-phase", "workdir": str(ws), "runState": "incomplete", "spawnedFrom": "antigravity:coord-top", "spawned": {"from": "antigravity:coord-top"}},
+            {"sessionKey": "antigravity:t6-failed-null-phase", "workdir": str(ws), "runState": "failed", "phase": None, "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-nested-spawned-only", "workdir": str(ws), "runState": "completed", "spawned": {"from": "antigravity:t6-nested-parent-target"}},
+            {"sessionKey": "antigravity:t6-both-terminal", "workdir": str(ws), "runState": "completed", "phase": "completed", "spawnedFrom": "antigravity:coord-top"},
+            # Legacy compatibility: explicit terminal phase + empty runState string -> allowed
+            {"sessionKey": "antigravity:t6-legacy-completed-empty-runstate", "workdir": str(ws), "runState": "", "phase": "completed", "spawnedFrom": "antigravity:coord-top"},
+            # Open T7 card with omitted phase -> still protected by Guardrail 3
+            {"sessionKey": "dsh:t7-completed-no-phase", "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            # Negative / fail-closed T6 cases
+            {"sessionKey": "antigravity:t6-running-no-phase", "workdir": str(ws), "runState": "running", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-idle-no-phase", "workdir": str(ws), "runState": "idle", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-blank-runstate-no-phase", "workdir": str(ws), "runState": "   ", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-missing-both", "workdir": str(ws), "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-nonstring-runstate", "workdir": str(ws), "runState": 123, "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-conflict-phase-runstate", "workdir": str(ws), "phase": "completed", "runState": "paused", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-explicit-blank-phase", "workdir": str(ws), "phase": "", "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-explicit-nonterm-phase", "workdir": str(ws), "phase": "idle", "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-unsettled-completed", "workdir": str(ws), "runState": "completed", "settled": False, "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-interactions-completed", "workdir": str(ws), "runState": "completed", "interactions": [{"id": "i1"}], "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t6-spawned-conflict", "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top", "spawned": {"from": "antigravity:other-parent"}},
+        ]
+        self.set_behavior({"sessions": live_sessions})
+
+        # Dry-run first
+        p_dry = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T6",
+                "--state-dir", str(state_dir),
+                "--mirasim-bin", str(self.mock_cli),
+            ],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        self.assertEqual(p_dry.returncode, 0, msg=p_dry.stdout + p_dry.stderr)
+        res_dry = json.loads(p_dry.stdout)
+        expected_cands = {
+            "antigravity:t6-completed-no-phase",
+            "minimax:t6-incomplete-no-phase",
+            "antigravity:t6-failed-null-phase",
+            "antigravity:t6-nested-spawned-only",
+            "antigravity:t6-both-terminal",
+            "antigravity:t6-legacy-completed-empty-runstate",
+        }
+        got_cands = {c["sessionKey"] for c in res_dry["candidates"]}
+        self.assertEqual(got_cands, expected_cands, msg=json.dumps(res_dry, ensure_ascii=False, indent=2))
+
+        prot = {p["sessionKey"]: p["reason"] for p in res_dry["protected"]}
+        self.assertEqual(prot.get("antigravity:t6-nested-parent-target"), "is_parent_session")
+        self.assertEqual(prot.get("antigravity:t6-running-no-phase"), "active_run_state")
+        self.assertEqual(prot.get("antigravity:t6-idle-no-phase"), "non_terminal_run_state")
+        self.assertEqual(prot.get("antigravity:t6-blank-runstate-no-phase"), "non_terminal_phase")
+        self.assertEqual(prot.get("antigravity:t6-missing-both"), "non_terminal_phase")
+        self.assertEqual(prot.get("antigravity:t6-nonstring-runstate"), "non_terminal_run_state")
+        self.assertEqual(prot.get("antigravity:t6-conflict-phase-runstate"), "non_terminal_run_state")
+        self.assertEqual(prot.get("antigravity:t6-explicit-blank-phase"), "non_terminal_phase")
+        self.assertEqual(prot.get("antigravity:t6-explicit-nonterm-phase"), "non_terminal_phase")
+        self.assertEqual(prot.get("antigravity:t6-unsettled-completed"), "unsettled_session")
+        self.assertEqual(prot.get("antigravity:t6-interactions-completed"), "pending_interactions")
+        self.assertEqual(prot.get("antigravity:t6-spawned-conflict"), "spawned_from_conflict")
+        self.assertIn(prot.get("dsh:t7-completed-no-phase"), ("card_filter_mismatch", "open_card_active_session"))
+        # Protected items include raw JSON runState audit field across all guardrails (including parent & non-string values)
+        prot_items = {p["sessionKey"]: p for p in res_dry["protected"]}
+        self.assertEqual(prot_items["antigravity:t6-running-no-phase"].get("runState"), "running")
+        self.assertEqual(prot_items["antigravity:t6-idle-no-phase"].get("runState"), "idle")
+        self.assertEqual(prot_items["antigravity:t6-nested-parent-target"].get("runState"), "completed")
+        self.assertEqual(prot_items["antigravity:t6-nonstring-runstate"].get("runState"), 123)
+        self.assertIsInstance(prot_items["antigravity:t6-nonstring-runstate"].get("runState"), int)
+
+        # Apply mode deletes strictly the 6 expected candidates
+        p_app = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T6", "--apply",
+                "--state-dir", str(state_dir),
+                "--mirasim-bin", str(self.mock_cli),
+            ],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        self.assertEqual(p_app.returncode, 0, msg=p_app.stdout + p_app.stderr)
+        res_app = json.loads(p_app.stdout)
+        self.assertEqual(res_app["summary"]["executed"], 6)
+        self.assertEqual(res_app["summary"]["errors"], 0)
+        self.assertEqual({e["sessionKey"] for e in res_app["executed"]}, expected_cands)
+
+    def test_manage_sessions_timeout_managed_source_and_concurrent_delete_info(self) -> None:
+        """Verify anti-20s-timeout protections, concurrent read-only delete-info speedup,
+        and fail-closed hardening regressions:
+        - Default `--source all` protects cross-source parent references; explicit `--source managed`
+          passes `--source managed` without fuzzy auto-fallback.
+        - Pre-apply live re-verification defeats TOCTOU changes during concurrent delete-info.
+        - `allow_abbrev=False` blocks `--ap` / `--purge-n`.
+        - Strict JSON duplicate-key & error-envelope rejection, exact raw sessionKey validation,
+          non-boolean running/streaming/settled fail-closed, NUL path rejection, exact raw_sessions
+          ordering, thread-pool dispatch failure audit, and Windows `.cmd` process-tree timeout kill.
+        """
+        ws = self.tmp / "ws_ms_perf"
+        cards_dir = ws / "文档" / "任务卡"
+        cards_dir.mkdir(parents=True)
+        card_t9 = cards_dir / "T9_closed.md"
+        card_t9.write_text(
+            "# T9 提速测试\n\n## 进度回写\n\n- 状态：✅已收口\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        state_dir = self.tmp / "ms_perf_state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Fail-closed CLI validation on invalid --timeout / --list-timeout / --workers & abbreviations (0 host calls)
+        for bad_args, exp_stage in (
+            (["--timeout", "0"], "validate_args"),
+            (["--timeout", "-5"], "validate_args"),
+            (["--timeout", "601"], "validate_args"),
+            (["--list-timeout", "0"], "validate_args"),
+            (["--list-timeout", "601"], "validate_args"),
+            (["--workers", "0"], "validate_args"),
+            (["--workers", "17"], "validate_args"),
+            (["--ap"], "parse_args"),
+            (["--app"], "parse_args"),
+            (["--apply", "--purge-n"], "parse_args"),
+        ):
+            if self.log_file.exists():
+                self.log_file.unlink()
+            p_bad = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli), *bad_args],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_bad.returncode, 2, msg=f"bad_args={bad_args}: {p_bad.stdout}\n{p_bad.stderr}")
+            d_bad = json.loads(p_bad.stdout)
+            self.assertFalse(d_bad["ok"])
+            self.assertIn("source", d_bad, msg=f"early exit must include top-level source: {d_bad}")
+            self.assertEqual(d_bad["errors"][0]["stage"], exp_stage)
+            self.assertEqual(self.read_mock_calls(), [], msg=f"bad_args={bad_args} must make 0 host calls")
+
+        # 2. Default `--source all` protects managed P referenced by native child N; explicit `--source managed` filters
+        cand_keys = [f"antigravity:t9-c{i}" for i in range(6)]
+        extra_keys = [
+            "antigravity:t9-wt", "antigravity:t9-mal-sp", "antigravity:t9-bad-settled",
+            "antigravity:t9-bad-run", "antigravity:t9-bad-stream", "antigravity:t9-cross-parent",
+            "P", "--remove-worktree",
+        ]
+        disp_records = {
+            f"fp-{k}": {"card_id": "T9", "workspace": str(ws), "status": "success", "session_key": k}
+            for k in [*cand_keys, *extra_keys]
+        }
+        disp_records["fp-cref-opt"] = {
+            "card_id": "T9", "workspace": str(ws), "status": "success", "client_ref": "cref-opt-key",
+        }
+        (state_dir / "executor-dispatcher-state.json").write_text(
+            json.dumps({"records": disp_records}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        live_sessions = [
+            {"sessionKey": "antigravity:coord-top", "workdir": str(ws), "runState": "running"},
+            {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t9-wt", "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": cand_keys[1], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t9-mal-sp", "workdir": str(ws), "runState": "completed", "spawnedFrom": 999, "spawned": {"from": "antigravity:coord-top"}},
+            {"sessionKey": cand_keys[2], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t9-bad-settled", "workdir": str(ws), "runState": "completed", "settled": 0, "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t9-bad-run", "workdir": str(ws), "runState": "completed", "running": {}, "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t9-bad-stream", "workdir": str(ws), "runState": "completed", "streaming": [], "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "antigravity:t9-cross-parent", "workdir": str(ws), "runState": "completed", "source": "managed", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "claude:native-child", "workdir": str(ws), "runState": "running", "source": "native", "spawnedFrom": "antigravity:t9-cross-parent"},
+            {"sessionKey": " P ", "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": "--remove-worktree", "workdir": str(ws), "runState": "completed", "clientRef": "cref-opt-key", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": cand_keys[3], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": cand_keys[4], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            {"sessionKey": cand_keys[5], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+        ]
+
+        if self.log_file.exists():
+            self.log_file.unlink()
+        self.set_behavior({"sessions": live_sessions, "worktree_map": {"antigravity:t9-wt": "/tmp/wt9"}})
+        p_def = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            ["--workspace", str(ws), "--card", "T9", "--workers", "1", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        self.assertEqual(p_def.returncode, 0, msg=p_def.stdout + p_def.stderr)
+        d_serial = json.loads(p_def.stdout)
+        self.assertEqual(d_serial["source"], "all")
+        sess_calls = [c["args"] for c in self.read_mock_calls() if "sessions" in c["args"]]
+        self.assertEqual(len(sess_calls), 1)
+        self.assertNotIn("--source", sess_calls[0])
+        self.assertEqual([c["sessionKey"] for c in d_serial["candidates"]], cand_keys)
+        prot_map = {p["sessionKey"]: p["reason"] for p in d_serial["protected"]}
+        self.assertEqual(prot_map["antigravity:t9-wt"], "has_worktree")
+        self.assertEqual(prot_map["antigravity:t9-mal-sp"], "spawned_from_conflict")
+        self.assertEqual(prot_map["antigravity:t9-bad-settled"], "unsettled_session")
+        self.assertEqual(prot_map["antigravity:t9-bad-run"], "active_session")
+        self.assertEqual(prot_map["antigravity:t9-bad-stream"], "active_session")
+        self.assertEqual(prot_map["antigravity:t9-cross-parent"], "is_parent_session")
+        self.assertEqual(prot_map[" P "], "malformed_session_entry")
+        self.assertEqual(prot_map["--remove-worktree"], "malformed_session_entry")
+
+        # Explicit `--source managed` passes `--source managed` and does NOT auto-fallback on CLI rejection
+        if self.log_file.exists():
+            self.log_file.unlink()
+        self.set_behavior({
+            "sessions": live_sessions,
+            "worktree_map": {"antigravity:t9-wt": "/tmp/wt9"},
+            "sessions_reject_source_managed": True,
+            "sessions_reject_source_rc": 2,
+        })
+        p_mgd_rej = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            ["--workspace", str(ws), "--card", "T9", "--source", "managed", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        self.assertEqual(p_mgd_rej.returncode, 1)
+        d_mgd_rej = json.loads(p_mgd_rej.stdout)
+        self.assertEqual(d_mgd_rej["source"], "managed")
+        self.assertEqual(d_mgd_rej["errors"][0]["host_returncode"], 2)
+        mgd_calls = [c["args"] for c in self.read_mock_calls() if "sessions" in c["args"]]
+        self.assertEqual(len(mgd_calls), 1)
+        self.assertIn("--source", mgd_calls[0])
+
+        # 3. Concurrent delete-info speedup + 100% deterministic ordering parity with --workers 1
+        staggered = {cand_keys[i]: 0.55 - i * 0.06 for i in range(6)}
+        staggered["antigravity:t9-wt"] = 0.50
+        self.set_behavior({
+            "sessions": live_sessions,
+            "worktree_map": {"antigravity:t9-wt": "/tmp/wt9"},
+            "delete_info_delay_by_key": staggered,
+        })
+        t0_s = time.perf_counter()
+        p_ser_t = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            ["--workspace", str(ws), "--card", "T9", "--workers", "1", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        dt_ser = time.perf_counter() - t0_s
+        self.assertEqual(p_ser_t.returncode, 0)
+        t0_c = time.perf_counter()
+        p_conc = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            ["--workspace", str(ws), "--card", "T9", "--workers", "6", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        dt_conc = time.perf_counter() - t0_c
+        self.assertEqual(p_conc.returncode, 0, msg=p_conc.stdout + p_conc.stderr)
+        d_conc = json.loads(p_conc.stdout)
+        self.assertLess(dt_conc, dt_ser * 0.75, msg=f"concurrent ({dt_conc:.2f}s) not meaningfully faster than serial ({dt_ser:.2f}s)")
+        self.assertEqual(d_conc["candidates"], d_serial["candidates"])
+        self.assertEqual(d_conc["protected"], d_serial["protected"])
+
+        # 4. Read-only delete-info timeout retry (1x): verify exact per-key attempt counts (2, 2, 1 for non-124)
+        marker_dir = self.behavior_file.parent / "_mock_di_once"
+        if marker_dir.exists():
+            shutil.rmtree(marker_dir)
+        if self.log_file.exists():
+            self.log_file.unlink()
+        self.set_behavior({
+            "sessions": [
+                {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                {"sessionKey": cand_keys[1], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                {"sessionKey": cand_keys[2], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            ],
+            "delete_info_timeout_once_keys": [cand_keys[0]],
+            "delete_info_timeout_sleep_sec": 3.5,
+            "delete_info_delay_by_key": {cand_keys[1]: 3.5},
+            "delete_info_fail_keys": [cand_keys[2]],
+        })
+        p_retry = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T9",
+                "--timeout", "2", "--list-timeout", "10", "--workers", "3",
+                "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli),
+            ],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        self.assertEqual(p_retry.returncode, 0, msg=p_retry.stdout + p_retry.stderr)
+        d_retry = json.loads(p_retry.stdout)
+        self.assertEqual([c["sessionKey"] for c in d_retry["candidates"]], [cand_keys[0]])
+        prot_retry = {p["sessionKey"]: p for p in d_retry["protected"]}
+        self.assertEqual(prot_retry[cand_keys[1]]["reason"], "delete_info_failed")
+        self.assertIn("timeout after 2s", prot_retry[cand_keys[1]]["detail"])
+        self.assertEqual(prot_retry[cand_keys[2]]["reason"], "delete_info_failed")
+        di_counts: dict[str, int] = {}
+        for c in self.read_mock_calls():
+            if "delete-info" in c["args"] and "--session" in c["args"]:
+                k = c["args"][c["args"].index("--session") + 1]
+                di_counts[k] = di_counts.get(k, 0) + 1
+        self.assertEqual(di_counts.get(cand_keys[0]), 2, msg=f"transient timeout must try exactly twice: {di_counts}")
+        self.assertEqual(di_counts.get(cand_keys[1]), 2, msg=f"persistent timeout must try exactly twice: {di_counts}")
+        self.assertEqual(di_counts.get(cand_keys[2]), 1, msg=f"non-124 failure must NOT retry: {di_counts}")
+
+        # 5. Mutation (`session delete`) timeout MUST NOT auto-retry (strictly 1 call -> host_action_failed)
+        if self.log_file.exists():
+            self.log_file.unlink()
+        self.set_behavior({
+            "sessions": [
+                {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            ],
+            "delete_delay_by_key": {cand_keys[0]: 3.5},
+        })
+        p_del_to = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T9", "--apply",
+                "--timeout", "2", "--list-timeout", "10",
+                "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli),
+            ],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        self.assertEqual(p_del_to.returncode, 1, msg=p_del_to.stdout + p_del_to.stderr)
+        d_del_to = json.loads(p_del_to.stdout)
+        self.assertFalse(d_del_to["ok"])
+        self.assertEqual(d_del_to["executed"], [])
+        self.assertEqual(d_del_to["errors"][0]["reason"], "host_action_failed")
+        self.assertEqual(d_del_to["errors"][0]["returncode"], 124)
+        del_calls = [c["args"] for c in self.read_mock_calls() if "delete" in c["args"] and "delete-info" not in c["args"]]
+        self.assertEqual(len(del_calls), 1, msg=f"session delete must NOT auto-retry on timeout: {del_calls}")
+
+        # 6. Pre-apply live re-verification defeats TOCTOU mutations during concurrent delete-info
+        seq_file = self.behavior_file.parent / "_mock_sessions_seq.txt"
+        if seq_file.exists():
+            seq_file.unlink()
+        if self.log_file.exists():
+            self.log_file.unlink()
+        self.set_behavior({
+            "sessions_sequence": [
+                [
+                    {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                    {"sessionKey": cand_keys[1], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                ],
+                [
+                    {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "running", "spawnedFrom": "antigravity:coord-top"},
+                    {"sessionKey": "antigravity:new-child-of-c0", "workdir": str(ws), "runState": "running", "spawnedFrom": cand_keys[0]},
+                    {"sessionKey": cand_keys[1], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                ],
+            ],
+            "on_delete_info_mutate": {
+                "trigger_key": cand_keys[1],
+                "rewrite_card_path": str(card_t9),
+                "rewrite_card_text": "# T9 提速测试\n\n## 进度回写\n\n- 状态：⏳执行中\n",
+            },
+        })
+        p_race = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T9", "--apply", "--workers", "2",
+                "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli),
+            ],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        # Restore card_t9 immediately
+        card_t9.write_text("# T9 提速测试\n\n## 进度回写\n\n- 状态：✅已收口\n", encoding="utf-8", newline="\n")
+        self.assertEqual(p_race.returncode, 0, msg=p_race.stdout + p_race.stderr)
+        d_race = json.loads(p_race.stdout)
+        self.assertEqual(d_race["executed"], [], msg=f"TOCTOU stale candidates must NOT execute: {d_race}")
+        self.assertEqual(d_race["candidates"], [])
+        self.assertEqual(d_race["summary"]["scanned"], d_race["summary"]["candidates"] + d_race["summary"]["protected"])
+        race_del_calls = [c["args"] for c in self.read_mock_calls() if "delete" in c["args"] and "delete-info" not in c["args"]]
+        self.assertEqual(race_del_calls, [])
+
+        # 7. Error envelopes, duplicate JSON keys, non-bool delete-info ok/success, cross-action false receipt, NUL paths, raw ordering
+        for raw_out, label in (
+            ('{"ok":false,"error":"partial","sessions":[{"sessionKey":"antigravity:t9-c0","workdir":"' + str(ws).replace("\\", "\\\\") + '","runState":"completed","spawnedFrom":"antigravity:coord-top"}]}', "list_ok_false"),
+            ('[{"sessionKey":"antigravity:t9-c0","workdir":"' + str(ws).replace("\\", "\\\\") + '","runState":"running","runState":"completed","spawnedFrom":"antigravity:coord-top"}]', "dup_json_key"),
+        ):
+            self.set_behavior({"sessions_raw_stdout": raw_out, "sessions_raw_rc": 0})
+            p_env = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T9", "--apply", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_env.returncode, 1, msg=f"{label} must fail-closed: {p_env.stdout}")
+            self.assertFalse(json.loads(p_env.stdout)["ok"])
+
+        # delete-info non-bool ok=0 / success=false -> protected; delete receipt ok=true,archived=false -> host_action_failed
+        self.set_behavior({
+            "sessions": [
+                {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                {"sessionKey": cand_keys[1], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                {"sessionKey": cand_keys[2], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            ],
+            "delete_info_by_key": {
+                cand_keys[0]: {"rc": 0, "json": {"ok": 0, "worktreePath": None}},
+                cand_keys[1]: {"rc": 0, "json": {"success": False, "worktreePath": None}},
+            },
+            "delete_by_key": {
+                cand_keys[2]: {"rc": 0, "json": {"ok": True, "archived": False}},
+            },
+        })
+        p_rec = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            ["--workspace", str(ws), "--card", "T9", "--apply", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        self.assertEqual(p_rec.returncode, 1)
+        d_rec = json.loads(p_rec.stdout)
+        rec_prot = {p["sessionKey"]: p["reason"] for p in d_rec["protected"]}
+        self.assertEqual(rec_prot[cand_keys[0]], "delete_info_failed")
+        self.assertEqual(rec_prot[cand_keys[1]], "delete_info_failed")
+        self.assertEqual(d_rec["executed"], [])
+        self.assertEqual(d_rec["errors"][0]["reason"], "host_action_failed")
+
+        # Raw ordering preservation across normal + malformed + duplicate + NUL workdir entries
+        self.set_behavior({
+            "sessions": [
+                {"sessionKey": "antigravity:coord-top", "workdir": str(ws), "runState": "running"},
+                "not-a-dict",
+                {"sessionKey": "dup-k", "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                {"workdir": str(ws), "runState": "completed"},
+                {"sessionKey": "dup-k", "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                {"sessionKey": "nul-wd", "workdir": str(ws) + "\x00bad", "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+            ],
+        })
+        p_ord = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            ["--workspace", str(ws), "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        self.assertEqual(p_ord.returncode, 0, msg=p_ord.stdout + p_ord.stderr)
+        d_ord = json.loads(p_ord.stdout)
+        self.assertEqual(
+            [p["sessionKey"] for p in d_ord["protected"]],
+            ["antigravity:coord-top", None, "dup-k", None, "dup-k", "nul-wd"],
+        )
+        self.assertEqual(d_ord["protected"][-1]["reason"], "malformed_session_entry")
+
+        # NUL path in ledger -> structured ledger_corrupted (0 host calls, no ValueError crash)
+        nul_state = self.tmp / "nul_ledger_state"
+        nul_state.mkdir(parents=True, exist_ok=True)
+        (nul_state / "executor-dispatcher-state.json").write_text(
+            json.dumps({"records": {"fp1": {"card_id": "T9", "workspace": str(ws) + "\x00x", "status": "success", "sessionKey": "k1"}}}),
+            encoding="utf-8",
+        )
+        p_nul_led = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            ["--workspace", str(ws), "--state-dir", str(nul_state), "--mirasim-bin", str(self.mock_cli)],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        self.assertEqual(p_nul_led.returncode, 1)
+        d_nul_led = json.loads(p_nul_led.stdout)
+        self.assertFalse(d_nul_led["ok"])
+        self.assertEqual(d_nul_led["errors"][0]["reason"], "ledger_corrupted")
+
+        # 8. ThreadPoolExecutor dispatch failure -> structured audit JSON (ok=False, unfinished protected)
+        spec = importlib.util.spec_from_file_location("ms_pool_mod", str(MANAGE_SESSIONS_SCRIPT))
+        assert spec and spec.loader
+        ms_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = ms_mod
+        try:
+            spec.loader.exec_module(ms_mod)
+            self.set_behavior({
+                "sessions": [
+                    {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                    {"sessionKey": cand_keys[1], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                ],
+            })
+            import io
+            from contextlib import redirect_stdout
+
+            buf = io.StringIO()
+            with mock.patch.object(ms_mod.concurrent.futures, "ThreadPoolExecutor", side_effect=RuntimeError("can't start new thread")):
+                with mock.patch.dict(
+                    os.environ,
+                    {"MOCK_BEHAVIOR_FILE": str(self.behavior_file), "MOCK_LOG_FILE": str(self.log_file)},
+                    clear=False,
+                ):
+                    os.environ.pop("MIRASIM_SESSION_KEY", None)
+                    os.environ.pop("MIRASIM_CURRENT_SESSION", None)
+                    with redirect_stdout(buf):
+                        rc_pool = ms_mod.main([
+                            "--workspace", str(ws), "--card", "T9", "--workers", "2",
+                            "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli),
+                        ])
+            self.assertEqual(rc_pool, 1, msg=buf.getvalue())
+            d_pool = json.loads(buf.getvalue())
+            self.assertFalse(d_pool["ok"], msg=buf.getvalue())
+            self.assertEqual(d_pool["candidates"], [], msg=buf.getvalue())
+            self.assertEqual(d_pool["errors"][0].get("reason"), "delete_info_pool_failed", msg=buf.getvalue())
+            self.assertEqual({p["sessionKey"]: p["reason"] for p in d_pool["protected"]}, {
+                cand_keys[0]: "delete_info_failed",
+                cand_keys[1]: "delete_info_failed",
+            })
+
+            # 9. Windows `.cmd` & early-exit launcher timeout MUST kill descendants within budget via Job Object
+            if os.name == "nt":
+                marker = self.tmp / "win_cmd_leak_marker.txt"
+                child_py = self.tmp / "slow_child.py"
+                child_py.write_text(
+                    "import pathlib, time\ntime.sleep(2.6)\n"
+                    f"pathlib.Path({str(marker)!r}).write_text('LEAKED', encoding='utf-8')\n",
+                    encoding="utf-8",
+                )
+                wrap_cmd = self.tmp / "slow_wrapper.cmd"
+                wrap_cmd.write_text(
+                    f'@echo off\r\n"{sys.executable}" -B "{child_py}"\r\n',
+                    encoding="utf-8",
+                )
+                t_w0 = time.perf_counter()
+                w_rc, w_parsed, _, w_err = ms_mod.run_mirasim_json([str(wrap_cmd)], 4970, ["sessions"], timeout_sec=1)
+                dt_w = time.perf_counter() - t_w0
+                self.assertEqual(w_rc, 124)
+                self.assertIsNone(w_parsed)
+                self.assertIn("timeout after 1s", w_err)
+                self.assertLess(dt_w, 1.8, msg=f"Windows .cmd timeout leaked past budget: {dt_w:.2f}s")
+
+                # Early-exit launcher leaving descendant holding stdout pipe
+                marker2 = self.tmp / "win_early_exit_leak.txt"
+                child2_py = self.tmp / "slow_child2.py"
+                child2_py.write_text(
+                    "import pathlib, time\ntime.sleep(2.6)\n"
+                    f"pathlib.Path({str(marker2)!r}).write_text('LEAKED2', encoding='utf-8')\n",
+                    encoding="utf-8",
+                )
+                launcher_py = self.tmp / "early_launcher.py"
+                launcher_py.write_text(
+                    f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-B', {str(child2_py)!r}])\n",
+                    encoding="utf-8",
+                )
+                t_w1 = time.perf_counter()
+                w2_rc, w2_parsed, _, w2_err = ms_mod.run_mirasim_json(
+                    [sys.executable, "-B", str(launcher_py)], 4970, ["sessions"], timeout_sec=1
+                )
+                dt_w2 = time.perf_counter() - t_w1
+                self.assertEqual(w2_rc, 124)
+                self.assertIsNone(w2_parsed)
+                self.assertIn("timeout after 1s", w2_err)
+                self.assertLess(dt_w2, 1.8, msg=f"Early-exit launcher timeout leaked past budget: {dt_w2:.2f}s")
+                time.sleep(2.2)
+                self.assertFalse(marker.exists(), msg="Descendant of .cmd survived timeout and wrote marker!")
+                self.assertFalse(marker2.exists(), msg="Descendant of early-exit launcher survived timeout!")
+
+            # 10. Strict control-char/JSON/receipt/TOCTOU regressions: C1 control char (U+0085), NaN JSON rejection, explicit source_mismatch,
+            #     wrong-key deleted/archived string receipt, mid-batch TOCTOU & worktree re-verify, worker exception errors[]
+            self.set_behavior({
+                "sessions": [
+                    {"sessionKey": "P\u0085Q", "workdir": str(ws), "runState": "completed", "clientRef": "cref-opt-key", "spawnedFrom": "antigravity:coord-top"},
+                    {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "source": "native", "spawnedFrom": "antigravity:coord-top"},
+                ],
+            })
+            p_r2a = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T9", "--source", "managed", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_r2a.returncode, 0, msg=p_r2a.stdout + p_r2a.stderr)
+            d_r2a = json.loads(p_r2a.stdout)
+            self.assertEqual(d_r2a["candidates"], [])
+            # Note: mock filters source=='native' under --source managed; inject raw stdout to simulate host ignoring --source
+            self.set_behavior({
+                "sessions_raw_stdout": json.dumps([
+                    {"sessionKey": "P\u0085Q", "workdir": str(ws), "runState": "completed", "clientRef": "cref-opt-key", "spawnedFrom": "antigravity:coord-top"},
+                    {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "source": "native", "spawnedFrom": "antigravity:coord-top"},
+                ]),
+                "sessions_raw_rc": 0,
+            })
+            p_r2b = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T9", "--source", "managed", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_r2b.returncode, 0, msg=p_r2b.stdout + p_r2b.stderr)
+            d_r2b = json.loads(p_r2b.stdout)
+            r2b_prot = {p["sessionKey"]: p["reason"] for p in d_r2b["protected"]}
+            self.assertEqual(r2b_prot["P\u0085Q"], "malformed_session_entry")
+            self.assertEqual(r2b_prot[cand_keys[0]], "source_mismatch")
+
+            # Non-finite NaN JSON rejected fail-closed (strict RFC 8259)
+            self.set_behavior({
+                "sessions_raw_stdout": '[{"sessionKey":"antigravity:t9-c0","workdir":"' + str(ws).replace("\\", "\\\\") + '","runState":NaN,"spawnedFrom":"antigravity:coord-top"}]',
+                "sessions_raw_rc": 0,
+            })
+            p_nan = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T9", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_nan.returncode, 1)
+            self.assertFalse(json.loads(p_nan.stdout)["ok"])
+
+            # Action receipt with wrong deleted/archived string key -> host_action_unconfirmed
+            self.set_behavior({
+                "sessions": [{"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"}],
+                "delete_by_key": {cand_keys[0]: {"rc": 0, "json": {"ok": True, "deleted": cand_keys[1]}}},
+            })
+            p_wkey = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T9", "--apply", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_wkey.returncode, 1)
+            d_wkey = json.loads(p_wkey.stdout)
+            self.assertEqual(d_wkey["executed"], [])
+            self.assertEqual(d_wkey["errors"][0]["reason"], "host_action_unconfirmed")
+
+            # Mid-batch TOCTOU: deleting c0 reopens T9 card -> c1 MUST be blocked by per-item re-verify!
+            if self.log_file.exists():
+                self.log_file.unlink()
+            dyn_wt = self.behavior_file.parent / "_mock_dynamic_wt.json"
+            if dyn_wt.exists():
+                dyn_wt.unlink()
+            self.set_behavior({
+                "sessions": [
+                    {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                    {"sessionKey": cand_keys[1], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                ],
+                "on_delete_mutate": {
+                    "trigger_key": cand_keys[0],
+                    "rewrite_card_path": str(card_t9),
+                    "rewrite_card_text": "# T9 提速测试\n\n## 进度回写\n\n- 状态：⏳执行中\n",
+                },
+            })
+            p_mid = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T9", "--apply", "--workers", "2", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            card_t9.write_text("# T9 提速测试\n\n## 进度回写\n\n- 状态：✅已收口\n", encoding="utf-8", newline="\n")
+            self.assertEqual(p_mid.returncode, 0, msg=p_mid.stdout + p_mid.stderr)
+            d_mid = json.loads(p_mid.stdout)
+            self.assertEqual([e["sessionKey"] for e in d_mid["executed"]], [cand_keys[0]])
+            self.assertEqual({p["sessionKey"]: p["reason"] for p in d_mid["protected"]}.get(cand_keys[1]), "open_card_active_session")
+
+            # Newly attached worktree during concurrent probe window -> blocked by per-item fresh delete-info!
+            if dyn_wt.exists():
+                dyn_wt.unlink()
+            self.set_behavior({
+                "sessions": [
+                    {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                    {"sessionKey": cand_keys[1], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                ],
+                "on_delete_info_mutate": {
+                    "trigger_key": cand_keys[1],
+                    "attach_worktree_key": cand_keys[0],
+                    "attach_worktree_path": "/tmp/newly-attached-wt",
+                },
+            })
+            p_wt_race = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T9", "--apply", "--workers", "1", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            if dyn_wt.exists():
+                dyn_wt.unlink()
+            self.assertEqual(p_wt_race.returncode, 0, msg=p_wt_race.stdout + p_wt_race.stderr)
+            d_wt_race = json.loads(p_wt_race.stdout)
+            self.assertEqual([e["sessionKey"] for e in d_wt_race["executed"]], [cand_keys[1]])
+            self.assertEqual({p["sessionKey"]: p["reason"] for p in d_wt_race["protected"]}.get(cand_keys[0]), "has_worktree")
+
+            # Internal worker exception (both initial AND final probe) MUST emit errors[] & rc=1 without dropping prior executed
+            buf_w = io.StringIO()
+            with mock.patch.object(ms_mod, "_probe_delete_info", side_effect=RuntimeError("boom-worker")):
+                with mock.patch.dict(
+                    os.environ,
+                    {"MOCK_BEHAVIOR_FILE": str(self.behavior_file), "MOCK_LOG_FILE": str(self.log_file)},
+                    clear=False,
+                ):
+                    os.environ.pop("MIRASIM_SESSION_KEY", None)
+                    os.environ.pop("MIRASIM_CURRENT_SESSION", None)
+                    with redirect_stdout(buf_w):
+                        rc_wex = ms_mod.main([
+                            "--workspace", str(ws), "--card", "T9", "--workers", "2",
+                            "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli),
+                        ])
+            self.assertEqual(rc_wex, 1, msg=buf_w.getvalue())
+            d_wex = json.loads(buf_w.getvalue())
+            self.assertFalse(d_wex["ok"])
+            self.assertEqual(d_wex["errors"][0]["reason"], "delete_info_worker_exception")
+
+            # 11. Null/overflow/receipt/drift regressions: explicit source=null, 1e999 float overflow, non-string/null action receipt field,
+            #     final delete-info exception preserving prior executed, and ledger status drift (success -> voided)
+            self.set_behavior({
+                "sessions_raw_stdout": json.dumps([
+                    {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "source": None, "spawnedFrom": "antigravity:coord-top"},
+                ]),
+                "sessions_raw_rc": 0,
+            })
+            p_nullsrc = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T9", "--source", "managed", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_nullsrc.returncode, 0, msg=p_nullsrc.stdout + p_nullsrc.stderr)
+            self.assertEqual({p["sessionKey"]: p["reason"] for p in json.loads(p_nullsrc.stdout)["protected"]}.get(cand_keys[0]), "source_mismatch")
+
+            # 1e999 float overflow rejected fail-closed at parse time (never breaks json.dumps allow_nan=False)
+            self.set_behavior({
+                "sessions_raw_stdout": '[{"sessionKey":"antigravity:t9-c0","workdir":"' + str(ws).replace("\\", "\\\\") + '","runState":1e999,"spawnedFrom":"antigravity:coord-top"}]',
+                "sessions_raw_rc": 0,
+            })
+            p_ovf = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T9", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_ovf.returncode, 1)
+            self.assertFalse(json.loads(p_ovf.stdout)["ok"])
+
+            # Non-string / null action field in receipt (`deleted`: null/0/1/{}/[]) -> host_action_unconfirmed
+            for bad_act_val in (None, 0, 1, {}, []):
+                self.set_behavior({
+                    "sessions": [{"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"}],
+                    "delete_by_key": {cand_keys[0]: {"rc": 0, "json": {"ok": True, "deleted": bad_act_val}}},
+                })
+                p_badv = self.run_script(
+                    MANAGE_SESSIONS_SCRIPT,
+                    ["--workspace", str(ws), "--card", "T9", "--apply", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                    clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+                )
+                self.assertEqual(p_badv.returncode, 1, msg=f"bad_act_val={bad_act_val!r}: {p_badv.stdout}")
+                d_badv = json.loads(p_badv.stdout)
+                self.assertEqual(d_badv["executed"], [])
+                self.assertEqual(d_badv["errors"][0]["reason"], "host_action_unconfirmed")
+
+            # Final delete-info exception on candidate B preserves candidate A's executed[] + emits full audit JSON (rc=1)
+            self.set_behavior({
+                "sessions": [
+                    {"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                    {"sessionKey": cand_keys[1], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"},
+                ],
+            })
+            real_probe = ms_mod._probe_delete_info
+            call_counts: dict[str, int] = {}
+
+            def _flaky_final_probe(mcmd, port, skey, *, timeout_sec, max_timeout_retries=1):
+                call_counts[skey] = call_counts.get(skey, 0) + 1
+                if skey == cand_keys[1] and call_counts[skey] >= 2:
+                    raise RuntimeError("late-final-probe-boom")
+                return real_probe(mcmd, port, skey, timeout_sec=timeout_sec, max_timeout_retries=max_timeout_retries)
+
+            buf_late = io.StringIO()
+            with mock.patch.object(ms_mod, "_probe_delete_info", side_effect=_flaky_final_probe):
+                with mock.patch.dict(
+                    os.environ,
+                    {"MOCK_BEHAVIOR_FILE": str(self.behavior_file), "MOCK_LOG_FILE": str(self.log_file)},
+                    clear=False,
+                ):
+                    os.environ.pop("MIRASIM_SESSION_KEY", None)
+                    os.environ.pop("MIRASIM_CURRENT_SESSION", None)
+                    with redirect_stdout(buf_late):
+                        rc_late = ms_mod.main([
+                            "--workspace", str(ws), "--card", "T9", "--apply", "--workers", "1",
+                            "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli),
+                        ])
+            self.assertEqual(rc_late, 1, msg=buf_late.getvalue())
+            d_late = json.loads(buf_late.getvalue())
+            self.assertFalse(d_late["ok"])
+            self.assertEqual([e["sessionKey"] for e in d_late["executed"]], [cand_keys[0]])
+            self.assertEqual({p["sessionKey"]: p["reason"] for p in d_late["protected"]}.get(cand_keys[1]), "delete_info_failed")
+            self.assertEqual(d_late["errors"][0]["reason"], "delete_info_worker_exception")
+
+            # Ledger status drift (success -> voided) during probe window -> stale_snapshot_changed (0 mutation)
+            drift_state = self.tmp / "drift_ledger_state"
+            drift_state.mkdir(parents=True, exist_ok=True)
+            drift_led = drift_state / "executor-dispatcher-state.json"
+            drift_led.write_text(
+                json.dumps({"records": {"fp-d0": {"card_id": "T9", "workspace": str(ws), "status": "success", "session_key": cand_keys[0]}}}),
+                encoding="utf-8",
+            )
+            self.set_behavior({
+                "sessions": [{"sessionKey": cand_keys[0], "workdir": str(ws), "runState": "completed", "spawnedFrom": "antigravity:coord-top"}],
+                "on_delete_info_mutate": {
+                    "trigger_key": cand_keys[0],
+                    "rewrite_ledger_path": str(drift_led),
+                    "rewrite_ledger_text": json.dumps({"records": {"fp-d0": {"card_id": "T9", "workspace": str(ws), "status": "voided", "session_key": cand_keys[0]}}}),
+                },
+            })
+            p_drift = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T9", "--apply", "--state-dir", str(drift_state), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_drift.returncode, 0, msg=p_drift.stdout + p_drift.stderr)
+            d_drift = json.loads(p_drift.stdout)
+            self.assertEqual(d_drift["executed"], [])
+            self.assertEqual({p["sessionKey"]: p["reason"] for p in d_drift["protected"]}.get(cand_keys[0]), "stale_snapshot_changed")
+        finally:
+            sys.modules.pop(spec.name, None)
+
+
+class TestT9ResilienceAndCompat(MirasimToolsTestBase):
+    """T9 real-world defect fixes: manage_sessions done/string-receipt, prefix reviewer rows, and void/fail recovery."""
+
+    def test_t9_manage_sessions_done_phase_and_string_receipt(self) -> None:
+        ws = self.tmp / "t9_ms_ws"
+        cards_dir = ws / "文档" / "任务卡"
+        cards_dir.mkdir(parents=True, exist_ok=True)
+        (cards_dir / "T8_护眼调研.md").write_text(
+            "# T8 护眼调研\n\n## 进度回写\n\n- 状态：✅已收口\n- 执行方：家族【Google】\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        skeys = [
+            "codex:t8-done-completed",
+            "codex:t8-done-no-runstate",
+            "codex:t8-done-running-runstate",
+            "codex:t8-done-running-flag",
+            "codex:t8-done-unsettled",
+        ]
+        state_dir = self.tmp / "t9_ms_state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "executor-dispatcher-state.json").write_text(
+            json.dumps({
+                "records": {
+                    f"fp-{i}": {"card_id": "T8", "workspace": str(ws), "status": "success", "session_key": sk}
+                    for i, sk in enumerate(skeys)
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        # 1. phase="done" terminal eligibility & fail-closed guards
+        self.set_behavior({
+            "sessions": [
+                {"sessionKey": "antigravity:coord-top", "workdir": str(ws), "runState": "running"},
+                {"sessionKey": "codex:t8-done-completed", "workdir": str(ws), "phase": "done", "runState": "completed", "running": False, "settled": True, "spawnedFrom": "antigravity:coord-top"},
+                {"sessionKey": "codex:t8-done-no-runstate", "workdir": str(ws), "phase": "done", "spawnedFrom": "antigravity:coord-top"},
+                {"sessionKey": "codex:t8-done-running-runstate", "workdir": str(ws), "phase": "done", "runState": "running", "spawnedFrom": "antigravity:coord-top"},
+                {"sessionKey": "codex:t8-done-running-flag", "workdir": str(ws), "phase": "done", "runState": "completed", "running": True, "spawnedFrom": "antigravity:coord-top"},
+                {"sessionKey": "codex:t8-done-unsettled", "workdir": str(ws), "phase": "done", "runState": "completed", "settled": False, "spawnedFrom": "antigravity:coord-top"},
+            ],
+        })
+        p_dry = self.run_script(
+            MANAGE_SESSIONS_SCRIPT,
+            ["--workspace", str(ws), "--card", "T8", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+            clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+        )
+        self.assertEqual(p_dry.returncode, 0, msg=p_dry.stdout + p_dry.stderr)
+        d_dry = json.loads(p_dry.stdout)
+        self.assertEqual(
+            {c["sessionKey"] for c in d_dry["candidates"]},
+            {"codex:t8-done-completed", "codex:t8-done-no-runstate"},
+            msg=d_dry,
+        )
+        prot = {p["sessionKey"]: p["reason"] for p in d_dry["protected"]}
+        self.assertEqual(prot.get("codex:t8-done-running-runstate"), "active_run_state")
+        self.assertEqual(prot.get("codex:t8-done-running-flag"), "active_session")
+        self.assertEqual(prot.get("codex:t8-done-unsettled"), "unsettled_session")
+
+        # 2. --apply exact string receipt {"deleted": "<skey>"} (delete) and {"archived": "<skey>"} (archive)
+        target_key = "codex:t8-done-completed"
+        for action, field, by_key in (
+            ("delete", "deleted", "delete_by_key"),
+            ("archive", "archived", "archive_by_key"),
+        ):
+            self.set_behavior({
+                "sessions": [{"sessionKey": target_key, "workdir": str(ws), "phase": "done", "runState": "completed", "spawnedFrom": "antigravity:coord-top"}],
+                by_key: {target_key: {"rc": 0, "json": {field: target_key}}},
+            })
+            p_ok = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T8", "--action", action, "--apply", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_ok.returncode, 0, msg=f"{action} exact string receipt failed: {p_ok.stdout}\n{p_ok.stderr}")
+            d_ok = json.loads(p_ok.stdout)
+            self.assertTrue(d_ok["ok"])
+            self.assertEqual([e["sessionKey"] for e in d_ok["executed"]], [target_key])
+            self.assertEqual(d_ok["errors"], [])
+
+        # 3. Negative string/invalid/contradictory receipts stay strictly fail-closed
+        bad_cases = [
+            ("delete", "delete_by_key", {"deleted": ""}, "host_action_unconfirmed"),
+            ("delete", "delete_by_key", {"deleted": False}, "host_action_failed"),
+            ("delete", "delete_by_key", {"deleted": "codex:wrong-key"}, "host_action_unconfirmed"),
+            ("delete", "delete_by_key", {"deleted": 123}, "host_action_unconfirmed"),
+            ("delete", "delete_by_key", {"archived": target_key}, "host_action_unconfirmed"),
+            ("delete", "delete_by_key", {"deleted": target_key, "archived": "wrong"}, "host_action_unconfirmed"),
+            ("delete", "delete_by_key", {"ok": True, "archived": "wrong"}, "host_action_unconfirmed"),
+            ("delete", "delete_by_key", {"deleted": target_key, "archived": target_key}, "host_action_unconfirmed"),
+            ("delete", "delete_by_key", {"ok": True, "archived": True}, "host_action_unconfirmed"),
+            ("delete", "delete_by_key", {"ok": True, "archived": None}, "host_action_unconfirmed"),
+            ("delete", "delete_by_key", {"ok": True, "archived": False}, "host_action_failed"),
+            ("delete", "delete_by_key", {"deleted": target_key, "sessionKey": "codex:wrong-key"}, "host_action_unconfirmed"),
+            ("delete", "delete_by_key", {"deleted": target_key, "ok": False}, "host_action_failed"),
+            ("archive", "archive_by_key", {"archived": ""}, "host_action_unconfirmed"),
+            ("archive", "archive_by_key", {"archived": False}, "host_action_failed"),
+            ("archive", "archive_by_key", {"archived": "codex:wrong-key"}, "host_action_unconfirmed"),
+            ("archive", "archive_by_key", {"deleted": target_key}, "host_action_unconfirmed"),
+            ("archive", "archive_by_key", {"archived": target_key, "deleted": "wrong"}, "host_action_unconfirmed"),
+            ("archive", "archive_by_key", {"ok": True, "deleted": "wrong"}, "host_action_unconfirmed"),
+            ("archive", "archive_by_key", {"archived": target_key, "deleted": target_key}, "host_action_unconfirmed"),
+            ("archive", "archive_by_key", {"ok": True, "deleted": True}, "host_action_unconfirmed"),
+            ("archive", "archive_by_key", {"ok": True, "deleted": False}, "host_action_failed"),
+        ]
+        for action, by_key, receipt, expected_reason in bad_cases:
+            self.set_behavior({
+                "sessions": [{"sessionKey": target_key, "workdir": str(ws), "phase": "done", "runState": "completed", "spawnedFrom": "antigravity:coord-top"}],
+                by_key: {target_key: {"rc": 0, "json": receipt}},
+            })
+            p_bad = self.run_script(
+                MANAGE_SESSIONS_SCRIPT,
+                ["--workspace", str(ws), "--card", "T8", "--action", action, "--apply", "--state-dir", str(state_dir), "--mirasim-bin", str(self.mock_cli)],
+                clear_env=("MIRASIM_SESSION_KEY", "MIRASIM_CURRENT_SESSION"),
+            )
+            self.assertEqual(p_bad.returncode, 1, msg=f"{action} {receipt!r} must fail: {p_bad.stdout}")
+            d_bad = json.loads(p_bad.stdout)
+            self.assertEqual(d_bad["executed"], [])
+            self.assertEqual(d_bad["errors"][0]["reason"], expected_reason, msg=f"{action} {receipt!r}: {d_bad}")
+
+    def test_t9_trigger_review_prefix_reviewer_rows(self) -> None:
+        card_text = textwrap.dedent(
+            """\
+            # T9 前缀复核行解析
+            > 依赖：无
+            > 产物类型：分析建模　复核要求：跨家族　成品给谁看：内部
+            > 指定复核助手：CodeReviewer
+
+            ## 进度回写
+            - 状态：🟡待复核
+            - 执行方：工具【Antigravity】/ 模型【Gemini 4 Neon】/ 家族【Google】/ 开工【2026-12-31】/ 交回【2026-12-31】
+            - 一审复核方：工具【CLI】/ 模型【GLM-5.3】/ 家族【GLM】
+            - 二审复核方：工具【CLI】/ 模型【GPT-6】/ 家族【OpenAI】
+            - 终审复核方：工具【CLI】/ 模型【MiniMax-M4】/ 家族【MiniMax】
+            - R2 复核方：工具【CLI】/ 模型【DeepSeek-V4】/ 家族【DeepSeek】
+            - r3-复核方：工具【CLI】/ 模型【Claude】/ 家族【Anthropic】
+            跨家族复核方：工具【CLI】/ 模型【Qwen】/ 家族【Alibaba】
+            - 复核方（后缀兼容）：工具【CLI】/ 模型【Kimi】/ 家族【Moonshot】
+            - 复核报告：文档/T9_独立复核_Google.md
+            - 指定复核助手：@Google
+            - 复核要求：跨家族（Google）
+            - 外部复核方：工具【CLI】/ 模型【Gemini】/ 家族【Google】
+            <!-- - 初审复核方：工具【CLI】/ 模型【Gemini】/ 家族【Google】 -->
+            ```markdown
+            - 三审复核方：工具【CLI】/ 模型【Gemini】/ 家族【Google】
+            ```
+
+            ## 节外内容
+            - 二审复核方：工具【CLI】/ 模型【Gemini】/ 家族【Google】
+
+            ## 📋 独立复核方提示词
+            ```text
+            请冷读复核 T9。
+            ```
+            """
+        )
+        ws = self.make_workspace(card_id="T9", card_text=card_text)
+        p_dry = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T9",
+                "--mode", "mcp-lock", "--dry-run",
+                "--config", str(self.config_path),
+            ],
+        )
+        self.assertEqual(p_dry.returncode, 0, msg=p_dry.stdout + p_dry.stderr)
+        out = json.loads(p_dry.stdout)
+        rows = out["existing_reviewer_rows"]
+        labels = [r["label"] for r in rows]
+        self.assertEqual(
+            labels,
+            ["一审复核方", "二审复核方", "终审复核方", "R2 复核方", "r3-复核方", "跨家族复核方", "复核方（后缀兼容）"],
+            msg=rows,
+        )
+        all_fams = {f for r in rows for f in r["families"]}
+        self.assertEqual(all_fams, {"GLM", "OpenAI", "MiniMax", "DeepSeek", "Anthropic", "Alibaba", "Moonshot"})
+        self.assertNotIn("Google", all_fams)
+
+    def test_t9_trigger_review_void_fail_suggested_recovery(self) -> None:
+        ws = self.make_workspace(card_id="T91")
+        state_path = self.tmp / "t9_recovery_state.json"
+        lock_dir = self.tmp / "t9_recovery_locks"
+
+        # Config with GLM having 2 fallbacks + cross-family Codex alternative
+        cfg_multi = self.tmp / "cfg_multi.json"
+        cfg_multi.write_text(
+            json.dumps({
+                "version": 2,
+                "default_port": 4970,
+                "default_room": "general",
+                "code_order": ["glm", "codex"],
+                "prose_order": ["glm", "codex"],
+                "assistants": {
+                    "glm": {
+                        "name": "@GLM",
+                        "family": "GLM",
+                        "source": "tkhb-primary",
+                        "prompt_fallback": {"agent": "codex", "model": "glm-5.3", "source": "tkhb-primary"},
+                        "fallbacks": [
+                            {"source": "zhipu-direct", "agent": "codex", "model": "glm-5.3"},
+                            {"source": "backup-2", "agent": "codex", "model": "glm-5.3"},
+                        ],
+                    },
+                    "codex": {
+                        "name": "@codex",
+                        "family": "OpenAI",
+                        "source": "openai-native",
+                        "prompt_fallback": {"agent": "codex", "model": "gpt-6", "source": "openai-native"},
+                        "fallbacks": [],
+                    },
+                },
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        # 1. Lock primary (mcp-lock) -> --fail -> returns 2 suggestions: fallback[0] (zhipu-direct) + --next-reviewer
+        p_lock = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T91", "--reviewer", "glm",
+                "--mode", "mcp-lock", "--config", str(cfg_multi),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_lock.returncode, 0, msg=p_lock.stdout + p_lock.stderr)
+        fp1 = json.loads(p_lock.stdout)["fp"]
+
+        p_fail = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--fail", "--fp", fp1, "--error", "HTTP 429 rate limit",
+                "--config", str(cfg_multi),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_fail.returncode, 0, msg=p_fail.stdout + p_fail.stderr)
+        d_fail = json.loads(p_fail.stdout)
+        for req_k in ("ok", "action", "fp", "error", "failed_at", "lock_removed", "suggested_recovery"):
+            self.assertIn(req_k, d_fail)
+        self.assertEqual(d_fail["action"], "MARKED_FAILURE")
+        sugs1 = d_fail["suggested_recovery"]
+        self.assertEqual(len(sugs1), 2, msg=sugs1)
+        self.assertIn("--fallback-source zhipu-direct", sugs1[0])
+        self.assertIn("--mode mcp-lock", sugs1[0])
+        self.assertIn("--card T91", sugs1[0])
+        self.assertIn("--next-reviewer", sugs1[1])
+        self.assertNotIn(sys.executable, sugs1[0])
+        self.assertNotIn(str(TRIGGER_SCRIPT), sugs1[0])
+
+        # 2. Lock fallback[0] (zhipu-direct) -> --void -> advances to fallback[1] (backup-2) + --next-reviewer
+        p_lock2 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T91", "--reviewer", "glm",
+                "--fallback-source", "zhipu-direct",
+                "--mode", "mcp-lock", "--config", str(cfg_multi),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_lock2.returncode, 0, msg=p_lock2.stdout + p_lock2.stderr)
+        fp2 = json.loads(p_lock2.stdout)["fp"]
+
+        p_void = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--void", fp2, "--reason", "zhipu-direct 429",
+                "--config", str(cfg_multi),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_void.returncode, 0, msg=p_void.stdout + p_void.stderr)
+        d_void = json.loads(p_void.stdout)
+        for req_k in ("ok", "action", "fp", "void_reason", "lock_removed", "removed_locks", "suggested_recovery"):
+            self.assertIn(req_k, d_void)
+        self.assertEqual(d_void["action"], "VOIDED")
+        sugs2 = d_void["suggested_recovery"]
+        self.assertEqual(len(sugs2), 2, msg=sugs2)
+        self.assertIn("--fallback-source backup-2", sugs2[0])
+        self.assertIn("--next-reviewer", sugs2[1])
+
+        # Idempotent second --void (ALREADY_VOIDED) also keeps suggested_recovery
+        p_void_dup = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--void", fp2, "--reason", "dup",
+                "--config", str(cfg_multi),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_void_dup.returncode, 0, msg=p_void_dup.stdout + p_void_dup.stderr)
+        d_vdup = json.loads(p_void_dup.stdout)
+        self.assertEqual(d_vdup["action"], "ALREADY_VOIDED")
+        self.assertEqual(d_vdup["suggested_recovery"], sugs2)
+
+        # 3. Exhausted fallbacks (backup-2) -> only --next-reviewer (1 suggestion); missing config -> []
+        p_lock3 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T91", "--reviewer", "glm",
+                "--fallback-source", "backup-2",
+                "--mode", "mcp-lock", "--config", str(cfg_multi),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_lock3.returncode, 0, msg=p_lock3.stdout + p_lock3.stderr)
+        fp3 = json.loads(p_lock3.stdout)["fp"]
+        p_void3 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--void", fp3, "--reason", "all glm fallbacks exhausted",
+                "--config", str(cfg_multi),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_void3.returncode, 0, msg=p_void3.stdout + p_void3.stderr)
+        sugs3 = json.loads(p_void3.stdout)["suggested_recovery"]
+        self.assertEqual(len(sugs3), 1, msg=sugs3)
+        self.assertIn("--next-reviewer", sugs3[0])
+
+        # Missing config never breaks --void and returns suggested_recovery == []
+        p_lock4 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T91", "--reviewer", "codex",
+                "--mode", "mcp-lock", "--config", str(cfg_multi),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_lock4.returncode, 0, msg=p_lock4.stdout + p_lock4.stderr)
+        fp4 = json.loads(p_lock4.stdout)["fp"]
+        p_fail_nocfg = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--fail", "--fp", fp4, "--error", "timeout",
+                "--config", str(self.tmp / "nonexistent_cfg.json"),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_fail_nocfg.returncode, 0, msg=p_fail_nocfg.stdout + p_fail_nocfg.stderr)
+        self.assertEqual(json.loads(p_fail_nocfg.stdout)["suggested_recovery"], [])
+
+        # 4. Single-reviewer config with no fallbacks & no cross-family alt -> suggested_recovery == []
+        cfg_single = self.tmp / "cfg_single.json"
+        cfg_single.write_text(
+            json.dumps({
+                "version": 2,
+                "code_order": ["glm", "google_exec"],
+                "prose_order": ["glm", "google_exec"],
+                "assistants": {
+                    "glm": {
+                        "name": "@GLM",
+                        "family": "GLM",
+                        "prompt_fallback": {"agent": "codex", "model": "glm-5.3"},
+                        "fallbacks": [],
+                    },
+                    "google_exec": {
+                        "name": "@Gem",
+                        "family": "Google",
+                        "prompt_fallback": {"agent": "antigravity", "model": "gemini-4-neon"},
+                        "fallbacks": [],
+                    },
+                },
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        p_lock5 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T91", "--reviewer", "glm",
+                "--mode", "mcp-lock", "--config", str(cfg_single),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_lock5.returncode, 0, msg=p_lock5.stdout + p_lock5.stderr)
+        fp5 = json.loads(p_lock5.stdout)["fp"]
+        p_void5 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--void", fp5, "--reason", "no alt reviewer",
+                "--config", str(cfg_single),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_void5.returncode, 0, msg=p_void5.stdout + p_void5.stderr)
+        self.assertEqual(json.loads(p_void5.stdout)["suggested_recovery"], [])
+
+        # 5. Mode A (chat) record with fallbacks promotes --fallback-source mode to prompt (avoids CHAT_MODE_UNSUPPORTED)
+        chat_state = self.tmp / "t9_chat_state.json"
+        chat_state.write_text(
+            json.dumps({
+                "triggered": {
+                    "fp-chat-1": {
+                        "status": "pending",
+                        "workspace": str(ws),
+                        "card": "T91",
+                        "reviewer": "glm",
+                        "reviewer_id": "glm",
+                        "reviewer_family": "GLM",
+                        "source": "tkhb-primary",
+                        "executor_families": ["Google"],
+                        "requested_mode": "chat",
+                        "mode": "chat",
+                    }
+                }
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        p_fail_chat = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--fail", "--fp", "fp-chat-1", "--error", "chat 429",
+                "--config", str(cfg_multi),
+                "--state-path", str(chat_state), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_fail_chat.returncode, 0, msg=p_fail_chat.stdout + p_fail_chat.stderr)
+        sugs_chat = json.loads(p_fail_chat.stdout)["suggested_recovery"]
+        self.assertEqual(len(sugs_chat), 2, msg=sugs_chat)
+        self.assertIn("--mode prompt", sugs_chat[0])
+        self.assertIn("--fallback-source zhipu-direct", sugs_chat[0])
+        self.assertIn("--mode chat", sugs_chat[1])
+        self.assertIn("--next-reviewer", sugs_chat[1])
+
+    def test_markdown_parity_between_core_and_trigger_review(self) -> None:
+        """Core handoff_lib and trigger_review must agree (0 rows) on unclosed 4-bt, <pre>, and U+00A0 fake close."""
+        hl_spec = importlib.util.spec_from_file_location("handoff_lib_t9_parity", str(CORE_ASSETS_DIR / "handoff_lib.py"))
+        assert hl_spec and hl_spec.loader
+        hl_mod = importlib.util.module_from_spec(hl_spec)
+        sys.modules["handoff_lib_t9_parity"] = hl_mod
+        hl_spec.loader.exec_module(hl_mod)
+
+        cases = [
+            (
+                "unclosed_4bt",
+                "````markdown\n- 二审复核方：工具【CLI】/ 模型【GPT-6】/ 家族【OpenAI】\n",
+            ),
+            (
+                "raw_pre",
+                "<pre>\n- 二审复核方：工具【CLI】/ 模型【GPT-6】/ 家族【OpenAI】\n</pre>\n",
+            ),
+            (
+                "nbsp_fake_close",
+                "```markdown\n示例\n```\u00a0\n- 二审复核方：工具【CLI】/ 模型【GPT-6】/ 家族【OpenAI】\n```\n",
+            ),
+        ]
+        for label, hidden_row in cases:
+            card_text = (
+                f"# T92 {label}\n> 依赖：无\n> 产物类型：分析建模　复核要求：跨家族　成品给谁看：内部\n"
+                "> 指定复核助手：CodeReviewer\n\n"
+                "## 进度回写\n- 状态：🟡待复核\n"
+                "- 执行方：工具【CLI】/ 模型【Gemini 4 Neon】/ 家族【Google】\n"
+                f"{hidden_row}\n"
+                "## 📋 独立复核方提示词\n```text\n请冷读复核。\n```\n"
+            )
+            core_fams = hl_mod.extract_card_role_families(card_text, "reviewer")
+            self.assertEqual(core_fams, set(), msg=f"core {label} leaked {core_fams}")
+
+            # Note: unclosed_4bt swallows the review prompt too, so only run trigger_review dry-run on raw_pre & nbsp_fake_close
+            if label != "unclosed_4bt":
+                ws = self.make_workspace(card_id="T92", card_text=card_text)
+                p_dry = self.run_script(
+                    TRIGGER_SCRIPT,
+                    [
+                        "--workspace", str(ws), "--card", "T92",
+                        "--mode", "mcp-lock", "--dry-run",
+                        "--config", str(self.config_path),
+                    ],
+                )
+                self.assertEqual(p_dry.returncode, 0, msg=f"{label}: {p_dry.stdout}\n{p_dry.stderr}")
+                out = json.loads(p_dry.stdout)
+                self.assertEqual(out["existing_reviewer_rows"], [], msg=f"trigger_review {label}: {out}")
+            else:
+                import importlib.util as _iu2
+                tr_spec = _iu2.spec_from_file_location("tr_t9_parity", str(TRIGGER_SCRIPT))
+                assert tr_spec and tr_spec.loader
+                tr_mod = _iu2.module_from_spec(tr_spec)
+                tr_spec.loader.exec_module(tr_mod)
+                self.assertEqual(tr_mod.extract_progress_reviewer_rows(card_text), [])
+
+    def test_recovery_ambiguous_names_preverify_and_literal_quoting(self) -> None:
+        """Ambiguous fallback names (primary/99/--quiet/dup) use index; invalid family skipped; shell literal safe."""
+        ws = self.make_workspace(card_id="T93")
+        state_path = self.tmp / "t9_r2_rec_state.json"
+        lock_dir = self.tmp / "t9_r2_rec_locks"
+
+        # 1. Ambiguous fallback names: primary, 99, --quiet, and duplicate primary name -> all suggest index 0 & replay OK
+        for amb_name in ("primary", "99", "--quiet", "tkhb-primary"):
+            cfg_amb = self.tmp / f"cfg_amb_{abs(hash(amb_name))}.json"
+            cfg_amb.write_text(
+                json.dumps({
+                    "version": 2,
+                    "code_order": ["glm"],
+                    "prose_order": ["glm"],
+                    "assistants": {
+                        "glm": {
+                            "name": "@GLM",
+                            "family": "GLM",
+                            "source": "tkhb-primary",
+                            "prompt_fallback": {"agent": "codex", "model": "glm-5.3", "source": "tkhb-primary"},
+                            "fallbacks": [
+                                {"source": amb_name, "agent": "codex", "model": "glm-5.3"},
+                            ],
+                        },
+                    },
+                }, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            st_p = self.tmp / f"st_amb_{abs(hash(amb_name))}.json"
+            p_l = self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws), "--card", "T93", "--reviewer", "glm",
+                    "--mode", "mcp-lock", "--config", str(cfg_amb),
+                    "--state-path", str(st_p), "--lock-dir", str(lock_dir),
+                ],
+            )
+            self.assertEqual(p_l.returncode, 0, msg=p_l.stdout + p_l.stderr)
+            fp = json.loads(p_l.stdout)["fp"]
+            p_f = self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--fail", "--fp", fp, "--error", "429",
+                    "--config", str(cfg_amb),
+                    "--state-path", str(st_p), "--lock-dir", str(lock_dir),
+                ],
+            )
+            self.assertEqual(p_f.returncode, 0, msg=p_f.stdout + p_f.stderr)
+            d_f = json.loads(p_f.stdout)
+            self.assertEqual(len(d_f["suggested_recovery"]), 1, msg=d_f)
+            self.assertIn("--fallback-source 0", d_f["suggested_recovery"][0], msg=d_f)
+            argv0 = d_f["suggested_recovery_argv"][0]
+            self.assertEqual(argv0[argv0.index("--fallback-source") + 1], "0")
+
+            # Replay structured argv into --dry-run -> MUST select fallback_index == 0, NOT primary!
+            replay_args = argv0[2:] + ["--dry-run", "--config", str(cfg_amb)]
+            p_rep = self.run_script(TRIGGER_SCRIPT, replay_args)
+            self.assertEqual(p_rep.returncode, 0, msg=f"amb={amb_name}: {p_rep.stdout}\n{p_rep.stderr}")
+            d_rep = json.loads(p_rep.stdout)
+            self.assertTrue(d_rep["fallback_source_used"], msg=f"amb={amb_name}: {d_rep}")
+            self.assertEqual(d_rep["fallback_index"], 0, msg=f"amb={amb_name}: {d_rep}")
+
+        # 2. Pre-verification skips fallback[0] whose model collides with executor family (Google) and suggests fallback[1]
+        cfg_skip = self.tmp / "cfg_skip_bad_fb.json"
+        cfg_skip.write_text(
+            json.dumps({
+                "version": 2,
+                "code_order": ["glm"],
+                "prose_order": ["glm"],
+                "assistants": {
+                    "glm": {
+                        "name": "@GLM",
+                        "family": "GLM",
+                        "source": "tkhb-primary",
+                        "prompt_fallback": {"agent": "codex", "model": "glm-5.3", "source": "tkhb-primary"},
+                        "fallbacks": [
+                            {"source": "bad-google-fb", "agent": "antigravity", "model": "gemini-4-neon"},
+                            {"source": "good-glm-fb", "agent": "codex", "model": "glm-5.3"},
+                        ],
+                    },
+                },
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        p_l2 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T93", "--reviewer", "glm",
+                "--mode", "mcp-lock", "--config", str(cfg_skip),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_l2.returncode, 0, msg=p_l2.stdout + p_l2.stderr)
+        fp2 = json.loads(p_l2.stdout)["fp"]
+        p_v2 = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--void", fp2, "--reason", "429",
+                "--config", str(cfg_skip),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_v2.returncode, 0, msg=p_v2.stdout + p_v2.stderr)
+        d_v2 = json.loads(p_v2.stdout)
+        self.assertEqual(len(d_v2["suggested_recovery"]), 1, msg=d_v2)
+        self.assertIn("--fallback-source good-glm-fb", d_v2["suggested_recovery"][0])
+
+        # 3. Literal-safe quoting for test$env:MOCK (no PowerShell expandable string) + exact argv round-trip
+        lit_src = "test$env:MOCK"
+        cfg_lit = self.tmp / "cfg_lit.json"
+        cfg_lit.write_text(
+            json.dumps({
+                "version": 2,
+                "code_order": ["glm"],
+                "prose_order": ["glm"],
+                "assistants": {
+                    "glm": {
+                        "name": "@GLM",
+                        "family": "GLM",
+                        "source": "tkhb-primary",
+                        "prompt_fallback": {"agent": "codex", "model": "glm-5.3", "source": "tkhb-primary"},
+                        "fallbacks": [
+                            {"source": lit_src, "agent": "codex", "model": "glm-5.3"},
+                        ],
+                    },
+                },
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        st_lit = self.tmp / "st_lit.json"
+        p_ll = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T93", "--reviewer", "glm",
+                "--mode", "mcp-lock", "--config", str(cfg_lit),
+                "--state-path", str(st_lit), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_ll.returncode, 0, msg=p_ll.stdout + p_ll.stderr)
+        fp_lit = json.loads(p_ll.stdout)["fp"]
+        p_fl = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--fail", "--fp", fp_lit, "--error", "429",
+                "--config", str(cfg_lit),
+                "--state-path", str(st_lit), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_fl.returncode, 0, msg=p_fl.stdout + p_fl.stderr)
+        d_fl = json.loads(p_fl.stdout)
+        cmd_lit = d_fl["suggested_recovery"][0]
+        argv_lit = d_fl["suggested_recovery_argv"][0]
+        self.assertIn(f"'{lit_src}'", cmd_lit, msg=cmd_lit)
+        self.assertNotIn(f'"{lit_src}"', cmd_lit, msg=cmd_lit)
+        self.assertEqual(argv_lit[argv_lit.index("--fallback-source") + 1], lit_src)
+        # Replay structured argv into --dry-run
+        p_rep_lit = self.run_script(TRIGGER_SCRIPT, argv_lit[2:] + ["--dry-run", "--config", str(cfg_lit)])
+        self.assertEqual(p_rep_lit.returncode, 0, msg=p_rep_lit.stdout + p_rep_lit.stderr)
+        self.assertEqual(json.loads(p_rep_lit.stdout)["source"], lit_src)
+
+        if os.name == "nt":
+            ps_exe = shutil.which("pwsh") or shutil.which("powershell")
+            if ps_exe:
+                ps_check = (
+                    "$s=[Console]::In.ReadToEnd();"
+                    "$t=$null;$e=$null;"
+                    "$ast=[System.Management.Automation.Language.Parser]::ParseInput($s,[ref]$t,[ref]$e);"
+                    "$exp=@($ast.FindAll({$args[0] -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -or $args[0] -is [System.Management.Automation.Language.VariableExpressionAst]},$true)).Count;"
+                    "$cmd=$ast.FindAll({$args[0] -is [System.Management.Automation.Language.CommandAst]},$true)[0];"
+                    "$el=$cmd.CommandElements[-1];"
+                    "[PSCustomObject]@{errors=$e.Count;exp=$exp;type=$el.GetType().Name;val=$el.Value}|ConvertTo-Json -Compress"
+                )
+                p_ps = subprocess.run(
+                    [ps_exe, "-NoProfile", "-Command", ps_check],
+                    input=cmd_lit,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(p_ps.returncode, 0, msg=p_ps.stderr)
+                ps_res = json.loads(p_ps.stdout)
+                self.assertEqual(ps_res["errors"], 0, msg=ps_res)
+                self.assertEqual(ps_res["exp"], 0, msg=ps_res)
+                self.assertEqual(ps_res["type"], "StringConstantExpressionAst", msg=ps_res)
+                self.assertEqual(ps_res["val"], lit_src, msg=ps_res)
+
+    def test_fail_void_lock_ownership_and_race_safety(self) -> None:
+        """Old --fail/--void lacking ownership proof MUST preserve a new round's lock, and cleanup runs inside ledger tx."""
+        import importlib.util as _iu
+        tr_spec = _iu.spec_from_file_location("tr_t9_lock_race", str(TRIGGER_SCRIPT))
+        assert tr_spec and tr_spec.loader
+        tr_mod = _iu.module_from_spec(tr_spec)
+        tr_spec.loader.exec_module(tr_mod)
+
+        ws = self.make_workspace(card_id="T94")
+        state_path = self.tmp / "t9_r2_race_state.json"
+        lock_dir = self.tmp / "t9_r2_race_locks"
+
+        # 1. Obtain real fp & new-round lock via --mode mcp-lock
+        p_new = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws), "--card", "T94",
+                "--mode", "mcp-lock", "--config", str(self.config_path),
+                "--state-path", str(state_path), "--lock-dir", str(lock_dir),
+            ],
+        )
+        self.assertEqual(p_new.returncode, 0, msg=p_new.stdout + p_new.stderr)
+        d_new = json.loads(p_new.stdout)
+        fp = d_new["fp"]
+        lock_file = Path(d_new["lock_file"])
+        self.assertTrue(lock_file.is_file())
+        new_meta = json.loads(lock_file.read_text(encoding="utf-8"))
+        self.assertTrue(bool(new_meta.get("lock_token")))
+        self.assertTrue(bool(new_meta.get("client_ref")))
+
+        # 2. Direct ownership guard: missing or mismatched client_ref / lock_token MUST preserve new lock
+        self.assertFalse(
+            tr_mod.remove_lock_if_matches(lock_file, expected_fp=fp, allow_legacy_tokenless=True),
+            "missing ownership proof must NEVER remove a new round's tokenized lock",
+        )
+        self.assertFalse(
+            tr_mod.remove_lock_if_matches(
+                lock_file,
+                expected_fp=fp,
+                expected_client_ref="review-T94-old-00000000",
+                expected_lock_token="deadbeef" * 3,
+                allow_legacy_tokenless=True,
+            ),
+            "mismatched client_ref/lock_token must NEVER remove a new round's lock",
+        )
+        self.assertTrue(lock_file.is_file())
+
+        # 3. End-to-end: legacy pending record (lacking client_ref/lock_token) + new tokenized lock on disk -> --fail & --void preserve new lock
+        for op_args in (
+            ["--fail", "--fp", fp, "--error", "stale fail"],
+            ["--void", fp, "--reason", "stale void"],
+        ):
+            st_iso = self.tmp / f"st_iso_{op_args[0].lstrip('-')}.json"
+            st_iso.write_text(
+                json.dumps({
+                    "triggered": {
+                        fp: {
+                            "status": "pending",
+                            "workspace": str(ws),
+                            "card": "T94",
+                            "reviewer": "codereviewer",
+                            "reviewer_family": "OpenAI",
+                            "executor_families": ["Google"],
+                        }
+                    }
+                }, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            p_op = self.run_script(
+                TRIGGER_SCRIPT,
+                [*op_args, "--config", str(self.config_path), "--state-path", str(st_iso), "--lock-dir", str(lock_dir)],
+            )
+            self.assertEqual(p_op.returncode, 0, msg=p_op.stdout + p_op.stderr)
+            d_op = json.loads(p_op.stdout)
+            self.assertFalse(d_op["lock_removed"], msg=f"{op_args} removed foreign tokenized lock: {d_op}")
+            self.assertTrue(lock_file.is_file(), msg=f"{op_args} deleted new round's lock!")
+
+        # 4. Deterministic interleaving: --fail / --void cleanup executes inside update_ledger_atomic while ledger lock is held
+        for mode_name in ("fail", "void"):
+            st_race = self.tmp / f"st_race_{mode_name}.json"
+            lk_race = self.tmp / f"lk_race_{mode_name}"
+            lk_race.mkdir(parents=True, exist_ok=True)
+            st_race.write_text(
+                json.dumps({
+                    "triggered": {
+                        fp: {
+                            "status": "pending",
+                            "workspace": str(ws),
+                            "card": "T94",
+                            "client_ref": "review-T94-old-11111111",
+                            "lock_token": "111111112222222233333333",
+                            "reviewer": "codereviewer",
+                            "reviewer_family": "OpenAI",
+                            "executor_families": ["Google"],
+                        }
+                    }
+                }, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            orig_ula = tr_mod.update_ledger_atomic
+            ledger_lock_held_during_cleanup: list[bool] = []
+            orig_rm = tr_mod.remove_lock_if_matches
+
+            def _spy_rm(*a, **kw) -> bool:
+                ledger_lock_held_during_cleanup.append(Path(f"{st_race}.lock").exists())
+                return orig_rm(*a, **kw)
+
+            def _hooked_ula(sp: Path, mut, *, after_commit=None):
+                res = orig_ula(sp, mut, after_commit=after_commit)
+                # Right after old tx releases ledger lock, immediately insert a new --mode mcp-lock claim for same fp!
+                p_reclaim = self.run_script(
+                    TRIGGER_SCRIPT,
+                    [
+                        "--workspace", str(ws), "--card", "T94",
+                        "--mode", "mcp-lock", "--config", str(self.config_path),
+                        "--state-path", str(st_race), "--lock-dir", str(lk_race),
+                    ],
+                )
+                self.assertEqual(p_reclaim.returncode, 0, msg=p_reclaim.stdout + p_reclaim.stderr)
+                self.assertEqual(json.loads(p_reclaim.stdout)["action"], "LOCKED_FOR_MCP")
+                return res
+
+            ns = argparse.Namespace(
+                fp=fp,
+                void=fp,
+                error="old fail",
+                reason="old void",
+                config=str(self.config_path),
+                workspace=str(ws),
+                card="T94",
+            )
+            tr_mod.update_ledger_atomic = _hooked_ula
+            tr_mod.remove_lock_if_matches = _spy_rm
+            try:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_h = tr_mod.handle_fail(ns, st_race, lk_race) if mode_name == "fail" else tr_mod.handle_void(ns, st_race, lk_race)
+                self.assertEqual(rc_h, 0)
+                out_h = json.loads(buf.getvalue())
+            finally:
+                tr_mod.update_ledger_atomic = orig_ula
+                tr_mod.remove_lock_if_matches = orig_rm
+
+            self.assertTrue(ledger_lock_held_during_cleanup, msg=f"{mode_name} did not invoke lock cleanup inside tx")
+            self.assertTrue(all(ledger_lock_held_during_cleanup), msg=f"{mode_name} cleaned lock outside ledger lock!")
+            self.assertFalse(out_h["lock_removed"], msg=f"{mode_name} must not report removing new lock: {out_h}")
+            # New round's record is pending AND its lock is still intact on disk!
+            final_rec = json.loads(st_race.read_text(encoding="utf-8"))["triggered"][fp]
+            self.assertEqual(final_rec["status"], "pending")
+            self.assertTrue((lk_race / f"review_{fp}.lock").is_file(), msg=f"{mode_name} lost new round's lock!")
+
+    def test_unclosed_html_comment_parity_between_core_and_trigger_review(self) -> None:
+        """Core handoff_lib and trigger_review must agree on unclosed `<!--` for reviewer rows & prompt fences."""
+        hl_spec = importlib.util.spec_from_file_location("handoff_lib_t9_r3_parity", str(CORE_ASSETS_DIR / "handoff_lib.py"))
+        assert hl_spec and hl_spec.loader
+        hl_mod = importlib.util.module_from_spec(hl_spec)
+        sys.modules["handoff_lib_t9_r3_parity"] = hl_mod
+        hl_spec.loader.exec_module(hl_mod)
+
+        tr_spec = importlib.util.spec_from_file_location("tr_t9_r3_parity", str(TRIGGER_SCRIPT))
+        assert tr_spec and tr_spec.loader
+        tr_mod = importlib.util.module_from_spec(tr_spec)
+        tr_spec.loader.exec_module(tr_mod)
+
+        # 1. Unclosed `<!--` before sole reviewer row (standalone and inline) -> 0 rows on BOTH sides
+        for label, hidden_row in (
+            (
+                "standalone_unclosed_comment",
+                "<!--\n- 二审复核方：工具【CLI】/ 模型【GPT-6】/ 家族【OpenAI】/ 日期【2026-12-31】\n",
+            ),
+            (
+                "inline_unclosed_comment",
+                "<!-- - 二审复核方：工具【CLI】/ 模型【GPT-6】/ 家族【OpenAI】/ 日期【2026-12-31】\n",
+            ),
+        ):
+            card_rev = (
+                f"# T95 {label}\n> 依赖：无\n> 产物类型：分析建模　复核要求：跨家族　成品给谁看：内部\n"
+                "> 指定复核助手：CodeReviewer\n\n"
+                "## 进度回写\n- 状态：🟡待复核\n"
+                "- 执行方：工具【CLI】/ 模型【Gemini 4 Neon】/ 家族【Google】\n"
+                f"{hidden_row}"
+            )
+            self.assertEqual(hl_mod.extract_card_role_families(card_rev, "reviewer"), set(), msg=label)
+            self.assertEqual(tr_mod.extract_progress_reviewer_rows(card_rev), [], msg=label)
+
+        # 2. Unclosed `<!--` after review prompt heading followed by closed non-empty fence:
+        # core rejects fence in A005 AND trigger_review dry-run blocks on comment/fence ambiguity!
+        card_pf = (
+            "# T95 prompt_unclosed_comment\n> 依赖：无\n> 产物类型：分析建模　复核要求：跨家族　成品给谁看：内部\n"
+            "> 指定复核助手：CodeReviewer\n\n"
+            "## 进度回写\n- 状态：🟡待复核\n"
+            "- 执行方：工具【CLI】/ 模型【Gemini 4 Neon】/ 家族【Google】\n\n"
+            "## 📋 执行方提示词\n```text\n合法执行\n```\n\n"
+            "## 📋 独立复核方提示词\n<!--\n```text\n未闭合注释内的假围栏\n```\n"
+        )
+        self.assertEqual(
+            hl_mod.find_prompt_sections_without_fence(card_pf),
+            ["📋 独立复核方提示词"],
+        )
+        ws_pf = self.make_workspace(card_id="T95", card_text=card_pf)
+        p_pf = self.run_script(
+            TRIGGER_SCRIPT,
+            [
+                "--workspace", str(ws_pf), "--card", "T95",
+                "--mode", "mcp-lock", "--dry-run",
+                "--config", str(self.config_path),
+            ],
+        )
+        self.assertNotEqual(p_pf.returncode, 0, msg="trigger_review must block unclosed comment crossing fence")
+        self.assertIn("HTML 注释歧义", p_pf.stdout + p_pf.stderr)
+
+        # 3. Positive parity controls: valid row before unclosed `<!--`, trailing `<!--`, escaped `\<!--`, blockquote `> <!--`
+        for label, row_block in (
+            ("before_unclosed", "- 二审复核方：工具【CLI】/ 模型【GPT-6】/ 家族【OpenAI】\n<!-- note\n"),
+            ("trailing_unclosed", "- 二审复核方：工具【CLI】/ 模型【GPT-6】/ 家族【OpenAI】 <!-- note\n"),
+            ("escaped_open", "说明 \\<!-- 字面量\n- 二审复核方：工具【CLI】/ 模型【GPT-6】/ 家族【OpenAI】\n"),
+            ("blockquote_scoped", "> <!--\n- 二审复核方：工具【CLI】/ 模型【GPT-6】/ 家族【OpenAI】\n"),
+        ):
+            card_pos = (
+                f"# T95 {label}\n> 依赖：无\n> 产物类型：分析建模\n\n"
+                "## 进度回写\n- 状态：🟡待复核\n"
+                "- 执行方：工具【CLI】/ 模型【Gemini 4 Neon】/ 家族【Google】\n"
+                f"{row_block}"
+            )
+            self.assertEqual(hl_mod.extract_card_role_families(card_pos, "reviewer"), {"OpenAI"}, msg=label)
+            tr_rows = tr_mod.extract_progress_reviewer_rows(card_pos)
+            self.assertEqual(len(tr_rows), 1, msg=f"{label}: {tr_rows}")
+            self.assertEqual(tr_rows[0]["families"], ["OpenAI"], msg=f"{label}: {tr_rows}")
+
+    def test_same_fp_cross_round_ownership_and_interleavings(self) -> None:
+        """All 3 cross-round interleavings preserve new round's (status, client_ref, lock_token, lock file)."""
+        import importlib.util as _iu
+        import threading
+
+        tr_spec = _iu.spec_from_file_location("tr_t9_r3_race", str(TRIGGER_SCRIPT))
+        assert tr_spec and tr_spec.loader
+        tr_mod = _iu.module_from_spec(tr_spec)
+        tr_spec.loader.exec_module(tr_mod)
+
+        ws = self.make_workspace(card_id="T96")
+
+        def _claim_mcp(st_p: Path, lk_d: Path) -> dict:
+            p = self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--workspace", str(ws), "--card", "T96",
+                    "--mode", "mcp-lock", "--config", str(self.config_path),
+                    "--state-path", str(st_p), "--lock-dir", str(lk_d),
+                ],
+            )
+            self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+            d = json.loads(p.stdout)
+            self.assertEqual(d["action"], "LOCKED_FOR_MCP")
+            self.assertTrue(bool(d.get("client_ref")))
+            self.assertTrue(bool(d.get("lock_token")))
+            self.assertIn(f"--client-ref {d['client_ref']}", d["commit_hint"])
+            self.assertIn(f"--lock-token {d['lock_token']}", d["commit_hint"])
+            self.assertIn(f"--client-ref {d['client_ref']}", d["fail_hint"])
+            self.assertIn(f"--lock-token {d['lock_token']}", d["fail_hint"])
+            return d
+
+        def _assert_round_intact(st_p: Path, lk_d: Path, fp: str, exp_cref: str, exp_tok: str, ctx: str) -> None:
+            ledger = json.loads(st_p.read_text(encoding="utf-8"))["triggered"][fp]
+            self.assertEqual(ledger["status"], "pending", msg=f"{ctx}: ledger={ledger}")
+            self.assertEqual(ledger["client_ref"], exp_cref, msg=f"{ctx}: ledger={ledger}")
+            self.assertEqual(ledger["lock_token"], exp_tok, msg=f"{ctx}: ledger={ledger}")
+            lf = lk_d / f"review_{fp}.lock"
+            self.assertTrue(lf.is_file(), msg=f"{ctx}: lock file vanished!")
+            lmeta = json.loads(lf.read_text(encoding="utf-8"))
+            self.assertEqual(lmeta.get("fp"), fp, msg=f"{ctx}: lock={lmeta}")
+            self.assertEqual(lmeta.get("client_ref"), exp_cref, msg=f"{ctx}: lock={lmeta}")
+            self.assertEqual(lmeta.get("lock_token"), exp_tok, msg=f"{ctx}: lock={lmeta}")
+
+        # ------------------------------------------------------------------
+        # Interleaving 1: Old --fail / --void / --commit arrives first, pauses BEFORE acquiring ledger lock;
+        # meanwhile Round 1 ends and Round 2 re-claims same fp -> old request MUST fail-closed & keep Round 2 intact!
+        # ------------------------------------------------------------------
+        for op_name in ("fail", "void", "commit"):
+            st1 = self.tmp / f"r3_il1_{op_name}.json"
+            lk1 = self.tmp / f"r3_il1_{op_name}_locks"
+            r1 = _claim_mcp(st1, lk1)
+            fp = r1["fp"]
+            r1_cref, r1_tok = r1["client_ref"], r1["lock_token"]
+
+            r2_holder: dict = {}
+            orig_ula = tr_mod.update_ledger_atomic
+
+            def _pause_before_lock_ula(sp: Path, mut, *, after_commit=None, on_error=None):
+                # While stale op is paused before acquiring <state_path>.lock, end R1 & re-claim R2!
+                p_end = self.run_script(
+                    TRIGGER_SCRIPT,
+                    [
+                        "--void", fp, "--reason", "superseded-r1",
+                        "--client-ref", r1_cref, "--lock-token", r1_tok,
+                        "--config", str(self.config_path),
+                        "--state-path", str(st1), "--lock-dir", str(lk1),
+                    ],
+                )
+                self.assertEqual(p_end.returncode, 0, msg=p_end.stdout + p_end.stderr)
+                r2_holder.update(_claim_mcp(st1, lk1))
+                return orig_ula(sp, mut, after_commit=after_commit, on_error=on_error)
+
+            ns = argparse.Namespace(
+                fp=fp,
+                void=fp,
+                error="stale-r1-fail",
+                reason="stale-r1-void",
+                session_key="codex:stale-r1-session",
+                client_ref=r1_cref,
+                lock_token=r1_tok,
+                config=str(self.config_path),
+                workspace=str(ws),
+                card="T96",
+            )
+            tr_mod.update_ledger_atomic = _pause_before_lock_ula
+            try:
+                with self.assertRaises(SystemExit) as cm:
+                    if op_name == "fail":
+                        tr_mod.handle_fail(ns, st1, lk1)
+                    elif op_name == "void":
+                        tr_mod.handle_void(ns, st1, lk1)
+                    else:
+                        tr_mod.handle_commit(ns, st1, lk1)
+                self.assertIn("轮次归属不匹配", str(cm.exception))
+            finally:
+                tr_mod.update_ledger_atomic = orig_ula
+
+            self.assertNotEqual(r2_holder["client_ref"], r1_cref)
+            self.assertNotEqual(r2_holder["lock_token"], r1_tok)
+            _assert_round_intact(st1, lk1, fp, r2_holder["client_ref"], r2_holder["lock_token"], f"IL1-{op_name}")
+
+            # Verify CLI rejects empty --client-ref and wrong --lock-token, then accepts valid R2 proof
+            p_empty = self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--fail", "--fp", fp, "--client-ref", "  ", "--error", "bad",
+                    "--config", str(self.config_path), "--state-path", str(st1), "--lock-dir", str(lk1),
+                ],
+            )
+            self.assertNotEqual(p_empty.returncode, 0)
+            p_ok = self.run_script(
+                TRIGGER_SCRIPT,
+                [
+                    "--commit", "--fp", fp,
+                    "--client-ref", r2_holder["client_ref"],
+                    "--lock-token", r2_holder["lock_token"],
+                    "--session-key", f"codex:r2-{op_name}",
+                    "--config", str(self.config_path), "--state-path", str(st1), "--lock-dir", str(lk1),
+                ],
+            )
+            self.assertEqual(p_ok.returncode, 0, msg=p_ok.stdout + p_ok.stderr)
+            self.assertTrue(json.loads(p_ok.stdout)["lock_removed"])
+
+        # ------------------------------------------------------------------
+        # Interleaving 2: --reconcile Part 2 stale-snapshot race (after failure AND after voided)
+        # ------------------------------------------------------------------
+        for end_mode in ("failure", "voided"):
+            st2 = self.tmp / f"r3_il2_{end_mode}.json"
+            lk2 = self.tmp / f"r3_il2_{end_mode}_locks"
+            r1 = _claim_mcp(st2, lk2)
+            fp = r1["fp"]
+            end_args = (
+                ["--fail", "--fp", fp, "--error", "r1-fail"]
+                if end_mode == "failure"
+                else ["--void", fp, "--reason", "r1-void"]
+            )
+            p_e = self.run_script(
+                TRIGGER_SCRIPT,
+                [*end_args, "--config", str(self.config_path), "--state-path", str(st2), "--lock-dir", str(lk2)],
+            )
+            self.assertEqual(p_e.returncode, 0, msg=p_e.stdout + p_e.stderr)
+
+            # Hook _load_state_strict_for_reconcile: on the 2nd call (Part 2), prove <state_path>.lock is held
+            # and launch a concurrent thread attempting to re-claim same fp right after Part 2 reads the ledger!
+            orig_load_strict = tr_mod._load_state_strict_for_reconcile
+            call_count = [0]
+            part2_lock_held = [False]
+            reclaim_result: dict = {}
+            reclaim_thread_holder: list[threading.Thread] = []
+
+            def _hooked_load_strict(sp: Path):
+                call_count[0] += 1
+                res = orig_load_strict(sp)
+                if call_count[0] == 2:
+                    part2_lock_held[0] = Path(f"{sp}.lock").exists()
+
+                    def _bg_reclaim() -> None:
+                        reclaim_result.update(_claim_mcp(st2, lk2))
+
+                    t = threading.Thread(target=_bg_reclaim, daemon=True)
+                    t.start()
+                    reclaim_thread_holder.append(t)
+                    time.sleep(0.08)
+                return res
+
+            ns_rec = argparse.Namespace(
+                fp=fp,
+                lease_sec=120,
+                force_reconcile=False,
+                port=4970,
+                config=str(self.config_path),
+                mirasim_cmd=None,
+            )
+            tr_mod._load_state_strict_for_reconcile = _hooked_load_strict
+            try:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_rec = tr_mod.handle_reconcile(ns_rec, st2, lk2)
+                self.assertEqual(rc_rec, 0)
+                rec_out = json.loads(buf.getvalue())
+            finally:
+                tr_mod._load_state_strict_for_reconcile = orig_load_strict
+
+            self.assertEqual(len(reclaim_thread_holder), 1)
+            reclaim_thread_holder[0].join(timeout=15)
+            self.assertFalse(reclaim_thread_holder[0].is_alive(), msg=f"IL2-{end_mode}: reclaim thread hung")
+            self.assertTrue(part2_lock_held[0], msg=f"IL2-{end_mode}: Part 2 did NOT hold <state_path>.lock!")
+            self.assertEqual(rec_out["reclaimed_orphan_locks"], [], msg=f"IL2-{end_mode}: {rec_out}")
+            _assert_round_intact(st2, lk2, fp, reclaim_result["client_ref"], reclaim_result["lock_token"], f"IL2-{end_mode}")
+
+        # ------------------------------------------------------------------
+        # Interleaving 3a & 3b: Old prompt dispatch returns late (success OR failure) after R1 ended & R2 re-claimed
+        # ------------------------------------------------------------------
+        for late_outcome in ("success", "failure"):
+            st3 = self.tmp / f"r3_il3_{late_outcome}.json"
+            lk3 = self.tmp / f"r3_il3_{late_outcome}_locks"
+            r2_box: dict = {}
+            orig_resolve_cmd = tr_mod.resolve_mirasim_cmd
+            orig_dispatch_prompt = tr_mod.dispatch_via_prompt
+
+            def _fake_dispatch_prompt(mcmd, port, ws_p, timeout, quiet, prompt_msg, chosen):
+                # Find R1's fp & identity from ledger, end R1, and re-claim R2 while old dispatch is in flight!
+                cur_trig = json.loads(st3.read_text(encoding="utf-8"))["triggered"]
+                self.assertEqual(len(cur_trig), 1)
+                fp_cur, rec1 = next(iter(cur_trig.items()))
+                p_v = self.run_script(
+                    TRIGGER_SCRIPT,
+                    [
+                        "--void", fp_cur, "--reason", f"ended-mid-dispatch-{late_outcome}",
+                        "--client-ref", rec1["client_ref"], "--lock-token", rec1["lock_token"],
+                        "--config", str(self.config_path),
+                        "--state-path", str(st3), "--lock-dir", str(lk3),
+                    ],
+                )
+                self.assertEqual(p_v.returncode, 0, msg=p_v.stdout + p_v.stderr)
+                r2_box.update(_claim_mcp(st3, lk3))
+                if late_outcome == "success":
+                    return True, {"sessionKey": "codex:late-old-r1"}
+                return False, {"error": "late-old-r1-failure"}
+
+            tr_mod.resolve_mirasim_cmd = lambda _override=None: ["mock-mirasim"]
+            tr_mod.dispatch_via_prompt = _fake_dispatch_prompt
+            try:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    argv_run = [
+                        "--workspace", str(ws), "--card", "T96",
+                        "--mode", "prompt", "--skip-check",
+                        "--config", str(self.config_path),
+                        "--state-path", str(st3), "--lock-dir", str(lk3),
+                    ]
+                    if late_outcome == "success":
+                        rc_old = tr_mod.main(argv_run)
+                        self.assertEqual(rc_old, 1)
+                        out_old = json.loads(buf.getvalue())
+                        self.assertEqual(out_old["action"], "ROUND_SUPERSEDED")
+                        self.assertFalse(out_old["ok"])
+                    else:
+                        with self.assertRaises(SystemExit):
+                            tr_mod.main(argv_run)
+            finally:
+                tr_mod.resolve_mirasim_cmd = orig_resolve_cmd
+                tr_mod.dispatch_via_prompt = orig_dispatch_prompt
+
+            _assert_round_intact(
+                st3, lk3, r2_box["fp"], r2_box["client_ref"], r2_box["lock_token"], f"IL3-{late_outcome}"
+            )
+
+        # ------------------------------------------------------------------
+        # Interleaving 3c: Old dispatch interrupted; exit cleanup pauses (i) after identity check before unlink
+        # AND (ii) before acquiring ledger lock -> neither can delete R2's lock!
+        # ------------------------------------------------------------------
+        for pause_point in ("mid_unlink", "before_lock"):
+            st3c = self.tmp / f"r3_il3c_{pause_point}.json"
+            lk3c = self.tmp / f"r3_il3c_{pause_point}_locks"
+            r2_box3c: dict = {}
+            bg_threads: list[threading.Thread] = []
+            lock_held_at_unlink = [False]
+            orig_resolve_cmd = tr_mod.resolve_mirasim_cmd
+            orig_dispatch_prompt = tr_mod.dispatch_via_prompt
+            orig_unlink = tr_mod._unlink_with_retry
+            orig_rel = tr_mod.release_lock_safely
+
+            def _end_and_reclaim_sync() -> None:
+                cur_trig = json.loads(st3c.read_text(encoding="utf-8"))["triggered"]
+                fp_cur, rec1 = next(iter(cur_trig.items()))
+                p_v = self.run_script(
+                    TRIGGER_SCRIPT,
+                    [
+                        "--void", fp_cur, "--reason", f"interrupt-{pause_point}",
+                        "--client-ref", rec1["client_ref"], "--lock-token", rec1["lock_token"],
+                        "--config", str(self.config_path),
+                        "--state-path", str(st3c), "--lock-dir", str(lk3c),
+                    ],
+                )
+                self.assertEqual(p_v.returncode, 0, msg=p_v.stdout + p_v.stderr)
+                r2_box3c.update(_claim_mcp(st3c, lk3c))
+
+            def _interrupt_dispatch(*_a, **_kw):
+                raise RuntimeError(f"simulated interrupt ({pause_point})")
+
+            def _hooked_unlink(path: Path, attempts: int = 40, delay_sec: float = 0.005) -> bool:
+                if path.parent == lk3c and path.name.startswith("review_"):
+                    lock_held_at_unlink[0] = Path(f"{st3c}.lock").exists()
+                    t = threading.Thread(target=_end_and_reclaim_sync, daemon=True)
+                    t.start()
+                    bg_threads.append(t)
+                    time.sleep(0.08)
+                return orig_unlink(path, attempts=attempts, delay_sec=delay_sec)
+
+            def _hooked_release(*a, **kw):
+                _end_and_reclaim_sync()
+                return orig_rel(*a, **kw)
+
+            tr_mod.resolve_mirasim_cmd = lambda _override=None: ["mock-mirasim"]
+            tr_mod.dispatch_via_prompt = _interrupt_dispatch
+            if pause_point == "mid_unlink":
+                tr_mod._unlink_with_retry = _hooked_unlink
+            else:
+                tr_mod.release_lock_safely = _hooked_release
+            try:
+                with self.assertRaises(RuntimeError):
+                    tr_mod.main([
+                        "--workspace", str(ws), "--card", "T96",
+                        "--mode", "prompt", "--skip-check",
+                        "--config", str(self.config_path),
+                        "--state-path", str(st3c), "--lock-dir", str(lk3c),
+                    ])
+            finally:
+                tr_mod.resolve_mirasim_cmd = orig_resolve_cmd
+                tr_mod.dispatch_via_prompt = orig_dispatch_prompt
+                tr_mod._unlink_with_retry = orig_unlink
+                tr_mod.release_lock_safely = orig_rel
+
+            for t in bg_threads:
+                t.join(timeout=15)
+                self.assertFalse(t.is_alive(), msg=f"IL3c-{pause_point}: bg thread hung")
+            if pause_point == "mid_unlink":
+                self.assertTrue(lock_held_at_unlink[0], "release_lock_safely MUST hold <state_path>.lock during unlink!")
+            _assert_round_intact(
+                st3c, lk3c, r2_box3c["fp"], r2_box3c["client_ref"], r2_box3c["lock_token"], f"IL3c-{pause_point}"
+            )
 
 
 if __name__ == "__main__":

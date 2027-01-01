@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 472" width="1120" height="472" role="img" aria-label="日常操作流程：主控建卡、执行方交付、按风险独立复核与验真收口">
+  <title>日常操作流程：主控建卡、执行方交付、按风险独立复核与验真收口</title>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="470" rx="16" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <g id="header">
+    <text x="36" y="42" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="19" font-weight="700" fill="#0f172a">日常操作流：建卡 → 执行 → 按风险复核 → 验真收口</text>
+    <text x="1084" y="41" text-anchor="end" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.2" fill="#64748b">每次换角色开新窗冷读，靠卡面状态推进</text>
+    <line x1="36" y1="58" x2="1084" y2="58" stroke="#e2e8f0" stroke-width="1.2"/>
+  </g>
+
+  <g id="step-1">
+    <rect x="36" y="92" width="244" height="212" rx="12" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+    <rect x="36" y="92" width="244" height="46" rx="12" fill="#eff6ff"/>
+    <rect x="36" y="126" width="244" height="12" fill="#eff6ff"/>
+    <rect x="46" y="103" width="26" height="22" rx="6" fill="#2563eb"/>
+    <text x="59" y="118" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">01</text>
+    <text x="79" y="119" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#1d4ed8">主控 · 建卡对齐</text>
+      <circle cx="52" cy="166" r="2.4" fill="#2563eb"/>
+      <text x="61" y="170" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">先静默读盘，信息清晰走快路径</text>
+      <circle cx="52" cy="194" r="2.4" fill="#2563eb"/>
+      <text x="61" y="198" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">边界未定时逐题拍板，直落任务卡</text>
+      <circle cx="52" cy="222" r="2.4" fill="#2563eb"/>
+      <text x="61" y="226" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">按复核分级写执行与复核提示词</text>
+    <rect x="48" y="252" width="220" height="38" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="57" y="268" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.0" font-weight="700" fill="#1d4ed8">⬜ 可派</text>
+    <text x="57" y="284" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="10.4" fill="#475569">文档/任务卡/T1_主题.md</text>
+  </g>
+    <line x1="282" y1="186" x2="300" y2="186" stroke="#64748b" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <g id="step-2">
+    <rect x="304" y="92" width="244" height="212" rx="12" fill="#ffffff" stroke="#0d9488" stroke-width="1.8"/>
+    <rect x="304" y="92" width="244" height="46" rx="12" fill="#f0fdfa"/>
+    <rect x="304" y="126" width="244" height="12" fill="#f0fdfa"/>
+    <rect x="314" y="103" width="26" height="22" rx="6" fill="#0d9488"/>
+    <text x="327" y="118" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">02</text>
+    <text x="347" y="119" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#0f766e">执行方 · 隔离完成</text>
+      <circle cx="320" cy="166" r="2.4" fill="#0d9488"/>
+      <text x="329" y="170" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">新窗冷读入口与卡，⬜→⏳ 开工</text>
+      <circle cx="320" cy="194" r="2.4" fill="#0d9488"/>
+      <text x="329" y="198" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">过自动化检查、重开交付物并核数</text>
+      <circle cx="320" cy="222" r="2.4" fill="#0d9488"/>
+      <text x="329" y="226" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">完工改 🟡、写四节交接并跑自检</text>
+    <rect x="316" y="252" width="220" height="38" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="325" y="268" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.0" font-weight="700" fill="#0f766e">⬜ → ⏳ → 🟡 待复核</text>
+    <text x="325" y="284" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="10.4" fill="#475569">角色自检：executor + --card T1</text>
+  </g>
+    <line x1="550" y1="186" x2="568" y2="186" stroke="#64748b" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <g id="step-3">
+    <rect x="572" y="92" width="244" height="212" rx="12" fill="#ffffff" stroke="#d97706" stroke-width="1.8"/>
+    <rect x="572" y="92" width="244" height="46" rx="12" fill="#fffbeb"/>
+    <rect x="572" y="126" width="244" height="12" fill="#fffbeb"/>
+    <rect x="582" y="103" width="26" height="22" rx="6" fill="#d97706"/>
+    <text x="595" y="118" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">03</text>
+    <text x="615" y="119" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#b45309">复核方 · 独立核验</text>
+      <circle cx="588" cy="166" r="2.4" fill="#d97706"/>
+      <text x="597" y="170" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">新窗冷读；头条数字须跨模型家族</text>
+      <circle cx="588" cy="194" r="2.4" fill="#d97706"/>
+      <text x="597" y="198" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">重开最终交付物核对并脚本核数</text>
+      <circle cx="588" cy="222" r="2.4" fill="#d97706"/>
+      <text x="597" y="226" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">交报告、改 🔵、写四节交接并自检</text>
+    <rect x="584" y="252" width="220" height="38" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="593" y="268" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.0" font-weight="700" fill="#b45309">🔵 待收口（不写 ⛔）</text>
+    <text x="593" y="284" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="10.4" fill="#475569">角色自检：reviewer + --card T1</text>
+  </g>
+    <line x1="818" y1="186" x2="836" y2="186" stroke="#64748b" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <g id="step-4">
+    <rect x="840" y="92" width="244" height="212" rx="12" fill="#ffffff" stroke="#334155" stroke-width="1.8"/>
+    <rect x="840" y="92" width="244" height="46" rx="12" fill="#f1f5f9"/>
+    <rect x="840" y="126" width="244" height="12" fill="#f1f5f9"/>
+    <rect x="850" y="103" width="26" height="22" rx="6" fill="#334155"/>
+    <text x="863" y="118" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">04</text>
+    <text x="883" y="119" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#1e293b">主控 · 验真收口</text>
+      <circle cx="856" cy="166" r="2.4" fill="#334155"/>
+      <text x="865" y="170" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">标 ✅ 前：三查、重开核数并预检</text>
+      <circle cx="856" cy="194" r="2.4" fill="#334155"/>
+      <text x="865" y="198" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">退回改 ⛔ 经 ⬜ 重派；通过改 ✅</text>
+      <circle cx="856" cy="222" r="2.4" fill="#334155"/>
+      <text x="865" y="226" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.8" fill="#1e293b">标 ✅ 后同步看板并跑 --scope line</text>
+    <rect x="852" y="252" width="220" height="38" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="861" y="268" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.0" font-weight="700" fill="#1e293b">✅ 已收口 / ⛔ 退回</text>
+    <text x="861" y="284" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="10.4" fill="#475569">三查预检 → 标 ✅ → 同步+线级全检</text>
+  </g>
+
+
+  <g id="rework-loop">
+    <path d="M 962 304 L 962 336 L 426 336 L 426 308" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrow-amber)"/>
+    <rect x="440" y="323" width="508" height="24" rx="12" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.2"/>
+    <text x="694" y="339" text-anchor="middle" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.4" font-weight="600" fill="#92400e">主控读 NEEDS_FIX 报告改 ⛔ 退回 → 经 ⬜ 放行 → 新窗返修（⬜→⏳→🟡）</text>
+  </g>
+
+  <g id="review-tiers">
+    <text x="36" y="388" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.0" font-weight="700" fill="#334155">独立复核分级与 A017（收口后查家族、卡头与快照，退出码 0 仍须核实身份）</text>
+    <rect x="36" y="400" width="336" height="48" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4"/>
+    <text x="48" y="420" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.0" font-weight="700" fill="#0f172a">格式整理 / 非头条数据与出图</text>
+    <text x="48" y="438" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.2" font-weight="600" fill="#334155">复核可选；执行方仍须自检、重开交付物并核数</text>
+    <rect x="392" y="400" width="336" height="48" rx="9" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="404" y="420" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.0" font-weight="700" fill="#0f172a">分析建模 / 参数选定</text>
+    <text x="404" y="438" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.2" font-weight="600" fill="#0f766e">必经独立复核（同家族独立会话需人工确认）</text>
+    <rect x="748" y="400" width="336" height="48" rx="9" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+    <text x="760" y="420" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.0" font-weight="700" fill="#0f172a">论文结论 / 头条数字 / 显式跨家族</text>
+    <text x="760" y="438" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.2" font-weight="600" fill="#b45309">须跨模型家族复核（此类家族重叠 A017 阻断）</text>
+  </g>
+</svg>

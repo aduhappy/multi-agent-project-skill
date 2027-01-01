@@ -27,15 +27,15 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 1. **先读后问（双轨）**：先读已有 README/目录/代码；信息齐备走快路径（给默认值一次确认）；**模糊开题或关键边界未决走逐题拷问**（一次 1 题＋推荐项，见 [`references/interview.md`](references/interview.md)），拍板直落入口与 `D-01`。
 2. **锁死“不可混用的维度”**：把本领域绝不能混用的口径/单位/坐标系/分辨率/时期写成 §5 硬规则。
 3. **建入口**：**单线项目**拷 `assets/AGENTS.md`；**多线项目**拷 `assets/ROOT_AGENTS.md` 作根索引，并为每条线拷 `assets/AGENTS.md`（冷启动与四条规矩见 [`references/multi_line.md`](references/multi_line.md)）。未知项留 `【待填】`，已知项直接填入（填完前检查器 A014 有【待填】提示属正常）。
-4. **薄指针**：按勾选复制 `assets/CLAUDE.md`、`GEMINI.md`、`multi-agent.mdc`（→ `.cursor/rules/`）、`copilot-instructions.md`（→ `.github/`），均指当前 scope 根 `AGENTS.md`；未选不生成。
+4. **薄指针**：按勾选复制 `assets/CLAUDE.md`、`GEMINI.md`、`assets/multi-agent.mdc`（→ `.cursor/rules/`）、`.cursorrules`、`copilot-instructions.md`（→ `.github/`），均指当前 scope 根 `AGENTS.md`；未选不生成。
 5. **建规矩与任务卡**：拷 `assets/协作规矩.md`、`任务卡_README.md` 到 `文档/`（规矩项目不改，例外写 §5“本项目例外”），照 `assets/任务卡_模板.md` 建 `文档/任务卡/T1_<主题>.md`（执行与复核同卡）。多树/迁移另拷 `迁移协议.md`、`经验教训.md`。
 6. **权威层与专题**：拷 `assets/关键数字.md`、`对外名称对照.md` 到 `文档/`；按需拷 `环境坑.md`，或建 `文档/决策记录/`、`词汇表.md`（见 [`references/advanced.md`](references/advanced.md)）。
 7. **数据集溯源**：每类数据目录放 `来源.txt`（拷 `assets/来源.txt`）；无明确数据源可跳过。
-8. **脚本归位**：建 `scripts/` + `scripts/README.md`（`assets/scripts_README.md`），复制 `handoff_lib.py`、`check_handoff.py`、`archive_status.py`、`sync_board.py`、`upgrade.py`、`fingerprint.py`（自 `assets/`）到 `scripts/`。可在项目根放零宿主依赖的 `handoff_config.json`（自定义家族 `custom_families` 及百卡分层键 `archived_cards_dir`/`board_recent_closed`/`a002_ignore_globs`，见 [`references/advanced.md`](references/advanced.md)）：
-   - 看板同步：`python scripts/sync_board.py` 同步 §4（`board`）与索引（`cards`），百卡项目可设 `board_recent_closed` 或加 `--recent-closed N` 折叠旧收口卡。
-   - 收工自检：主控跑 `python scripts/check_handoff.py --scope line|index`（命令行折叠看板时配同值 `--recent-closed N` 或持久化 `board_recent_closed` 对齐 A007），执行/复核方跑 `--role executor|reviewer --card T<卡号>`（H001–H009 + A001–A018）。
-   - 归档与指纹：`python scripts/archive_status.py` 归档超限日志，支持 `--archive-decisions`、`--archive-cards`（旧收口卡冷归档）与 `--split-decisions`（决策表分卷）；只读目录用 `fingerprint.py snapshot/compare`。
-9. **建 `STATUS.md`**：拷 `assets/STATUS.md` 并填首段交接（“谁做的”＋四节 ≤800 字，去掉 `YYYY-MM-DD` 占位符）。交接标题仅支持 `##` 或 `###`（`####` 及更深不算交接），须含 `Handoff`/`交接` 或以日期/`T<卡号>+日期` 开头（`## 交回说明`、`## 归档说明` 不算）。
+8. **脚本归位**：建 `scripts/` + `scripts/README.md`（`assets/scripts_README.md`），复制 `handoff_lib.py`、`check_handoff.py`、`archive_status.py`、`sync_board.py`、`upgrade.py`、`fingerprint.py`、`cloud_drop.py`（自 `assets/`）到 `scripts/`。可在项目根放零宿主依赖的 `handoff_config.json`（`custom_families`、`archived_cards_dir`/`board_recent_closed`/`a002_ignore_globs`、`cloud_drop_dir` 及 `cloud_inbox_dir`，见 [`references/advanced.md`](references/advanced.md)）：
+   - 看板同步：`python scripts/sync_board.py` 同步 §4（`board`）与索引（`cards`），支持 `board_recent_closed` 或 `--recent-closed N` 折叠旧卡。
+   - 收工自检：主控跑 `python scripts/check_handoff.py --scope line|index`，执行/复核方跑 `--role executor|reviewer --card T<卡号>`（H001–H009 + A001–A019）。
+   - 归档、指纹与云端合入：`archive_status.py`（支持 `--archive-decisions`/`--archive-cards`/`--split-decisions`）；`fingerprint.py snapshot/compare`；云盘协同用 `cloud_drop.py pack/status/apply/purge/inbox`。
+9. **建 `STATUS.md`**：拷 `assets/STATUS.md` 填首段交接（“谁做的”＋四节 ≤800 字，去 `YYYY-MM-DD`）。标题仅认 `##`/`###`（`####` 及更深不算交接；含 `Handoff`/`交接` 或日期/`T<卡号>+日期` 开头；`## 交回说明`、`## 归档说明` 不算）。
 10. **写入约束**：把环境路径、行为红线、工作盘分流分别填入线级 §7、§5、§5.5。
 11. **验证交回**：跑 `python scripts/sync_board.py`、`python scripts/check_handoff.py` 与 `python scripts/archive_status.py --dry-run`，告知用户已生成文件、默认值和待确认项。
 
@@ -44,7 +44,7 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 - **B1 烂项目修补（零文档或协同混乱）**：对照骨架列缺项清单，模糊边界按 [`references/interview.md`](references/interview.md) 逐题对齐后增量补齐，**绝不覆盖已有文件**。
 - **B2 好项目增强（已有完善文档，只缺入口发现）**：不动已有文档，只加 3 行 `AGENTS.md` 薄指针指向现有主文档，按需加 `CLAUDE.md` 等薄指针。
 
-### 模式 C：升级已有骨架（0.3.x–0.5.x → 当前版本）
+### 模式 C：升级已有骨架（0.3.x–0.6.0 → 当前版本）
 
 1. **先预览再执行**：跑 `python <技能目录>/assets/upgrade.py .`（多线根加 `--all-lines`）预览，确认后加 `--apply` 写盘（备份旧件及 `AGENTS.md` 至 `文档/_作废/升级前_<日期>/`，幂等）。
 2. **脚本自动四件事**：① 更新 `scripts/` 技能脚本；② 写入新版 `文档/协作规矩.md`；③ 索引旧“卡面规矩”移存 `文档/_作废/卡面规矩_旧.md` 并留指针；④ 索引卡表外加 `cards` 标记。**默认绝不写 `AGENTS.md`、已有任务卡、`STATUS.md`**（可选 `--migrate-card-heads` 补旧卡两行卡头）。
@@ -69,11 +69,12 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 └── scripts/
     ├── README.md                      ← 脚本索引
     ├── handoff_lib.py                 ← 共享 Markdown 块级解析与路径配置库
-    ├── check_handoff.py               ← 收工交接自检（H001–H009 + A001–A018，支持 --role）
+    ├── check_handoff.py               ← 收工交接自检（H001–H009 + A001–A019，支持 --role）
     ├── archive_status.py              ← STATUS 与 AGENTS §3 一键归档（保留在用卡交接段）
     ├── sync_board.py                  ← 从任务卡自动同步 AGENTS §4 与索引卡清单表
     ├── upgrade.py                     ← 已有骨架一键升级（默认只预览，绝不写入口/卡/STATUS）
-    └── fingerprint.py                 ← 目录/文件 SHA-256 快照与新增/删除/改动比对
+    ├── fingerprint.py                 ← 目录/文件 SHA-256 快照与新增/删除/改动比对
+    └── cloud_drop.py                  ← 云端单包投递、合入、收口卸重与只读扫件
 ```
 
 ## AGENTS.md 板块与边界（照 `assets/AGENTS.md` 填）
@@ -85,7 +86,7 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 
 1. **纯 Markdown + 相对路径 + 标准文件名**。
 2. **数据带 `来源.txt`**（DOI/URL/日期/口径/单位/已知问题）。
-3. **收工按角色与 scope 执行**——各角色权限表见 `文档/协作规矩.md`；按 `--scope line|index` 跑 `check_handoff.py`。
+3. **收工按角色与 scope 执行（先实查脚本路径）**——各角色权限表见 `文档/协作规矩.md`；多线项目输出或执行 CLI 命令前先实查该线是 `./scripts/` 还是 `../scripts/`，再按 `--scope line|index` 跑 `check_handoff.py`。
 4. **路径纪律**——大文件进工作盘、小产物回仓库；复制不剪切。
 5. **进门先读当前 scope 入口**——读 `AGENTS.md` 与 `STATUS.md`，先 grep §3.5 决策表；多树/迁移项目首条动作跑 `git rev-parse --show-toplevel` 核对绝对路径。
 6. **关键数字与口径参数单一来源**——口径/样本集抽进唯一 `config`，不在多脚本各自硬编码；计数和派生数一律由脚本算出。
@@ -115,4 +116,4 @@ description: 初始化或重构"跨 agent、跨软件可续接"的项目文档�
 
 - **参考**：[`interview.md`](references/interview.md)（拷问协议） · [`install.md`](references/install.md)（安装） · [`multi_line.md`](references/multi_line.md)（多线） · [`advanced.md`](references/advanced.md)（配置/百卡分层/委派话术/`模型战绩.csv`/契约等） · [`example_filled_AGENTS.md`](references/example_filled_AGENTS.md)（范例）。
 - **裁剪**：占位符统一 `【待填】`；纯前端简化 §5.5，小项目跳过可选件；薄指针统一，勿覆盖已有 `AGENTS.md`。
-- **宿主扩展**：仅 Mirasim（`mirasim` MCP 或 `~/.mirasim/bin/mirasim`）按需读 [`references/mirasim.md`](references/mirasim.md)；其他工具跳过。
+- **宿主扩展**：仅 Mirasim（检测到 mirasim MCP 或 `~/.mirasim/bin/mirasim`；首次建/升骨架、派发/派审或收口清子会话时）按需读 [`references/mirasim.md`](references/mirasim.md)；云端 Gemini（Google Drive / 网页版任务模式协同）按需读 [`references/gemini_drive_bridge.md`](references/gemini_drive_bridge.md)；其他工具跳过，直接按通用核心层运行。

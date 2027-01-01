@@ -6,7 +6,9 @@
     python scripts/sync_board.py                        # 同步当前目录的 AGENTS.md 与任务卡索引
     python scripts/sync_board.py PATH                   # 指定项目或线级根目录
     python scripts/sync_board.py PATH --recent-closed 15  # 展开全部未收口卡 + 最近 15 张已收口卡，其余折叠为 1 行汇总
-    python scripts/sync_board.py PATH --check           # 只比对不写盘（不一致退出码为 1）
+    python scripts/sync_board.py PATH --auto-archive    # 同步成功后联动对 STATUS.md 执行双阈无损归档（默认关闭，可在 handoff_config.json 设 auto_archive_on_sync=true）
+    python scripts/sync_board.py PATH --no-auto-archive # 显式关闭 STATUS.md 自动归档（覆盖配置）
+    python scripts/sync_board.py PATH --check           # 只比对不写盘（不一致退出码为 1；始终零写盘，不触发归档）
     python scripts/sync_board.py --version              # 查看脚本版本号
 
 行为：
@@ -18,6 +20,8 @@
   - 按卡号自然序排列；任务名与依赖按“卡头新格式（一级标题＋`> 依赖：`）→ 现有索引表同卡号行 → 卡文件名下划线后部分”取值；
     状态符号与状态词以卡面为准，现有索引行状态后的括号备注原样保留；任务名不截断，生成行列宽不做对齐。
   - 支持 `--recent-closed N`（或 `handoff_config.json` 的 `board_recent_closed`）折叠历史已收口卡与归档卡为 1 行汇总。
+  - 支持 `--auto-archive` / `--no-auto-archive`（优先级：CLI > `auto_archive_on_sync` > `False`）：
+    启用且非 `--check` 且看板同步成功时，仅联动调用 `archive_status.py` 对 `STATUS.md` 做双阈无损归档，绝不自动改 `AGENTS.md` §3/§3.5。
 """
 from __future__ import annotations
 
@@ -27,12 +31,13 @@ import re
 import sys
 import tempfile
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -72,6 +77,8 @@ class MarkerSpan:
     inner_end: int = 0
     eol: bytes = b"\n"
     detail: str = ""
+    start_line: int = -1
+    end_line: int = -1
 
 
 @dataclass(frozen=True)
@@ -665,7 +672,14 @@ def find_marker_span_bytes(raw_bytes: bytes, tag: str) -> MarkerSpan:
         eol = b"\n"
     else:
         eol = b"\r\n" if hl.detect_eol(raw_bytes) == "\r\n" else b"\n"
-    return MarkerSpan(state="ok", inner_start=s_end, inner_end=e_start, eol=eol)
+    return MarkerSpan(
+        state="ok",
+        inner_start=s_end,
+        inner_end=e_start,
+        eol=eol,
+        start_line=s_idx,
+        end_line=e_idx,
+    )
 
 
 def render_board_lines(rows: list[CardBoardRow]) -> list[str]:
@@ -703,8 +717,56 @@ def _prefix_has_table_header(prefix_bytes: bytes) -> bool:
     return _extract_prefix_table_header(prefix_bytes) is not None
 
 
+_BOARD_SECTION_TITLES = {"任务看板", "下一步任务看板", "Next Task Board", "Task Board"}
+_PROTECTED_SUBHEADING_RE = re.compile(r"^(?:3(?:\.5)?(?:\.(?!\d)|\s|$)|现在在哪|决策登记表)")
+
+
+def validate_board_marker_section(raw_bytes: bytes, span: MarkerSpan) -> tuple[bool, str]:
+    """Ensure <!-- board:start/end --> strictly resides inside AGENTS.md §4 board section (never §3/§3.5 or other sections)."""
+    if span.start_line < 0 or span.end_line < 0:
+        return True, ""
+    txt = raw_bytes.decode("utf-8", errors="replace")
+    if txt.startswith("\ufeff"):
+        txt = txt[1:]
+    doc = hl.parse_markdown(txt, strip_comments=False)
+    s4_rng = hl.find_section_range(doc, "4", _BOARD_SECTION_TITLES)
+
+    def _nearest_heading_desc() -> str:
+        cur_h: Optional[hl.Block] = None
+        for b in doc.blocks:
+            if b.kind == "heading" and b.level in (1, 2, 3) and b.start_line < span.start_line:
+                cur_h = b
+        return f"`{cur_h.lines[0].strip()}`" if cur_h is not None else "文档顶部（无所属章节标题）"
+
+    if s4_rng is None:
+        return (
+            False,
+            f"AGENTS.md 未找到 §4 看板章节（当前 board 标记位于 {_nearest_heading_desc()}），仅允许置于 §4 看板章节内，拒绝写入",
+        )
+    s4_start, s4_end, _ = s4_rng
+    if not (s4_start < span.start_line and span.end_line < s4_end):
+        return (
+            False,
+            f"board 标记位于非 §4 看板章节（当前在 {_nearest_heading_desc()}），仅允许置于 §4 看板章节内，为防误改 §3/§3.5 等受保护章节拒绝写入",
+        )
+    # Also guard against a misplaced protected subsection (e.g. ### 3.5 决策登记表) injected inside §4 before the marker
+    sub_h: Optional[hl.Block] = None
+    for b in doc.blocks:
+        if b.kind == "heading" and b.level == 3 and s4_start < b.start_line < span.start_line:
+            sub_h = b
+    if sub_h is not None and _PROTECTED_SUBHEADING_RE.match(sub_h.title.strip()):
+        return (
+            False,
+            f"board 标记位于受保护子节（`{sub_h.lines[0].strip()}`），仅允许置于 §4 看板正文内，拒绝写入",
+        )
+    return True, ""
+
+
 def validate_board_marker_region(raw_bytes: bytes, span: MarkerSpan) -> tuple[bool, str]:
-    """Verify existing content inside board marker region consists only of task checkbox list items (or is empty)."""
+    """Verify board marker sits inside §4 and existing content inside consists only of task checkbox list items (or is empty)."""
+    sec_ok, sec_err = validate_board_marker_section(raw_bytes, span)
+    if not sec_ok:
+        return False, sec_err
     inner_txt = raw_bytes[span.inner_start : span.inner_end].decode("utf-8", errors="replace")
     inner_doc = hl.parse_markdown(inner_txt)
     content_blocks = [b for b in inner_doc.blocks if b.kind != "html_comment"]
@@ -864,18 +926,7 @@ def compute_synced_bytes(
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    hl.atomic_write_bytes(path, data)
 
 
 def sync_project(
@@ -884,6 +935,10 @@ def sync_project(
     check_only: bool = False,
     cfg: Optional[hl.HandoffConfig] = None,
     recent_closed: Optional[int] = None,
+    auto_archive: Optional[bool] = None,
+    today: Optional[date] = None,
+    on_before_write: Optional[Callable[[Path, bytes], None]] = None,
+    on_file_written: Optional[Callable[[Path, bytes], None]] = None,
 ) -> SyncResult:
     if cfg is None:
         cfg = hl.load_handoff_config(root)
@@ -891,6 +946,7 @@ def sync_project(
             print(f"提示：{w}", file=sys.stderr)
 
     notices: list[str] = []
+    cards_dir_exists = (root / cfg.cards_dir).is_dir()
     rows, dup_issues, unparsed_files = collect_cards(root, cfg, notices_out=notices)
     effective_recent = recent_closed if recent_closed is not None else cfg.board_recent_closed
     archived_cnt = len(hl.list_archived_cards(root, cfg)) if effective_recent > 0 else 0
@@ -898,6 +954,8 @@ def sync_project(
     unchanged: list[str] = []
     drifted: list[str] = []
     hints: list[str] = []
+    skipped_targets: list[str] = []
+    skipped_no_cards = False
     errors: list[str] = []
 
     targets = [
@@ -913,11 +971,13 @@ def sync_project(
     for disp_name, fp, tag, add_hint in targets:
         if not fp.is_file():
             hints.append(f"{disp_name} 不存在，跳过（{add_hint}）")
+            skipped_targets.append(disp_name)
             continue
         raw_bytes = fp.read_bytes()
         span = find_marker_span_bytes(raw_bytes, tag)
         if span.state == "missing":
             hints.append(f"{disp_name} 未找到 <!-- {tag}:start --> … <!-- {tag}:end --> 标记，未写入（{add_hint}）")
+            skipped_targets.append(disp_name)
             continue
         if span.state == "malformed":
             errors.append(f"{disp_name} 标记错误：{span.detail}（{add_hint}）")
@@ -935,6 +995,7 @@ def sync_project(
         if not rows and not (effective_recent > 0 and archived_cnt > 0):
             hints.append(f"{cfg.cards_dir}/ 下暂无任务卡，保留 {disp_name} 现有标记区内容不变")
             unchanged.append(disp_name)
+            skipped_no_cards = True
             continue
 
         new_bytes = compute_synced_bytes(
@@ -951,13 +1012,70 @@ def sync_project(
         elif check_only:
             drifted.append(disp_name)
         else:
+            if on_before_write is not None:
+                on_before_write(fp, new_bytes)
             _atomic_write_bytes(fp, new_bytes)
             updated.append(disp_name)
+            if on_file_written is not None:
+                on_file_written(fp, new_bytes)
 
     if check_only:
         ok = not errors and not drifted and not dup_issues and not unparsed_files
     else:
         ok = not errors
+
+    effective_auto_archive = auto_archive if auto_archive is not None else cfg.auto_archive_on_sync
+    if effective_auto_archive and not check_only and ok:
+        skip_reasons: list[str] = []
+        if not cards_dir_exists:
+            skip_reasons.append(f"任务卡目录 {cfg.cards_dir}/ 不存在")
+        elif skipped_no_cards or not rows:
+            skip_reasons.append(f"{cfg.cards_dir}/ 下无可读任务卡（已跳过看板同步）")
+        if dup_issues:
+            skip_reasons.append("存在重复卡号")
+        if unparsed_files:
+            skip_reasons.append("存在状态行无法解析的任务卡")
+        if skipped_targets or (len(updated) + len(unchanged) < len(targets)):
+            skip_reasons.append("存在缺失标记、缺失目标文件或跳过的同步目标")
+        if not skip_reasons:
+            post_chk = sync_project(
+                root,
+                check_only=True,
+                cfg=cfg,
+                recent_closed=recent_closed,
+                auto_archive=False,
+                today=today,
+            )
+            if (
+                not post_chk.ok
+                or post_chk.drifted_files
+                or post_chk.errors
+                or post_chk.dup_issues
+                or post_chk.unparsed_files
+                or (len(post_chk.unchanged_files) < len(targets))
+            ):
+                skip_reasons.append("同步后只读复检未通过")
+
+        if skip_reasons:
+            notices.append(
+                f"提示：因{'、'.join(skip_reasons)}，已禁用本次 STATUS.md 自动归档联动（请先修复看板/卡面异常）"
+            )
+        else:
+            try:
+                import archive_status as arch_mod
+            except ImportError as _ar_exc:
+                if isinstance(_ar_exc, ModuleNotFoundError) and getattr(_ar_exc, "name", None) == "archive_status":
+                    notices.append(
+                        "提示：已启用 --auto-archive / auto_archive_on_sync，但同目录未找到 archive_status.py，已跳过 STATUS.md 自动归档"
+                    )
+                else:
+                    raise
+            else:
+                try:
+                    arch_mod.archive_status_file(root, cfg, keep=None, today=today, dry_run=False)
+                except (RuntimeError, OSError) as _arch_err:
+                    errors.append(f"STATUS.md 自动归档失败：{_arch_err}")
+                    ok = False
 
     return SyncResult(
         ok=ok,
@@ -983,6 +1101,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=None,
         help="展开全部未收口卡 + 最近 N 张已收口卡，其余折叠为 1 行归档汇总；0 表示全量展开；优先级 CLI > handoff_config.json > 0",
     )
+    arch_group = parser.add_mutually_exclusive_group()
+    arch_group.add_argument(
+        "--auto-archive",
+        dest="auto_archive",
+        action="store_true",
+        default=None,
+        help="看板同步成功后联动对 STATUS.md 执行双阈无损归档（优先级：CLI > handoff_config.json auto_archive_on_sync > False；--check 零写盘）",
+    )
+    arch_group.add_argument(
+        "--no-auto-archive",
+        dest="auto_archive",
+        action="store_false",
+        default=None,
+        help="显式禁用看板同步后的 STATUS.md 自动归档（覆盖 handoff_config.json 中的 auto_archive_on_sync=true）",
+    )
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
 
@@ -991,7 +1124,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     root = Path(args.path).resolve()
-    res = sync_project(root, check_only=args.check, recent_closed=args.recent_closed)
+    res = sync_project(
+        root,
+        check_only=args.check,
+        recent_closed=args.recent_closed,
+        auto_archive=args.auto_archive,
+    )
 
     for w in res.dup_issues:
         print(f"警告：{w}", file=sys.stderr)

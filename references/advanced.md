@@ -95,19 +95,19 @@ from config.参数 import AFF_STUDIES, DROP_STUDIES   # 读，不复述
 
 agent 收工时（执行方、复核方另回写任务卡“进度回写”，主控另更新 `AGENTS.md`）追加 **`STATUS.md`**（放在项目根目录）。这是下个 agent 的第一眼——**读这个就能接上当前工作，不依赖对话历史**。
 
-**关键：STATUS.md 记增量，AGENTS.md §3 记累计快照，两者不重复。**
-- `STATUS.md` = 固定四节（改了什么 / 怎么验证的 / 没做什么 / 不确定处）+ 谁做的，每段 ≤800 字（检查器 A011 提示）。
+**关键：STATUS.md 记增量，AGENTS.md §3 记累计快照，两者不重复；交接段坚持「原始事实直传」而非空泛总结。**
+- `STATUS.md` = 固定四节（改了什么 / 怎么验证的 / 没做什么 / 不确定处）+ 谁做的，每段 ≤800 字（检查器 A011 提示）。「改了什么 / 怎么验证的 / 不确定处」应直接贴低熵原始事实：**精确改动相对路径、实跑命令、精确通过/失败计数与退出码、关键产物前 12 位 SHA-256 及未解坑**，避免用含糊转述淹没细节。
 - `AGENTS.md` §3 = "现在整体到哪了"（1–5 条带日期的累计状态）。
-- 体积超 40KB 时运行 `python scripts/archive_status.py` 自动保留最近 N 段（默认 10），其余原样移到 `文档/STATUS_归档_至<日期>.md` 并在头部留一行 `>` 引用。
+- **双阈无损滑动窗口归档**：运行 `python scripts/archive_status.py` 按段数（默认 `--keep 5`）＋ UTF-8 字节（默认 `--max-bytes 15000`，传 `0` 关闭）双阈自动归档，并锁死保底留段 `--min-keep 2`（含在用卡钉住段在内的总保留段数触及下限即停，绝不滚空）与临时文件 `os.replace` 原子写盘；其余旧段原样移到 `文档/STATUS_归档_至<日期>.md` 并在头部留一行 `>` 引用。若希望主控同步看板时顺带自动归档 `STATUS.md`，可传 `sync_board.py --auto-archive` 或在 `handoff_config.json` 中设 `"auto_archive_on_sync": true`（仅非 `--check` 且看板同步成功时触发，不触碰 `AGENTS.md §3/§3.5`，`cloud_drop.py apply` 默认显式解耦不触发归档）。
 
 格式（见 `assets/STATUS.md`）：
 ```markdown
 ## Handoff（YYYY-MM-DD）
 - **谁做的**：工具【】/ 模型【】/ 家族【】；角色：执行方 / 复核方 / 主控
-- **改了什么**：<新增/修改/删除的精确相对路径与核心结果，1–3 条>
-- **怎么验证的**：<实际跑过的命令与结果原文摘要；没跑过的不要写已验证>
+- **改了什么**：<精确相对路径、前 12 位 SHA-256 与 1–3 条核心事实变更>
+- **怎么验证的**：<实际跑过的精确命令、通过/失败计数与退出码；没跑过的不要写已验证>
 - **没做什么**：<明确未做项、范围外顺手发现的问题；没有写“无”>
-- **不确定处**：<风险、UNKNOWN 或待确认项；没有写“无”>
+- **不确定处**：<风险、UNKNOWN、未解坑或待确认项；没有写“无”>
 ```
 
 **收工自检脚本**：`check_handoff.py` 查什么、怎么跑，见 `SKILL.md` 模式 A 第 8 步与脚本头部说明。
@@ -204,9 +204,9 @@ T12c,写作,复核方,Claude Code,GLM-5.3,智谱,一次通过,4,独立重算抓�
 
 出卡方写完这四行再展开下文；执行方开工、复核方第二阶段对照时一眼即可判断有没有做偏、漏项或越界。
 
-## 14. 通用配置文件 `handoff_config.json`（9 键完整指南，零宿主依赖）
+## 14. 通用配置文件 `handoff_config.json`（16 键完整指南，零宿主依赖）
 
-核心脚本（`handoff_lib.py` / `check_handoff.py` / `sync_board.py` / `archive_status.py` / `upgrade.py`）支持在项目或线级根目录放置纯 JSON 的 `handoff_config.json`。该配置 **100% 软件无关、零宿主（零 Mira）强依赖**——Cursor / Claude Code / Codex / Gemini CLI / 纯终端开箱即用；不放此文件或省略任意键时自动沿用默认口径（与 v0.5.4 完全兼容）。
+核心脚本（`handoff_lib.py` / `check_handoff.py` / `sync_board.py` / `archive_status.py` / `upgrade.py` / `cloud_drop.py`）支持在项目或线级根目录放置纯 JSON 的 `handoff_config.json`。该配置 **100% 软件无关、零宿主（零 Mira）强依赖**——Cursor / Claude Code / Codex / Gemini CLI / 纯终端开箱即用；不放此文件或省略任意键时自动沿用默认口径（与 v0.5.4 / v0.6.0 完全兼容）。
 
 | 键名 | 类型 | 默认值 | 用途 |
 |:--|:--|:--|:--|
@@ -219,6 +219,13 @@ T12c,写作,复核方,Claude Code,GLM-5.3,智谱,一次通过,4,独立重算抓�
 | `archived_cards_dir` | `str` | `"<cards_dir>/_归档"` | 已收口/作废卡冷归档目录（相对路径；不可等于 `cards_dir`、不可为 `cards_dir` 的上级祖先目录，如 `cards_dir` 为 `"文档/任务卡"` 时不可设 `"文档"`，且不可等于 `docs_dir`） |
 | `board_recent_closed` | `int` | `0` | 看板窗口折叠阈值：`0` 全量展开；`N > 0` 时仅展开未闭合卡 + 最近 N 张已收口卡 |
 | `a002_ignore_globs` | `list[str]` | `[]` | A002 常量漂移检查忽略的相对 glob 列表（支持 `*`/`?`/`**`） |
+| `cloud_drop_dir` | `str` | `"<docs_dir>/_云端投递"` | 云端沙箱（如网页版任务模式）回传包投递箱相对路径（不可与 `docs_dir`/`cards_dir`/`archived_cards_dir` 相同或为其上级目录） |
+| `cloud_inbox_dir` | `str` | `""` | 可选全局云盘收件箱路径（供 `cloud_drop.py inbox` 扫件，允许绝对路径、`~` 与相对路径，禁止 `..` 与控制字符） |
+| `status_keep_blocks` | `int` | `5` | `archive_status.py` 默认保留最近交接段数（有效范围 `1–500`；CLI `--keep` 优先级高于配置） |
+| `status_max_bytes` | `int` | `15000` | `STATUS.md` 双阈归档 UTF-8 字节上限（`0` 关闭字节阈值，或有效范围 `2000–500000`；CLI `--max-bytes` 优先级高于配置） |
+| `status_min_keep_blocks` | `int` | `2` | 字节触发归档时保留总段数（含在用卡钉住段）硬下限（有效范围 `1–50`，运行时夹紧 `<= keep`；CLI `--min-keep` 优先级高于配置） |
+| `auto_archive_on_sync` | `bool` | `false` | 严格布尔；为 `true` 时 `sync_board.py`（非 `--check` 且同步成功）自动联动归档 `STATUS.md`（可用 `--no-auto-archive` 覆盖；`cloud_drop.py apply` 内部显式禁用） |
+| `a003_strict` | `bool` | `true` | 严格布尔；控制 `--scope line`（主控）下 `STATUS > 40KB` 或 `AGENTS > 25KB` 判 `❌ FAIL`（设为 `false` 时降级为 `⚠️ WARN`、`rc=0`） |
 
 完整示例（按需保留所需键即可）：
 
@@ -235,11 +242,17 @@ T12c,写作,复核方,Claude Code,GLM-5.3,智谱,一次通过,4,独立重算抓�
   },
   "archived_cards_dir": "文档/任务卡/_归档",
   "board_recent_closed": 15,
-  "a002_ignore_globs": ["scripts/legacy/**", "scripts/frozen_*.py"]
+  "a002_ignore_globs": ["scripts/legacy/**", "scripts/frozen_*.py"],
+  "cloud_drop_dir": "文档/_云端投递",
+  "status_keep_blocks": 5,
+  "status_max_bytes": 15000,
+  "status_min_keep_blocks": 2,
+  "auto_archive_on_sync": false,
+  "a003_strict": true
 }
 ```
 
-- **内置 14 大家族**：`handoff_lib.py` 内置覆盖 `OpenAI`、`Anthropic`、`Google`、`DeepSeek`、`智谱`、`阿里`、`字节`、`腾讯`、`Moonshot`、`MiniMax`、`Xiaomi`、`Mistral`、`Meta`、`Cohere`；通过 `custom_families` 可登记私有/本地/新厂商家族或给内置家族追加别名。
+- **内置 14 大家族**：`handoff_lib.py` 内置规范名覆盖 `Google`、`Anthropic`、`OpenAI`、`Cognition`、`DeepSeek`、`GLM`（含智谱/ChatGLM）、`Moonshot`（含 Kimi）、`Alibaba`（含 Qwen/通义/阿里）、`xAI`（含 Grok）、`MiniMax`、`Xiaomi`、`Mistral`、`Meta`、`Cohere`；其他厂商（如字节/豆包、腾讯混元或本地私有模型）可通过 `custom_families` 自由登记，也可给内置家族追加新模型别名。
 
 ### 自定义家族（custom_families）字符、边界与冲突防护规则
 
@@ -268,6 +281,15 @@ T12c,写作,复核方,Claude Code,GLM-5.3,智谱,一次通过,4,独立重算抓�
    ```
    展开全部未收口卡 + 最近 15 张已收口卡，其余已收口卡折叠为 1 行汇总指向 `归档索引.md`。若未在 `handoff_config.json` 配置 `"board_recent_closed"` 而通过 CLI 运行 `sync_board.py --recent-closed N`，调用 `check_handoff.py` 时须同步传 `--recent-closed N`（或持久化 `"board_recent_closed": N` 到 `handoff_config.json`），以保持 `A007` 对齐不误报。
 4. **巡检降噪与全量审计**：`check_handoff.py` 默认跳过 `archived_cards_dir` 内的归档旧卡与旧复核报告，需全量审计历史时加 `--include-archived`；历史冻结脚本引起的 A002 常量告警通过 `a002_ignore_globs` 精确豁免。
+5. **`A003` 分级体积门控与权威参考表冷热分片**：
+   - **`A003` 分级阈值（仅 `--scope line` 主控执行，`--role executor/reviewer` 永不阻断）**：
+     | 文件 | 软预警 `⚠️ WARN`（`rc=0`） | 硬红线 `❌ FAIL`（`rc=1`，`a003_strict=false` 降级 `WARN`） | 一键减重路径 |
+     |:--|:--|:--|:--|
+     | `STATUS.md` | `> 15,000 B`（`≤ 40,000 B`） | `> 40,000 B` | `python scripts/archive_status.py`（双阈无损滚归，默认留 5 段且 `≤15KB`、保底 `≥2` 段） |
+     | `AGENTS.md` | `> 15,000 B`（`≤ 25,000 B`，防多线累计撞 32KiB 截断） | `> 25,000 B` | `archive_status.py --archive-decisions` / `--split-decisions` 或迁出 `决策登记表_全文.md` |
+     | `文档/任务卡_README.md` | `> 10,000 B`（`> 15,000 B` 加重提示） | 仅 `WARN` | `archive_status.py --archive-cards` + `sync_board.py --recent-closed 15` |
+     | `文档/关键数字.md`、`文档/环境坑.md`（存在时） | `> 20,000 B` | 仅 `WARN` | 按下方冷热分片指引拆分历史批次并清理过时条目 |
+   - **权威参考表（`关键数字.md` / `环境坑.md`）冷热分片指南**：当单表超过 `20 KB` 时，将热表压缩为「当前 `ACTIVE` 有效口径与高频坑」主表，把历史阶段核验明细、已作废旧版批次或已淘汰环境坑原样迁至同目录冷分片（如 `文档/关键数字_归档_<阶段或年份>.md`、`文档/环境坑_归档_<年份>.md`），并在热表顶部留一行 `> 历史批次已归档到 ...` 指针，既守住“单一权威源”又不把数万字节历史明细灌入每次冷启动上下文。
 
 ## 16. 多轮复核与返修护栏
 
@@ -278,5 +300,14 @@ T12c,写作,复核方,Claude Code,GLM-5.3,智谱,一次通过,4,独立重算抓�
   ```
   `A017` 自动对全部复核行家族取并集并执行逐行完整性核验：任意行显式 `UNKNOWN` 均保留并硬阻断，且任意非占位复核行若缺失家族不可被其他已填行静默掩盖（在结构化跨家族规则下同样触发 `A017` 硬阻断）；`A009` 逐行检验 ≤400 字。
 - **`r2+` 返修保留只读 `r1` 清单副本**：进入 `r2+` 返修时，严禁覆盖首轮 `r1` 生成的 manifest/指纹清单；须保留一份只读冻结副本（约定命名 `*_r1_frozen.json`），新轮输出另建独立 manifest，方便第三方独立复核核验 `r1` 零漂移。
-- **`STATUS.md` 纯追加防截断护栏**：收工向 `STATUS.md` 写入交接段时严格采用末尾纯追加方式，严禁截断、重写或删改既有历史交接段；体积超 40 KB 时一律运行 `python scripts/archive_status.py` 归档（保证非空行守恒）。
+- **`STATUS.md` 纯追加防截断护栏与并发保护边界**：收工向 `STATUS.md` 写入交接段时严格采用末尾纯追加方式，严禁截断、重写或删改既有历史交接段；体积超 40 KB 时一律运行 `python scripts/archive_status.py` 归档（精确非空行 `Counter` 守恒、两阶段事务日志与按磁盘双文件实际 SHA-256 裁定提交/回退/待恢复）。**协同锁与非协作写入边界**：`cloud_drop.py apply`、`archive_status.py` 与 `sync_board.py --auto-archive` 共用内核级进程退出自动释放协同锁（Windows `msvcrt.locking` / POSIX `fcntl.flock`，锚点 `<cloud_drop_dir>/.status_append.lock`，锁句柄覆盖整个临界区、进程强退由内核自动释放零残留死锁），协作工具之间并发无丢段；对绕过协同锁的外部非协作写者（如手工编辑或其他未加锁脚本），归档先写完刷盘并关闭临时文件，再在 `os.replace` 前紧贴复验 `STATUS.md` 源快照未变（遇变更立即删临时文件并按双指纹回退归档），但因操作系统不提供“比较源文件内容并原子替换”的单一系统调用，最终比较与 `os.replace` 间的极短窗口仍存在系统限制——受控写者均应共用协同锁并由主控串行收口。
 - **`R3+` 返修收敛裁定线**：单卡返修达第 3 轮（R3+）仍未能收敛（`## 会出错` 仍有实质分歧或边界持续摇摆）时，立即停止继续循环返修，上报主控与用户作具约束力裁定（补登 `D-xx` 拍板、调整边界或拆新卡接续）。
+
+## 17. 云端同步盘与网页版任务模式双向接力（`cloud_drop.py` + `A019`）
+
+当项目目录放在 Google Drive（或 OneDrive + Google Drive 双盘桥接）并搭配云端沙箱（如 Gemini Web 任务模式）协同时：
+
+1. **入口路径锚点与运行载体分流**：在根索引与各线 `AGENTS.md` 顶部填 `> **路径锚点**：<课题名>/<线目录>` 供云端全文检索一次命中并防投递串线；在任务卡头按需标 `运行载体：本地｜云端沙箱｜双端`（`A019` 自动校验枚举合法性）。
+2. **云端打单包投递（避免同名重复与自动格式转换）**：云端沙箱不直接新建同名 `AGENTS.md` / `STATUS.md`；在沙箱镜像目录过完闸门后运行 `python scripts/cloud_drop.py pack` 生成唯一 `.zip` 包（含 `drop_manifest.json`、仅含新增段的 `status_append.md`、锁定非进度回写区哈希的 `card_patch` 与交付物），以二进制原样上传至 `文档/_云端投递/`。
+3. **本地两阶段乐观锁合入**：本地桌面端同步落盘后，运行 `python scripts/cloud_drop.py status`（多线根加 `--all-lines`）预检，跑 `python scripts/cloud_drop.py apply`（或 `--all-lines`）完成两阶段预检合入——检测到基线或并发冲突即停止写盘，提交失败时尝试回滚并报告未恢复路径（单文件写入采用临时文件原子替换）；无冲突时向 `STATUS.md` 纯追加交接段、仅更新卡面 `## 进度回写`、落盘交付物、自动跑 `sync_board.py` 并将包移入 `文档/_云端投递/_已合入/`。
+4. **`A019` 待合入巡检**：`check_handoff.py` 自动扫描 `cloud_drop_dir`，存在未合入 `.zip` 包时发出 `A019` 提醒，确保云端成果不被遗漏（完整云端沙箱 SOP 见 `references/gemini_drive_bridge.md`）。

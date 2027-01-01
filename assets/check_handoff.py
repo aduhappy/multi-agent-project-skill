@@ -6,7 +6,7 @@
     python scripts/check_handoff.py                                  # 以当前目录为线级项目根（默认 --role controller）
     python scripts/check_handoff.py PATH --days 30                   # 指定根、放宽新鲜度窗口
     python scripts/check_handoff.py PATH --scope index               # 多线课题的根索引
-    python scripts/check_handoff.py PATH --role executor --card T13d # 执行方/复核方收工自检（跳过 AGENTS.md）
+    python scripts/check_handoff.py PATH --role executor --card T1   # 执行方/复核方收工自检（跳过 AGENTS.md）
     python scripts/check_handoff.py PATH --include-archived          # 全量扫描 archived_cards_dir 内历史归档卡与旧复核报告
     python scripts/check_handoff.py PATH --recent-closed 15          # 与 sync_board.py --recent-closed N 对齐进行 A007 校验
     python scripts/check_handoff.py --version                        # 查看脚本版本号
@@ -25,10 +25,10 @@
   H007 至少一个薄指针指向 AGENTS.md（没有薄指针也算通过）
   H008 §4 看板存在且有真实任务行（仅含模板占位行不算）
   H009 TL;DR 日期与 §3 不矛盾（任一方没日期则跳过）
-  A001–A016、A018 只提示不阻断；A017 分级阻断（红线违例 ❌ FAIL 硬阻断 rc=1，历史空家族 ⚠️ WARN 只提示）：
+  A001–A002、A004–A016、A018–A019 只提示不阻断；A003 与 A017 分级阻断：
        A001 决策登记表存在
        A002 多脚本同名口径常量集合一致（只看列表、集合、元组字面量，识别字符串与数字成员；自动排除 *_COLORS 等显示/配色常量，支持 # noqa: A002 与 handoff_config.json 的 a002_ignore_globs 豁免）
-       A003 入口与任务卡索引体积（AGENTS ≤25KB、STATUS ≤40KB、任务卡索引 ≤15KB）
+       A003 入口、索引与权威表体积分级门控（仅 --scope line 主控执行，--role executor/reviewer 豁免；硬红线 AGENTS >25KB / STATUS >40KB 在 a003_strict=true 时 ❌ FAIL、false 时降级 ⚠️ WARN；软预警 AGENTS/STATUS >15KB、索引 >10KB、关键数字/环境坑 >20KB 均为 ⚠️ WARN）
        A004 §4 看板至少勾了一项（模板占位行不算）
        A005 在用任务卡提示词齐备（格式整理/数据与出图可单段执行，其余含执行与复核；跳过 ✅/🗄️/⏸️）
        A006 在用任务卡 ≤15KB、提示词段 ≤3（超限时列最大三节；跳过 ✅/🗄️/⏸️）
@@ -46,6 +46,7 @@
             （支持 handoff_config.json 的 `custom_families` 与多行 `复核方` 家族并集校验；默认跳过 archived_cards_dir，可用 `--include-archived` 全量审计；
              结构化红线违例：UNKNOWN、跨家族集合重叠、显式成员快照缺失/格式错/漏报家族 -> ❌ FAIL 硬阻断 rc=1；历史空家族与自然语言兜底探测 -> ⚠️ WARN 只提示）
        A018 关键数字表（关键数字.md）与对外名称对照表（对外名称对照.md）存在（只提示存在性）
+       A019 云端投递箱（cloud_drop_dir）无待合入任务包且在用卡可选 `运行载体` 枚举合法
 
 根索引检查（--scope index）：
   I001 根 AGENTS.md 存在；I002 声明为索引；I003 表里列出的线级 AGENTS.md 都存在
@@ -55,6 +56,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from datetime import date, datetime, timedelta
@@ -63,7 +65,7 @@ from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -218,7 +220,7 @@ def classify_card_a017_detailed(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool
     for b in doc.blocks:
         if b.kind == "heading" and b.level == 2:
             break
-        if b.kind not in ("fenced_code", "indented_code", "html_comment"):
+        if b.kind not in ("fenced_code", "indented_code", "html_comment", "html_raw"):
             decl_parts.append(b.visible_text(include_code=True))
 
     # 2. Blockquote metadata lines directly inside 进度回写 (e.g. `> 范围：...`)
@@ -240,7 +242,7 @@ def classify_card_a017_detailed(text: str, hdr: hl.CardHeaderInfo) -> tuple[bool
                 continue
             if in_locked_sec and b.level <= locked_lvl:
                 in_locked_sec = False
-        if in_locked_sec and b.kind not in ("fenced_code", "indented_code", "html_comment"):
+        if in_locked_sec and b.kind not in ("fenced_code", "indented_code", "html_comment", "html_raw"):
             decl_parts.append(b.visible_text(include_code=True))
 
     joined_decl = "\n".join(decl_parts)
@@ -282,7 +284,7 @@ def check_status_h005(status: str, today: date) -> tuple[bool, str]:
         return False, "STATUS.md 不存在或为空"
 
     doc = hl.parse_markdown(status)
-    active_blocks = [b for b in doc.blocks if b.kind not in ("fenced_code", "html_comment")]
+    active_blocks = [b for b in doc.blocks if b.kind not in ("fenced_code", "html_comment", "html_raw")]
     unfenced_text = "\n".join(b.visible_text(include_code=True) for b in active_blocks)
 
     reasons: list[str] = []
@@ -348,28 +350,36 @@ def check_status_h005(status: str, today: date) -> tuple[bool, str]:
     return False, "；".join(dedup[:4])
 
 
+def _is_same_or_under(fp_res: Path, dir_res: Path) -> bool:
+    fp_nc = os.path.normcase(str(fp_res))
+    dir_nc = os.path.normcase(str(dir_res)).rstrip(os.sep)
+    return fp_nc == dir_nc or fp_nc.startswith(dir_nc + os.sep)
+
+
 def collect_review_files(
     root: Path,
     cfg: hl.HandoffConfig,
     include_archived: bool = False,
 ) -> list[Path]:
     found: list[Path] = []
-    seen_paths: set[Path] = set()
+    seen_paths: set[str] = set()
     cards_resolved = (root / cfg.cards_dir).resolve()
     archived_resolved = (root / cfg.archived_cards_dir).resolve()
+    cloud_drop_resolved = (root / cfg.cloud_drop_dir).resolve()
     for sub in cfg.review_dirs:
         base = root / sub
         if not base.is_dir():
             continue
         for fp in sorted(base.rglob("*.md")):
             fp_res = fp.resolve()
-            if fp_res in seen_paths:
+            fp_key = os.path.normcase(str(fp_res))
+            if fp_key in seen_paths:
                 continue
-            if fp_res.parent == cards_resolved or cards_resolved in fp_res.parents:
+            if _is_same_or_under(fp_res, cards_resolved):
                 continue
-            if not include_archived and (
-                fp_res.parent == archived_resolved or archived_resolved in fp_res.parents
-            ):
+            if _is_same_or_under(fp_res, cloud_drop_resolved):
+                continue
+            if not include_archived and _is_same_or_under(fp_res, archived_resolved):
                 continue
             rel_parts = fp.relative_to(base).parts[:-1]
             if any(
@@ -380,14 +390,17 @@ def collect_review_files(
             if fp.stem.endswith("_DEPRECATED"):
                 continue
             if "复核" in fp.stem:
-                seen_paths.add(fp_res)
+                seen_paths.add(fp_key)
                 found.append(fp)
     if include_archived:
         arch_dir = root / cfg.archived_cards_dir
         if arch_dir.is_dir():
             for fp in sorted(arch_dir.rglob("*.md")):
                 fp_res = fp.resolve()
-                if fp_res in seen_paths:
+                fp_key = os.path.normcase(str(fp_res))
+                if fp_key in seen_paths:
+                    continue
+                if _is_same_or_under(fp_res, cloud_drop_resolved):
                     continue
                 rel_parts = fp.relative_to(arch_dir).parts[:-1]
                 if any(p.endswith("_DEPRECATED") for p in rel_parts):
@@ -395,7 +408,7 @@ def collect_review_files(
                 if fp.stem.endswith("_DEPRECATED"):
                     continue
                 if "复核" in fp.stem:
-                    seen_paths.add(fp_res)
+                    seen_paths.add(fp_key)
                     found.append(fp)
     return found
 
@@ -488,7 +501,7 @@ def check_agents_placeholders_a014(agents: str) -> tuple[bool, str]:
     sec_counts: dict[str, int] = {cur_sec: 0}
 
     for b in doc.blocks:
-        if b.kind == "fenced_code":
+        if b.kind in ("fenced_code", "html_raw"):
             continue
         if b.kind == "heading" and b.level == 2 and b.indent == 0:
             m_num = re.match(r"^(\d+(?:\.\d+)?)\b", b.title)
@@ -506,7 +519,7 @@ def check_agents_placeholders_a014(agents: str) -> tuple[bool, str]:
     sec5_blocks = hl.extract_section_blocks(doc, "5", {"铁律 / 约定", "铁律/约定", "铁律"})
     dim_unfilled = False
     for b in sec5_blocks[1:]:
-        if b.kind in ("fenced_code", "html_comment"):
+        if b.kind in ("fenced_code", "html_comment", "html_raw"):
             continue
         b_txt = b.visible_text(include_code=True)
         if re.search(r"不可混用的?维度", b_txt):
@@ -668,6 +681,11 @@ def card_states(cards: list[Path]) -> dict[str, tuple[str, str]]:
     return states
 
 
+_ROOT_INDEX_H1_RE = re.compile(r"(?:课题总索引|多线根索引|多线总索引|项目总索引|根索引)")
+_SCOPE_INDEX_RE = re.compile(r"^ {0,3}>(?:[ \t]? {0,3})\*\*Scope[:：][ \t]*index\*\*", re.I)
+_SCOPE_LINE_RE = re.compile(r"^ {0,3}>(?:[ \t]? {0,3})\*\*Scope[:：][ \t]*line\*\*", re.I)
+
+
 def line_checks(
     root: Path,
     cfg: hl.HandoffConfig,
@@ -682,12 +700,36 @@ def line_checks(
 
     add("H001", "AGENTS.md 存在且非空", len(agents.strip()) > 100, f"{len(agents)} chars" if agents else "missing")
     declared_index = any(
-        re.match(r"^>\s*\*\*Scope[:：]\s*index\*\*", ln)
+        _SCOPE_INDEX_RE.match(ln)
         for b in agents_doc.blocks
         if b.kind == "paragraph"
-        for ln in b.lines
+        for ln in b.visible_lines(include_code=False)
     )
-    add("H002", "线级入口未声明为根索引", not declared_index, "请改用 --scope index" if declared_index else "line scope")
+    declared_line = any(
+        _SCOPE_LINE_RE.match(ln)
+        for b in agents_doc.blocks
+        if b.kind == "paragraph"
+        for ln in b.visible_lines(include_code=False)
+    )
+    legacy_index_h1 = ""
+    if not declared_index and not declared_line:
+        for b in agents_doc.blocks:
+            if b.kind == "heading" and b.level == 1:
+                h1_vis = b.non_code_text().strip()
+                if _ROOT_INDEX_H1_RE.search(h1_vis):
+                    legacy_index_h1 = b.title.strip()
+                    break
+    if declared_index:
+        h002_ok, h002_detail = False, "请改用 --scope index"
+    elif legacy_index_h1:
+        h002_ok = False
+        h002_detail = (
+            f"一级标题「{legacy_index_h1[:36]}」疑似老多线根索引且未声明 Scope：line；"
+            "请补 > **Scope：index** 并改用 --scope index"
+        )
+    else:
+        h002_ok, h002_detail = True, "line scope"
+    add("H002", "线级入口未声明为根索引", h002_ok, h002_detail)
 
     s3 = hl.extract_sec3_info(agents, today)
     sec3_date = s3.latest_date
@@ -884,40 +926,89 @@ def advisories(
     a002_ok, a002_detail = check_script_constants_a002(root, cfg.a002_ignore_globs)
     add("A002", "多脚本同名常量集合一致", a002_ok, a002_detail, True)
 
-    index = hl.read_utf8(root / cfg.index_file)
+    def _disk_byte_size(fp: Path) -> int:
+        try:
+            return fp.stat().st_size if fp.is_file() else 0
+        except OSError:
+            return 0
+
+    index_path = root / cfg.index_file
+    index = hl.read_utf8(index_path)
     index_disp = Path(cfg.index_file).name
-    agents_sz = len(agents.encode("utf-8"))
-    status_sz = len(status.encode("utf-8"))
-    index_sz = len(index.encode("utf-8"))
-    big = [
-        f"{n} {sz // 1000}KB"
-        for n, sz, limit in (
-            ("AGENTS.md", agents_sz, 25_000),
-            ("STATUS.md", status_sz, 40_000),
-            (index_disp, index_sz, 15_000),
-        )
-        if sz > limit
-    ]
-    a003_hints = []
-    if status_sz > 40_000:
-        a003_hints.append(
-            "STATUS 超限可运行 python scripts/archive_status.py 归档旧交接段"
-            "（原样移到 文档/STATUS_归档_至<日期>.md，入口留一行 > 引用，不要写成带日期的标题）"
-        )
+    agents_sz = _disk_byte_size(root / "AGENTS.md")
+    status_sz = _disk_byte_size(root / "STATUS.md")
+    index_sz = _disk_byte_size(index_path)
+    key_nums_path = root / cfg.docs_dir / "关键数字.md"
+    env_pitfalls_path = root / cfg.docs_dir / "环境坑.md"
+    key_nums_sz = _disk_byte_size(key_nums_path)
+    env_pitfalls_sz = _disk_byte_size(env_pitfalls_path)
+
+    hard_items: list[str] = []
+    soft_items: list[str] = []
+    a003_hints: list[str] = []
+
     if agents_sz > 25_000:
+        hard_items.append(f"AGENTS.md {agents_sz}B（硬线 25,000B）")
         a003_hints.append(
             "AGENTS 超限多半在 §3.5 决策登记表，可跑 python scripts/archive_status.py --archive-decisions 归档 SUPERSEDED 旧行，"
             "并按决策表规矩把全文原样迁到 文档/决策记录/决策登记表_全文.md、§3.5 改短行索引"
             "（若在 §3 快照超 5 条，也可跑 archive_status.py 归档 §3 旧条）"
         )
-    if index_sz > 15_000:
-        a003_hints.append("任务卡索引超限请精简表内细节（细节留各卡或归档已收口旧批）")
+    elif agents_sz > 15_000:
+        soft_items.append(f"AGENTS.md {agents_sz}B（软线 15,000B）")
+        a003_hints.append(
+            "AGENTS 已超 15KB 软预警线（硬红线 25KB），建议精简 §3 或按需迁出 §3.5 至 文档/决策记录/决策登记表_全文.md"
+        )
+
+    if status_sz > 40_000:
+        hard_items.append(f"STATUS.md {status_sz}B（硬线 40,000B）")
+        a003_hints.append(
+            "STATUS 超限可运行 python scripts/archive_status.py 归档旧交接段"
+            "（原样移到 文档/STATUS_归档_至<日期>.md，入口留一行 > 引用，不要写成带日期的标题）"
+        )
+    elif status_sz > 15_000:
+        soft_items.append(f"STATUS.md {status_sz}B（软线 15,000B）")
+        a003_hints.append(
+            "STATUS 已超 15KB 软预警线（硬红线 40KB），建议运行 python scripts/archive_status.py 归档旧交接段"
+        )
+
+    if index_sz > 10_000:
+        soft_items.append(f"{index_disp} {index_sz}B（软线 10,000B）")
+        if index_sz > 15_000:
+            a003_hints.append(
+                "任务卡索引超限请精简表内细节（细节留各卡或运行 archive_status.py --archive-cards 与 sync_board.py --recent-closed 归档已收口旧批）"
+            )
+        else:
+            a003_hints.append("任务卡索引已超 10KB 软预警线，建议精简表内细节或按需归档已收口旧批")
+
+    ref_over: list[str] = []
+    if key_nums_sz > 20_000:
+        ref_over.append(f"{cfg.docs_dir}/关键数字.md {key_nums_sz}B（软线 20,000B）")
+    if env_pitfalls_sz > 20_000:
+        ref_over.append(f"{cfg.docs_dir}/环境坑.md {env_pitfalls_sz}B（软线 20,000B）")
+    if ref_over:
+        soft_items.extend(ref_over)
+        a003_hints.append(
+            "权威参考表已超 20KB 软预警线，建议按冷热分片（热表仅留 ACTIVE 权威条目，历史批次迁入归档分片）并清理过时条目"
+        )
+
+    a003_parts: list[str] = []
+    if hard_items:
+        a003_parts.append("硬超限：" + ", ".join(hard_items))
+    if soft_items:
+        a003_parts.append("软预警：" + ", ".join(soft_items))
+    a003_parts.extend(a003_hints)
+    if hard_items and not cfg.a003_strict:
+        a003_parts.append("（handoff_config.json 已设 a003_strict=false，硬超限已降级为 WARN）")
+
+    a003_ok = not hard_items and not soft_items
+    a003_advisory = (not hard_items) or (not cfg.a003_strict)
     add(
         "A003",
-        "AGENTS ≤25KB、STATUS ≤40KB、任务卡索引 ≤15KB",
-        not big,
-        "；".join([", ".join(big), *a003_hints]) if big else "",
-        True,
+        "入口、索引与权威表体积分级门控（硬线 AGENTS ≤25KB / STATUS ≤40KB；软线 15KB / 索引 10KB / 参考表 20KB）",
+        a003_ok,
+        "；".join(a003_parts) if a003_parts else "",
+        a003_advisory,
     )
 
     real_board_items = [it for it in board_items if not it.is_template]
@@ -964,6 +1055,7 @@ def advisories(
     active_cards: list[tuple[Path, str]] = []
     unparsed_cards: list[str] = []
     lacking: list[str] = []
+    unfenced: list[str] = []
     closed_cnt = 0
     paused_cnt = 0
     for fp in scan_cards:
@@ -994,6 +1086,10 @@ def advisories(
             needs_rev = hdr.artifact_type not in hl.SELF_CHECK_OK_TYPES
         if not has_exec or (needs_rev and not has_rev):
             lacking.append(fp.name)
+        missing_fence_titles = hl.find_prompt_sections_without_fence(text)
+        if missing_fence_titles:
+            titles_str = "、".join(missing_fence_titles[:3]) + ("…" if len(missing_fence_titles) > 3 else "")
+            unfenced.append(f"{fp.name}（{titles_str}）")
     skip_parts: list[str] = []
     if closed_cnt:
         skip_parts.append(f"{closed_cnt} 张收口/作废")
@@ -1015,18 +1111,30 @@ def advisories(
         if skip_parts
         else (f"{len(active_cards)} 张卡{unparsed_note}" if scan_cards else empty_cards_note)
     )
-    add(
-        "A005",
-        "在用卡提示词齐备（格式整理/数据与出图或复核要求：可选可单段执行，其余含执行与复核）",
-        not lacking,
-        (
+    a005_ok = not lacking and not unfenced
+    a005_issue_parts: list[str] = []
+    if lacking:
+        a005_issue_parts.append(
             f"{len(lacking)} 张缺："
             + "、".join(lacking[:5])
             + ("…" if len(lacking) > 5 else "")
-            + unparsed_note
-            + "；一个任务一张卡，需复核的卡把复核写在同一张卡里（格式整理/数据与出图或复核要求：可选可只留执行提示词；已收口 ✅、作废 🗄️ 与暂缓 ⏸️ 卡不查）"
         )
-        if lacking
+    if unfenced:
+        a005_issue_parts.append(
+            f"{len(unfenced)} 张提示词缺闭合非空围栏："
+            + "；".join(unfenced[:5])
+            + ("…" if len(unfenced) > 5 else "")
+        )
+    add(
+        "A005",
+        "在用卡提示词齐备且含闭合非空围栏（格式整理/数据与出图或复核要求：可选可单段执行，其余含执行与复核）",
+        a005_ok,
+        (
+            "；".join(a005_issue_parts)
+            + unparsed_note
+            + "；一个任务一张卡，需复核的卡把复核写在同一张卡里，且每段提示词正文须含闭合非空围栏代码块（格式整理/数据与出图或复核要求：可选可只留执行提示词；已收口 ✅、作废 🗄️ 与暂缓 ⏸️ 卡不查）"
+        )
+        if not a005_ok
         else skip_note,
         True,
     )
@@ -1177,7 +1285,7 @@ def advisories(
     sec3_vis_lines = [
         ln
         for b in sec3_blocks[1:]
-        if b.kind not in ("fenced_code", "indented_code", "html_comment")
+        if b.kind not in ("fenced_code", "indented_code", "html_comment", "html_raw")
         for ln in b.visible_lines(include_code=True)
     ]
     stale = sorted(
@@ -1491,16 +1599,50 @@ def advisories(
         True,
     )
 
+    pending_drops = hl.list_pending_cloud_drops(root, cfg)
+    applied_drops = hl.list_applied_cloud_drops(root, cfg)
+    bad_exec_targets: list[str] = []
+    for fp, text in active_cards:
+        hdr = hl.parse_card_header(text, fp.stem)
+        cid_lbl = hdr.card_id or fp.stem
+        if "运行载体" in hdr.duplicate_fields:
+            bad_exec_targets.append(f"{cid_lbl} 卡头重复声明「运行载体」，每张卡仅允许出现一次")
+        if hdr.execution_target and hdr.execution_target not in hl.VALID_EXECUTION_TARGETS:
+            bad_exec_targets.append(
+                f"{cid_lbl} 运行载体「{hdr.execution_target}」不在受控枚举（本地｜云端沙箱｜双端）内"
+            )
+    a019_issues: list[str] = []
+    if pending_drops:
+        names = "、".join(p.name for p in pending_drops[:4]) + ("…" if len(pending_drops) > 4 else "")
+        a019_issues.append(
+            f"{cfg.cloud_drop_dir}/ 下有 {len(pending_drops)} 个待合入云端投递包（{names}），"
+            "请运行 python scripts/cloud_drop.py status 查看并执行 python scripts/cloud_drop.py apply 合入"
+        )
+    if bad_exec_targets:
+        a019_issues.extend(bad_exec_targets[:4])
+    a019_ok_detail = (
+        f"无待合入云端投递包（已合入归档 {len(applied_drops)} 个）"
+        if applied_drops
+        else "无待合入云端投递包"
+    )
+    add(
+        "A019",
+        "云端投递箱无待合入任务包且运行载体标注合规",
+        not a019_issues,
+        "；".join(a019_issues) if a019_issues else a019_ok_detail,
+        True,
+    )
+
 
 def index_checks(root: Path) -> None:
     text = hl.read_utf8(root / "AGENTS.md")
     doc = hl.parse_markdown(text)
     add("I001", "根 AGENTS.md 存在", bool(text.strip()))
     has_scope_idx = any(
-        re.match(r"^>\s*\*\*Scope[:：]\s*index\*\*", ln, re.I)
+        _SCOPE_INDEX_RE.match(ln)
         for b in doc.blocks
         if b.kind == "paragraph"
-        for ln in b.lines
+        for ln in b.visible_lines(include_code=False)
     )
     declared = has_scope_idx or bool(
         re.search(r"根索引|课题总索引|本文件只是索引|root\s+index", text, re.I)
@@ -1511,7 +1653,7 @@ def index_checks(root: Path) -> None:
         {
             p.replace("\\", "/")
             for b in doc.blocks
-            if b.kind != "fenced_code"
+            if b.kind not in ("fenced_code", "html_raw")
             for p in re.findall(r"([\w.\-一-鿿/\\]+/AGENTS\.md)", b.raw_text)
         }
     )
@@ -1623,7 +1765,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--days", "-d", type=int, default=7)
     parser.add_argument("--scope", choices=("line", "index"), default="line")
     parser.add_argument("--role", choices=("controller", "executor", "reviewer"), default="controller")
-    parser.add_argument("--card", help="指定任务卡卡号（如 T13d），配合 --role executor/reviewer 检查本卡")
+    parser.add_argument("--card", help="指定任务卡卡号（如 T1），配合 --role executor/reviewer 检查本卡")
     parser.add_argument(
         "--include-archived",
         action="store_true",

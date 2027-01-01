@@ -12,7 +12,7 @@
 
 > ⚡ **TL;DR（进门速读，3 行就够，细节往下翻）**
 > - **当前阶段**：T1–T3 ✅（2026-06-15）；T4 HEC-RAS 建模 ⏳（几何网格已建，等 2019 实测大断面到齐后率定）。口径 D-01–D-03。
-> - **下一步**：收到桥址段实测断面后跑 `D:\software\anaconda3\envs\hydrology\python.exe scripts/hecras_calibrate.py`，独立复核糙率敏感性。
+> - **下一步**：收到桥址段实测断面后跑 `C:\ProgramData\miniforge3\envs\hydrology\python.exe scripts/hecras_calibrate.py`，独立复核糙率敏感性。
 > - **阻塞**：缺桥址段 2019 年大修后实测断面，已发函联系管理所，预计 2026-06-20 前到。
 
 > ✅ **进门仪式**：读完本文件后，确认你已理解——①北极星（§1）②当前阶段和阻塞（§3）③受哪些铁律约束（§5–5.5，尤其注意“不可混用的维度”和口径单位约束）。之后每个子 agent 进入同样先读本文件再动手。
@@ -76,15 +76,15 @@
 - **坏产物退役隔离**：错产物立即加 `_DEPRECATED` 或移入 `_作废/`，在本节顶部挂红字说明，同步更新 §4 与 `STATUS.md`。
 
 ## 5.5 路径约定（重要：避免云同步爆炸 / 多 agent 撞车）
-项目根 `F:\OneDrive\research\bridge_scour` 在 OneDrive 同步目录里，大体积点云与水动力中间结果**绝不**写进项目根：
+项目根 `D:\CloudSync\research\bridge_scour` 在云盘同步目录里，大体积点云与水动力中间结果**绝不**写进项目根：
 
 | 目录 | 用途 |
 |---|---|
-| `F:\OneDrive\research\bridge_scour\` | 小产物（CSV、PNG、脚本、Markdown、剪裁后的桥址小范围 TIF）|
-| `F:\scratch\bridge_scour\` | 大体积/中间件（LAS 点云、全河段 5 cm DOM/DEM ~18 GB、HEC-RAS `.hdf` 结果）|
-| `F:\scratch\bridge_scour\tmp\` | 临时实验与复核重算目录 |
+| `D:\CloudSync\research\bridge_scour\` | 小产物（CSV、PNG、脚本、Markdown、剪裁后的桥址小范围 TIF）|
+| `D:\scratch\bridge_scour\` | 大体积/中间件（LAS 点云、全河段 5 cm DOM/DEM ~18 GB、HEC-RAS `.hdf` 结果）|
+| `D:\scratch\bridge_scour\tmp\` | 临时实验与复核重算目录 |
 
-- **判据**：单文件 >50 MB 或单次生成 >20 个中间文件 → 进 `F:\scratch\bridge_scour\`。
+- **判据**：单文件 >50 MB 或单次生成 >20 个中间文件 → 进 `D:\scratch\bridge_scour\`。
 
 ## 6. 深读指针（细节别堆这，去对应文档）
 - **协作规矩（唯一出处）**：`文档/协作规矩.md`
@@ -98,10 +98,10 @@
 
 | 环境 | python.exe 路径 | 用途 |
 |---|---|---|
-| base | `D:\software\anaconda3\python.exe` | 常规表格汇总、自检脚本、文档核验 |
-| hydrology | `D:\software\anaconda3\envs\hydrology\python.exe` | GDAL/rasterio 栅格计算、HEC-RAS 前后处理、绘图 |
-| metashape | `D:\software\anaconda3\envs\metashape\python.exe` | 航测点云处理 |
+| base | `C:\ProgramData\miniforge3\python.exe` | 常规表格汇总、自检脚本、文档核验 |
+| hydrology | `C:\ProgramData\miniforge3\envs\hydrology\python.exe` | GDAL/rasterio 栅格计算、HEC-RAS 前后处理、绘图 |
+| metashape | `C:\ProgramData\miniforge3\envs\metashape\python.exe` | 航测点云处理 |
 
-- conda: `D:\software\anaconda3\condabin\conda.bat`
+- conda: `C:\ProgramData\miniforge3\condabin\conda.bat`
 - 版本锁：`environment.yml`
 - 环境与软件已知坑（单一来源，任务卡只链接不复述）：`文档/环境坑.md`

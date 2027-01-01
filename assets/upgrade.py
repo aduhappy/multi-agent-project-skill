@@ -38,7 +38,7 @@ from typing import Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -73,6 +73,7 @@ _SKILL_SCRIPT_NAMES: tuple[str, ...] = (
     "sync_board.py",
     "upgrade.py",
     "fingerprint.py",
+    "cloud_drop.py",
 )
 
 _DUP_SEC5_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (

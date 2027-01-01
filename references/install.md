@@ -7,11 +7,11 @@
 
 **不同工具的 skills 目录不同，请按工具选对路径（末段目录名统一为 `multi-agent-project`）**：
 
-| 工具 | 用户级安装路径 | 项目级安装路径 |
-|---|---|---|
-| **ZCode / Codex CLI** | `~/.agents/skills/multi-agent-project` | `<项目>/.agents/skills/multi-agent-project` |
-| **Claude Code** | `~/.claude/skills/multi-agent-project` | `<项目>/.claude/skills/multi-agent-project` |
-| **Cursor** | N/A（用 rules） | `.cursor/rules/`（现代格式）或 `.cursorrules`（legacy） |
+| 工具 | 用户级安装路径 | 项目级安装路径 | 项目内薄指针（由本技能生成） |
+|---|---|---|---|
+| **ZCode / Codex CLI** | `~/.agents/skills/multi-agent-project` | `<项目>/.agents/skills/multi-agent-project` | 直读 `AGENTS.md` |
+| **Claude Code** | `~/.claude/skills/multi-agent-project` | `<项目>/.claude/skills/multi-agent-project` | `CLAUDE.md` |
+| **Cursor** | — | `<项目>/.cursor/skills/multi-agent-project` | `.cursor/rules/multi-agent.mdc`（legacy `.cursorrules`） |
 
 通用原则：
 - Windows 下 `~` = `%USERPROFILE%`。

@@ -6,9 +6,10 @@
   - heading       标题（含层级 1–6 与行内代码标注）
   - list_item     列表项（含顶层续行、缩进列数、勾选框）
   - table_row     表格行（含单元格切分与分隔行标记）
-  - fenced_code   围栏代码块（``` 或 ~~~；未闭合围栏按普通文字处理，不吞后续内容）
+  - fenced_code   围栏代码块（``` 或 ~~~；单趟 CommonMark 语义，未闭合围栏以 is_closed=False 延至文末，不泄出内部示例）
   - indented_code 缩进代码块（4 空格或 Tab 顶层代码块）
   - html_comment  HTML 注释块（单行或多行 <!-- ... -->）
+  - html_raw      原始 HTML 块（CommonMark Type-1: pre/script/style/textarea 及 Type-3/4/5）
   - paragraph     普通段落（含引用行 > ...）
 行内反引号代码段以 InlineSpan(kind="code") 单独标出。
 """
@@ -18,16 +19,21 @@ import fnmatch
 import hashlib
 import html
 import json
+import os
 import re
 import sys
+import tempfile
+import time
+import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 sys.dont_write_bytecode = True
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 DATE_RE = re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
 FLEX_DATE_TOKEN_RE = re.compile(
@@ -38,8 +44,13 @@ HEADING_DATE_START_RE = re.compile(
 )
 DATE_PLACEHOLDER_RE = re.compile(r"YYYY[-/.]MM[-/.]DD|YYYY\s*年\s*MM\s*月\s*DD\s*日", re.I)
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_HTML1_OPEN_RE = re.compile(r"^ {0,3}<(script|style|pre|textarea)(?:[ \t>]|$)", re.I)
+_HTML3_OPEN_RE = re.compile(r"^ {0,3}<\?")
+_HTML4_OPEN_RE = re.compile(r"^ {0,3}<![A-Za-z]")
+_HTML5_OPEN_RE = re.compile(r"^ {0,3}<!\[CDATA\[")
+_NON_CONTENT_BLOCK_KINDS = ("fenced_code", "indented_code", "html_comment", "html_raw")
 HEAD_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$")
-# 有意的不对称兼容（T13d 建议 4）：仅任务卡“##进度回写”兼容无空格存量旧卡；STATUS 的“##Handoff”无空格按 CommonMark 不识别为标题。
+# 有意的不对称兼容：仅任务卡“##进度回写”兼容无空格存量旧卡；STATUS 的“##Handoff”无空格按 CommonMark 不识别为标题。
 NO_SPACE_PROGRESS_HEAD_RE = re.compile(r"^ {0,3}(#{2,3})(进度回写.*)$")
 LIST_ITEM_RE = re.compile(r"^([ \t]*)([-*+]|\d+[.)])(?:[ \t]+(.*)|[ \t]*)$")
 CHECKBOX_PREFIX_RE = re.compile(r"^\[([ xX]?)\](.*)$")
@@ -143,10 +154,434 @@ def read_utf8(path: Path) -> str:
         return ""
 
 
+def atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    pre_replace_check: Optional[Callable[[], None]] = None,
+) -> None:
+    """Atomically write bytes via a same-directory temp file + flush/fsync + close + optional pre_replace_check
+    + os.replace; closes fd and unlinks temp file on any failure."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    fd_owned = True
+    try:
+        try:
+            fh = os.fdopen(fd, "wb")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd_owned = False
+            raise
+        fd_owned = False
+        with fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        if pre_replace_check is not None:
+            pre_replace_check()
+        os.replace(tmp_name, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def write_with_eol(path: Path, text: str, eol: str) -> None:
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     out = norm.replace("\n", "\r\n") if eol == "\r\n" else norm
-    path.write_bytes(out.encode("utf-8"))
+    atomic_write_bytes(path, out.encode("utf-8"))
+
+
+def is_symlink_or_junction(p: Path) -> bool:
+    """Detect POSIX/Windows symlinks AND Windows NTFS directory junctions (IO_REPARSE_TAG_MOUNT_POINT)."""
+    if p.is_symlink():
+        return True
+    try:
+        st = os.lstat(p)
+        tag = getattr(st, "st_reparse_tag", 0)
+        if tag in (0xA0000003, 0xA000000C):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def assert_no_symlink_under_root(root: Path, rel_path: str) -> tuple[Optional[Path], str]:
+    """Check every path component from `root` along `rel_path` BEFORE `.resolve()` to block symlinks/junctions."""
+    root_res = root.resolve()
+    cur = root
+    for part in rel_path.split("/"):
+        if not part:
+            continue
+        cur = cur / part
+        if is_symlink_or_junction(cur):
+            return None, f"安全拦截：路径含符号链接或目录联接 {cur.relative_to(root).as_posix()!r}"
+    try:
+        res = cur.resolve()
+        res.relative_to(root_res)
+    except ValueError:
+        return None, f"安全拦截：路径解析后越出项目根 {rel_path!r}"
+    return res, ""
+
+
+STATUS_LOCK_FILENAME = ".status_append.lock"
+STATUS_TXN_FILENAME = ".archive_status.txn.json"
+STATUS_BAK_FILENAME = ".archive_status.arch.bak"
+
+
+@dataclass
+class StatusLockHandle:
+    """Kernel-backed cooperative file lock handle; OS auto-releases lock immediately on hard process exit (os._exit / SIGKILL)."""
+    path: Path
+    fd: Optional[int]
+    backend: str
+
+    def __fspath__(self) -> str:
+        return str(self.path)
+
+
+def _try_acquire_os_lock(lock_fp: Path) -> Optional[StatusLockHandle]:
+    """Non-blocking kernel-backed exclusive file lock attempt. Returns StatusLockHandle on success or None if contended."""
+    flags = os.O_CREAT | os.O_RDWR
+    try:
+        fd = os.open(str(lock_fp), flags, 0o644)
+    except (FileNotFoundError, PermissionError, OSError):
+        return None
+    if os.name == "nt":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None
+        if is_symlink_or_junction(lock_fp):
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise RuntimeError(f"安全拦截：锁文件为符号链接或目录联接 {lock_fp}")
+        return StatusLockHandle(path=lock_fp, fd=fd, backend="msvcrt")
+    else:
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None
+        # Verify locked fd still refers to the live directory entry (prevents POSIX unlink-lock race)
+        try:
+            st_fd = os.fstat(fd)
+            st_path = os.lstat(lock_fp)
+            if is_symlink_or_junction(lock_fp):
+                raise RuntimeError(f"安全拦截：锁文件为符号链接 {lock_fp}")
+            if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return None
+        except FileNotFoundError:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None
+        except BaseException:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        return StatusLockHandle(path=lock_fp, fd=fd, backend="flock")
+
+
+def acquire_status_lock(
+    root: Path,
+    cfg: "HandoffConfig",
+    *,
+    timeout: float = 5.0,
+    poll_interval: float = 0.05,
+) -> tuple[StatusLockHandle, bool]:
+    """Acquire workspace-scoped kernel-backed cooperative lock shared by STATUS.md controlled append and archiving.
+    Held open for the full critical section; OS automatically releases on crash / os._exit without stale lock deadlocks.
+    Returns (lock_handle, parent_existed_before)."""
+    _, drop_sym_err = assert_no_symlink_under_root(root, cfg.cloud_drop_dir)
+    if drop_sym_err:
+        raise RuntimeError(drop_sym_err)
+    lock_dir = root / cfg.cloud_drop_dir
+    existed_before = lock_dir.exists()
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_fp = lock_dir / STATUS_LOCK_FILENAME
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        _, drop_sym_err = assert_no_symlink_under_root(root, cfg.cloud_drop_dir)
+        if drop_sym_err:
+            raise RuntimeError(drop_sym_err)
+        if is_symlink_or_junction(lock_fp):
+            raise RuntimeError(f"安全拦截：锁文件为符号链接或目录联接 {lock_fp}")
+        try:
+            lock_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        handle = _try_acquire_os_lock(lock_fp)
+        if handle is not None:
+            return handle, existed_before
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(poll_interval)
+    raise RuntimeError(f"无法获取 STATUS.md 协同锁（{lock_fp}），请稍后重试")
+
+
+def release_status_lock(
+    lock_handle: Optional[StatusLockHandle | Path],
+    *,
+    remove_empty_parent: bool = False,
+) -> None:
+    if lock_handle is None:
+        return
+    if isinstance(lock_handle, Path):
+        lock_fp = lock_handle
+        try:
+            if lock_fp.exists():
+                lock_fp.unlink()
+        except OSError:
+            pass
+    else:
+        lock_fp = lock_handle.path
+        fd = lock_handle.fd
+        lock_handle.fd = None
+        if fd is not None:
+            if lock_handle.backend == "msvcrt":
+                import msvcrt
+
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                # Best-effort cleanup of idle lock file: on Windows, DeleteFileW is atomically rejected
+                # with ERROR_SHARING_VIOLATION if any concurrent waiter holds an open handle (never deletes a live lock).
+                try:
+                    if lock_fp.exists():
+                        lock_fp.unlink()
+                except OSError:
+                    pass
+            else:
+                import fcntl
+
+                # On POSIX, unlink only the exact locked inode while still holding flock (waiters re-verify fstat==lstat).
+                try:
+                    st_fd = os.fstat(fd)
+                    st_path = os.lstat(lock_fp)
+                    if (st_fd.st_dev, st_fd.st_ino) == (st_path.st_dev, st_path.st_ino):
+                        lock_fp.unlink()
+                except OSError:
+                    pass
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    if remove_empty_parent:
+        try:
+            parent = lock_fp.parent
+            if parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+        except OSError:
+            pass
+
+
+@contextmanager
+def status_lock(
+    root: Path,
+    cfg: "HandoffConfig",
+    *,
+    timeout: float = 5.0,
+    poll_interval: float = 0.05,
+) -> Iterator[StatusLockHandle]:
+    """Context manager acquiring the shared kernel-backed STATUS.md cooperative lock."""
+    lock_handle, existed_before = acquire_status_lock(root, cfg, timeout=timeout, poll_interval=poll_interval)
+    try:
+        yield lock_handle
+    finally:
+        release_status_lock(lock_handle, remove_empty_parent=not existed_before)
+
+
+def _safe_unlink_file(fp: Path) -> None:
+    try:
+        if fp.exists():
+            fp.unlink()
+    except OSError:
+        pass
+
+
+def reconcile_status_archive_txn(
+    root: Path,
+    cfg: "HandoffConfig",
+    status_path: Path,
+    *,
+    dry_run: bool = False,
+    allow_forward_incomplete: bool = True,
+) -> Optional[dict[str, Any]]:
+    """Detect and safely recover an interrupted two-file STATUS archive transaction (crash / rollback failure).
+    Caller must hold `status_lock` when `dry_run=False`.
+    Returns a forward-commit txn dict ONLY when `allow_forward_incomplete=True`, arch_path cannot be reverted
+    (backup missing), and forward completion is safe; otherwise cleans up or raises RuntimeError fail-closed."""
+    docs_root = root / cfg.docs_dir
+    txn_path = docs_root / STATUS_TXN_FILENAME
+    bak_path = docs_root / STATUS_BAK_FILENAME
+    if not txn_path.is_file():
+        return None
+    try:
+        txn = json.loads(txn_path.read_bytes().decode("utf-8"))
+        if not isinstance(txn, dict):
+            raise ValueError("事务日志顶层不是对象")
+        arch_rel = str(txn["arch_rel"])
+        orig_st_sha = str(txn["orig_status_sha256"])
+        exp_st_sha = str(txn["expected_status_sha256"])
+        orig_ar_existed = bool(txn["orig_arch_existed"])
+        orig_ar_sha = txn.get("orig_arch_sha256")
+        exp_ar_sha = str(txn["expected_arch_sha256"])
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(
+            f"检测到损坏的未完成归档事务日志（{txn_path}：{exc}），为防重复归档已中止，请人工核对后清理"
+        ) from exc
+
+    arch_path = root / arch_rel
+    try:
+        cur_st_bytes: Optional[bytes] = status_path.read_bytes()
+        cur_st_sha: Optional[str] = hashlib.sha256(cur_st_bytes).hexdigest()
+    except FileNotFoundError:
+        cur_st_bytes = None
+        cur_st_sha = None
+    except OSError as exc:
+        raise RuntimeError(
+            f"恢复未完成 STATUS 归档事务失败：无法读取 {status_path}（{exc}），已保留事务日志 {txn_path}"
+        ) from exc
+
+    try:
+        cur_ar_bytes: Optional[bytes] = arch_path.read_bytes()
+        cur_ar_sha: Optional[str] = hashlib.sha256(cur_ar_bytes).hexdigest()
+    except FileNotFoundError:
+        cur_ar_bytes = None
+        cur_ar_sha = None
+    except OSError as exc:
+        raise RuntimeError(
+            f"恢复未完成 STATUS 归档事务失败：无法读取 {arch_path}（{exc}），已保留事务日志 {txn_path}"
+        ) from exc
+
+    # Case 1: Both files already reached expected post-commit state -> cleanup journal and continue
+    if cur_st_sha == exp_st_sha and cur_ar_sha == exp_ar_sha:
+        if not dry_run:
+            _safe_unlink_file(txn_path)
+            _safe_unlink_file(bak_path)
+        return None
+
+    # Case 1b: Both files committed AND another process cleanly appended to STATUS.md afterwards -> preserve both & cleanup journal
+    exp_st_stripped_len = txn.get("expected_status_stripped_len")
+    exp_st_stripped_sha = txn.get("expected_status_stripped_sha256")
+    if (
+        cur_ar_sha == exp_ar_sha
+        and cur_st_bytes is not None
+        and isinstance(exp_st_stripped_len, int)
+        and exp_st_stripped_len > 0
+        and isinstance(exp_st_stripped_sha, str)
+        and len(cur_st_bytes) > exp_st_stripped_len
+        and cur_st_bytes[exp_st_stripped_len : exp_st_stripped_len + 1] in (b"\n", b"\r")
+        and hashlib.sha256(cur_st_bytes[:exp_st_stripped_len]).hexdigest() == exp_st_stripped_sha
+    ):
+        if not dry_run:
+            _safe_unlink_file(txn_path)
+            _safe_unlink_file(bak_path)
+        return None
+
+    # Case 2: Neither file changed from pre-commit state -> cleanup journal and continue
+    if cur_st_sha == orig_st_sha and (
+        (not orig_ar_existed and cur_ar_sha is None) or (orig_ar_existed and cur_ar_sha == orig_ar_sha)
+    ):
+        if not dry_run:
+            _safe_unlink_file(txn_path)
+            _safe_unlink_file(bak_path)
+        return None
+
+    # Case 3: Interrupted half-write (archive committed, STATUS.md still original)
+    if cur_st_sha == orig_st_sha and cur_ar_sha == exp_ar_sha:
+        if dry_run:
+            print(
+                f"[DRY-RUN] 检测到上次中断的 STATUS 归档事务（{arch_rel} 已写入而 STATUS.md 仍为原值），正式运行将自动安全恢复且不重复追加。"
+            )
+            return None
+        if not orig_ar_existed:
+            arch_path.unlink()
+            if arch_path.exists():
+                raise RuntimeError(f"恢复上次中断归档失败：无法删除半写归档文件 {arch_path}")
+            _safe_unlink_file(txn_path)
+            _safe_unlink_file(bak_path)
+            return None
+        if bak_path.is_file():
+            bak_bytes = bak_path.read_bytes()
+            if orig_ar_sha is not None and hashlib.sha256(bak_bytes).hexdigest() == orig_ar_sha:
+                atomic_write_bytes(arch_path, bak_bytes)
+                if not arch_path.is_file() or hashlib.sha256(arch_path.read_bytes()).hexdigest() != orig_ar_sha:
+                    raise RuntimeError(f"恢复上次中断归档失败：回读验真未通过 {arch_path}")
+                _safe_unlink_file(txn_path)
+                _safe_unlink_file(bak_path)
+                return None
+        if allow_forward_incomplete:
+            return txn
+        raise RuntimeError(
+            f"检测到上次中断的 STATUS 归档事务（{txn_path}）且缺少原归档备份，请先运行 archive_status.py 完成恢复后再合入"
+        )
+
+    raise RuntimeError(
+        f"检测到未完成的 STATUS 归档事务（{txn_path}），且 STATUS.md 或 {arch_rel} 已被修改至未知状态，为防重复归档或丢失数据已中止"
+    )
 
 
 # =====================================================================
@@ -155,6 +590,8 @@ def write_with_eol(path: Path, text: str, eol: str) -> None:
 
 CONFIG_FILENAME = "handoff_config.json"
 ARCHIVED_INDEX_FILENAME = "归档索引.md"
+CLOUD_DROP_APPLIED_SUBDIR = "_已合入"
+CLOUD_DROP_LEDGER_FILENAME = "applied_ledger.jsonl"
 DEFAULT_DOCS_DIR = "文档"
 DEFAULT_CARDS_DIR = "文档/任务卡"
 DEFAULT_INDEX_FILE = "文档/任务卡_README.md"
@@ -162,6 +599,17 @@ DEFAULT_REVIEW_DIRS: tuple[str, ...] = ("文档", "reports")
 DEFAULT_HANDOFF_MAX_CHARS = 800
 HANDOFF_MAX_CHARS_MIN = 200
 HANDOFF_MAX_CHARS_MAX = 5000
+DEFAULT_STATUS_KEEP_BLOCKS = 5
+STATUS_KEEP_BLOCKS_MIN = 1
+STATUS_KEEP_BLOCKS_MAX = 500
+DEFAULT_STATUS_MAX_BYTES = 15000
+STATUS_MAX_BYTES_MIN = 2000
+STATUS_MAX_BYTES_MAX = 500000
+DEFAULT_STATUS_MIN_KEEP_BLOCKS = 2
+STATUS_MIN_KEEP_BLOCKS_MIN = 1
+STATUS_MIN_KEEP_BLOCKS_MAX = 50
+DEFAULT_AUTO_ARCHIVE_ON_SYNC = False
+DEFAULT_A003_STRICT = True
 ALLOWED_CONFIG_KEYS = frozenset(
     {
         "docs_dir",
@@ -173,6 +621,13 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "archived_cards_dir",
         "board_recent_closed",
         "a002_ignore_globs",
+        "cloud_drop_dir",
+        "cloud_inbox_dir",
+        "status_keep_blocks",
+        "status_max_bytes",
+        "status_min_keep_blocks",
+        "auto_archive_on_sync",
+        "a003_strict",
     }
 )
 
@@ -189,10 +644,19 @@ class HandoffConfig:
     board_recent_closed: int = 0
     a002_ignore_globs: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    cloud_drop_dir: str = ""
+    cloud_inbox_dir: str = ""
+    status_keep_blocks: int = DEFAULT_STATUS_KEEP_BLOCKS
+    status_max_bytes: int = DEFAULT_STATUS_MAX_BYTES
+    status_min_keep_blocks: int = DEFAULT_STATUS_MIN_KEEP_BLOCKS
+    auto_archive_on_sync: bool = DEFAULT_AUTO_ARCHIVE_ON_SYNC
+    a003_strict: bool = DEFAULT_A003_STRICT
 
     def __post_init__(self) -> None:
         if not self.archived_cards_dir:
             object.__setattr__(self, "archived_cards_dir", f"{self.cards_dir}/_归档")
+        if not self.cloud_drop_dir:
+            object.__setattr__(self, "cloud_drop_dir", f"{self.docs_dir}/_云端投递")
 
 
 def _validate_rel_config_path(val: object) -> tuple[Optional[str], str]:
@@ -227,6 +691,25 @@ def _validate_rel_glob(val: object) -> tuple[Optional[str], str]:
     if not parts or ".." in parts:
         return None, f"禁止使用含 '..' 或无效的 glob {raw!r}"
     return "/".join(parts), ""
+
+
+def _validate_cloud_inbox_path(val: object) -> tuple[Optional[str], str]:
+    """Validate optional cloud_inbox_dir (allows absolute paths, '~', and relative paths; rejects non-str, NUL/control chars, and '..' segments)."""
+    if not isinstance(val, str):
+        return None, "值须为路径字符串"
+    if "\x00" in val:
+        return None, "禁止路径包含 NUL 字符"
+    if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cc" for ch in val):
+        return None, "禁止路径包含控制字符"
+    if val == "":
+        return "", ""
+    raw = val.strip()
+    if not raw:
+        return None, "值不能为空白字符串"
+    segs = [p for p in re.split(r"[/\\]+", raw) if p]
+    if ".." in segs or ".." in Path(raw).parts:
+        return None, f"禁止使用含 '..' 段的越界路径 {raw!r}"
+    return raw, ""
 
 
 def _clean_rel_path(val: object) -> Optional[str]:
@@ -279,6 +762,34 @@ def glob_match_relpath(rel_posix: str, pattern: str) -> bool:
     return _dp(0, 0)
 
 
+def list_pending_cloud_drops(root: Path, cfg: HandoffConfig) -> list[Path]:
+    """Return sorted pending *.zip drop packages directly under root / cfg.cloud_drop_dir."""
+    drop_dir = root / cfg.cloud_drop_dir
+    if not drop_dir.is_dir():
+        return []
+    found = [
+        fp
+        for fp in drop_dir.glob("*.zip")
+        if fp.is_file() and not fp.name.startswith(".")
+    ]
+    found.sort(key=lambda fp: fp.name.casefold())
+    return found
+
+
+def list_applied_cloud_drops(root: Path, cfg: HandoffConfig) -> list[Path]:
+    """Return sorted applied *.zip drop packages under root / cfg.cloud_drop_dir / _已合入."""
+    applied_dir = root / cfg.cloud_drop_dir / CLOUD_DROP_APPLIED_SUBDIR
+    if not applied_dir.is_dir():
+        return []
+    found = [
+        fp
+        for fp in applied_dir.glob("*.zip")
+        if fp.is_file() and not fp.name.startswith(".")
+    ]
+    found.sort(key=lambda fp: fp.name.casefold())
+    return found
+
+
 def list_archived_cards(root: Path, cfg: HandoffConfig) -> list[Path]:
     """Return sorted *.md paths under root / cfg.archived_cards_dir, excluding ARCHIVED_INDEX_FILENAME and '*复核*'."""
     arch_dir = root / cfg.archived_cards_dir
@@ -302,7 +813,7 @@ def load_handoff_config(root: Path) -> HandoffConfig:
     try:
         raw = cfg_path.read_bytes().decode("utf-8-sig")
         data = json.loads(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         return HandoffConfig(warnings=(f"{CONFIG_FILENAME} 解析失败（{exc}），已使用默认目录配置。",))
 
     if not isinstance(data, dict):
@@ -314,7 +825,8 @@ def load_handoff_config(root: Path) -> HandoffConfig:
         warns.append(
             f"{CONFIG_FILENAME} 含未识别的键 {', '.join(unknown)}"
             "（仅支持 docs_dir、cards_dir、index_file、review_dirs、handoff_max_chars、"
-            "custom_families、archived_cards_dir、board_recent_closed、a002_ignore_globs），已忽略并用默认值。"
+            "custom_families、archived_cards_dir、board_recent_closed、a002_ignore_globs、cloud_drop_dir、cloud_inbox_dir、"
+            "status_keep_blocks、status_max_bytes、status_min_keep_blocks、auto_archive_on_sync、a003_strict），已忽略并用默认值。"
         )
 
     docs_dir = DEFAULT_DOCS_DIR
@@ -457,6 +969,129 @@ def load_handoff_config(root: Path) -> HandoffConfig:
                     cleaned_globs.append(c_g)
             a002_ignore_globs = tuple(cleaned_globs)
 
+    def _ci_eq_or_ancestor(cand: str, target: str) -> bool:
+        c = cand.casefold().rstrip("/")
+        t = target.casefold().rstrip("/")
+        return c == t or t.startswith(c + "/")
+
+    def _ci_overlaps(cand: str, target: str) -> bool:
+        c = cand.casefold().rstrip("/")
+        t = target.casefold().rstrip("/")
+        return c == t or t.startswith(c + "/") or c.startswith(t + "/")
+
+    def _cloud_drop_conflict_reason(cand: str) -> str:
+        if _ci_eq_or_ancestor(cand, docs_dir):
+            return "不能与 docs_dir 相同（含大小写忽略）或为其上级目录"
+        if _ci_overlaps(cand, cards_dir):
+            return "不能与 cards_dir 重叠（相同、上级或下级目录）"
+        if _ci_overlaps(cand, archived_cards_dir):
+            return "不能与 archived_cards_dir 重叠（相同、上级或下级目录）"
+        return ""
+
+    default_cloud_drop = f"{docs_dir}/_云端投递"
+    safe_fallback_cloud_drop = default_cloud_drop
+    if _cloud_drop_conflict_reason(safe_fallback_cloud_drop):
+        for fb in (f"{docs_dir}/_云端投递箱", "_云端投递", "_云端投递箱"):
+            if not _cloud_drop_conflict_reason(fb):
+                safe_fallback_cloud_drop = fb
+                break
+
+    cloud_drop_dir = safe_fallback_cloud_drop
+    if "cloud_drop_dir" in data:
+        cleaned, reason = _validate_rel_config_path(data["cloud_drop_dir"])
+        if cleaned is None:
+            warns.append(
+                f"{CONFIG_FILENAME} 键 cloud_drop_dir 无效（{reason}），已使用默认值 {safe_fallback_cloud_drop!r}。"
+            )
+        else:
+            c_reason = _cloud_drop_conflict_reason(cleaned)
+            if c_reason:
+                warns.append(
+                    f"{CONFIG_FILENAME} 键 cloud_drop_dir（{cleaned!r}）{c_reason}，已使用默认值 {safe_fallback_cloud_drop!r}。"
+                )
+            else:
+                cloud_drop_dir = cleaned
+    elif safe_fallback_cloud_drop != default_cloud_drop:
+        warns.append(
+            f"{CONFIG_FILENAME} 默认 cloud_drop_dir（{default_cloud_drop!r}）与 cards_dir/archived_cards_dir 重叠，"
+            f"已自动回退为 {safe_fallback_cloud_drop!r}。"
+        )
+
+    cloud_inbox_dir = ""
+    if "cloud_inbox_dir" in data:
+        cleaned_inbox, inbox_reason = _validate_cloud_inbox_path(data["cloud_inbox_dir"])
+        if cleaned_inbox is None:
+            warns.append(
+                f"{CONFIG_FILENAME} 键 cloud_inbox_dir 无效（{inbox_reason}），已使用默认值 ''。"
+            )
+        else:
+            cloud_inbox_dir = cleaned_inbox
+
+    status_keep_blocks = DEFAULT_STATUS_KEEP_BLOCKS
+    if "status_keep_blocks" in data:
+        skb = data["status_keep_blocks"]
+        if (
+            isinstance(skb, bool)
+            or not isinstance(skb, int)
+            or not (STATUS_KEEP_BLOCKS_MIN <= skb <= STATUS_KEEP_BLOCKS_MAX)
+        ):
+            warns.append(
+                f"{CONFIG_FILENAME} 键 status_keep_blocks 须为 {STATUS_KEEP_BLOCKS_MIN}–{STATUS_KEEP_BLOCKS_MAX} 之间的整数，"
+                f"已使用默认值 {DEFAULT_STATUS_KEEP_BLOCKS}。"
+            )
+        else:
+            status_keep_blocks = skb
+
+    status_max_bytes = DEFAULT_STATUS_MAX_BYTES
+    if "status_max_bytes" in data:
+        smb = data["status_max_bytes"]
+        if (
+            isinstance(smb, bool)
+            or not isinstance(smb, int)
+            or not (smb == 0 or (STATUS_MAX_BYTES_MIN <= smb <= STATUS_MAX_BYTES_MAX))
+        ):
+            warns.append(
+                f"{CONFIG_FILENAME} 键 status_max_bytes 须为 0（关闭字节阈值）或 {STATUS_MAX_BYTES_MIN}–{STATUS_MAX_BYTES_MAX} 之间的整数，"
+                f"已使用默认值 {DEFAULT_STATUS_MAX_BYTES}。"
+            )
+        else:
+            status_max_bytes = smb
+
+    status_min_keep_blocks = DEFAULT_STATUS_MIN_KEEP_BLOCKS
+    if "status_min_keep_blocks" in data:
+        smk = data["status_min_keep_blocks"]
+        if (
+            isinstance(smk, bool)
+            or not isinstance(smk, int)
+            or not (STATUS_MIN_KEEP_BLOCKS_MIN <= smk <= STATUS_MIN_KEEP_BLOCKS_MAX)
+        ):
+            warns.append(
+                f"{CONFIG_FILENAME} 键 status_min_keep_blocks 须为 {STATUS_MIN_KEEP_BLOCKS_MIN}–{STATUS_MIN_KEEP_BLOCKS_MAX} 之间的整数，"
+                f"已使用默认值 {DEFAULT_STATUS_MIN_KEEP_BLOCKS}。"
+            )
+        else:
+            status_min_keep_blocks = smk
+
+    auto_archive_on_sync = DEFAULT_AUTO_ARCHIVE_ON_SYNC
+    if "auto_archive_on_sync" in data:
+        aas = data["auto_archive_on_sync"]
+        if not isinstance(aas, bool):
+            warns.append(
+                f"{CONFIG_FILENAME} 键 auto_archive_on_sync 须为布尔值（true/false），已使用默认值 false。"
+            )
+        else:
+            auto_archive_on_sync = aas
+
+    a003_strict = DEFAULT_A003_STRICT
+    if "a003_strict" in data:
+        a3s = data["a003_strict"]
+        if not isinstance(a3s, bool):
+            warns.append(
+                f"{CONFIG_FILENAME} 键 a003_strict 须为布尔值（true/false），已使用默认值 true。"
+            )
+        else:
+            a003_strict = a3s
+
     return HandoffConfig(
         docs_dir=docs_dir,
         cards_dir=cards_dir,
@@ -468,6 +1103,13 @@ def load_handoff_config(root: Path) -> HandoffConfig:
         board_recent_closed=board_recent_closed,
         a002_ignore_globs=a002_ignore_globs,
         warnings=tuple(warns),
+        cloud_drop_dir=cloud_drop_dir,
+        cloud_inbox_dir=cloud_inbox_dir,
+        status_keep_blocks=status_keep_blocks,
+        status_max_bytes=status_max_bytes,
+        status_min_keep_blocks=status_min_keep_blocks,
+        auto_archive_on_sync=auto_archive_on_sync,
+        a003_strict=a003_strict,
     )
 
 
@@ -485,7 +1127,7 @@ class InlineSpan:
 
 @dataclass(frozen=True)
 class Block:
-    kind: str  # "heading" | "list_item" | "table_row" | "fenced_code" | "indented_code" | "html_comment" | "paragraph"
+    kind: str  # "heading" | "list_item" | "table_row" | "fenced_code" | "indented_code" | "html_comment" | "html_raw" | "paragraph"
     start_line: int
     end_line: int
     lines: tuple[str, ...]
@@ -497,6 +1139,7 @@ class Block:
     checkbox: Optional[str] = None
     cells: tuple[str, ...] = ()
     is_separator: bool = False
+    is_closed: bool = True
 
     @property
     def raw_text(self) -> str:
@@ -528,6 +1171,7 @@ class Block:
 class ParsedDoc:
     lines: tuple[str, ...]
     blocks: tuple[Block, ...]
+    unclosed_comment_zones: tuple[tuple[int, int, int, bool], ...] = ()
 
 
 def parse_inlines(text: str) -> tuple[InlineSpan, ...]:
@@ -589,10 +1233,18 @@ def _col_indent(line: str) -> int:
     return col
 
 
+def _is_closing_fence_line(line: str, fence_char: str, fence_len: int) -> bool:
+    """CommonMark §4.5 closing code fence: 0-3 leading spaces, >=fence_len chars, only ASCII spaces/tabs trailing."""
+    m = FENCE_RE.match(line)
+    if not m:
+        return False
+    tok, tail = m.group(1), m.group(2)
+    return tok[0] == fence_char and len(tok) >= fence_len and (not tail or all(ch in (" ", "\t") for ch in tail))
+
+
 def _find_closing_fence(lines: list[str], open_idx: int, fence_char: str, fence_len: int) -> Optional[int]:
     for j in range(open_idx + 1, len(lines)):
-        m = FENCE_RE.match(lines[j])
-        if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len and not m.group(2).strip():
+        if _is_closing_fence_line(lines[j], fence_char, fence_len):
             return j
     return None
 
@@ -633,18 +1285,22 @@ def _has_closing_comment_ahead(lines: list[str], after_line: int) -> bool:
 
 
 def _tokenize_line_with_comments(
-    lines: list[str], line_idx: int, in_comment: bool
-) -> tuple[tuple[InlineSpan, ...], bool]:
-    """Tokenize a non-fenced line with inline-code precedence, <!--> empty comments, and unclosed <!-- safety."""
+    lines: list[str],
+    line_idx: int,
+    in_comment: bool,
+    last_comment_close: Optional[int] = None,
+) -> tuple[tuple[InlineSpan, ...], bool, Optional[int]]:
+    """Tokenize a non-fenced line with inline-code precedence, <!--> empty comments, and unclosed <!-- tracking."""
     line = lines[line_idx]
     spans: list[InlineSpan] = []
     pos = 0
     n_ln = len(line)
+    unclosed_col: Optional[int] = None
 
     if in_comment:
         end_idx = line.find("-->")
         if end_idx == -1:
-            return (InlineSpan("comment", line, line),), True
+            return (InlineSpan("comment", line, line),), True, None
         spans.append(InlineSpan("comment", line[: end_idx + 3], line[:end_idx]))
         pos = end_idx + 3
         in_comment = False
@@ -695,6 +1351,16 @@ def _tokenize_line_with_comments(
             raw_txt = line[pos:cm_idx]
             spans.append(InlineSpan("text", raw_txt, raw_txt))
 
+        bs_cnt = 0
+        bs_k = cm_idx - 1
+        while bs_k >= 0 and line[bs_k] == "\\":
+            bs_cnt += 1
+            bs_k -= 1
+        if bs_cnt % 2 == 1:
+            spans.append(InlineSpan("text", "<!--", "<!--"))
+            pos = cm_idx + 4
+            continue
+
         if line.startswith("<!-->", cm_idx):
             spans.append(InlineSpan("comment", "<!-->", ""))
             pos = cm_idx + 5
@@ -710,16 +1376,94 @@ def _tokenize_line_with_comments(
             pos = end_idx + 3
             continue
 
-        if _has_closing_comment_ahead(lines, line_idx):
+        has_close_ahead = (
+            (last_comment_close > line_idx)
+            if last_comment_close is not None
+            else _has_closing_comment_ahead(lines, line_idx)
+        )
+        if has_close_ahead:
             spans.append(InlineSpan("comment", line[cm_idx:], line[cm_idx + 4 :]))
             in_comment = True
             break
 
-        # Unclosed '<!--' with no closing '-->' anywhere ahead -> treat as literal text, never swallow subsequent lines
+        # Unclosed '<!--' with no closing '-->' anywhere ahead -> treat as literal text so legacy body stays readable,
+        # while recording the offset so reviewer identity and prompt fences reject content inside the ambiguity zone.
+        if unclosed_col is None:
+            unclosed_col = cm_idx
         spans.append(InlineSpan("text", "<!--", "<!--"))
         pos = cm_idx + 4
 
-    return tuple(spans), in_comment
+    return tuple(spans), in_comment, unclosed_col
+
+
+_BQ_STEP_RE = re.compile(r"^ {0,3}>[ \t]?")
+
+
+def _parse_bq_depth_hl(line: str) -> tuple[int, str]:
+    """Strip CommonMark blockquote prefixes (`^ {0,3}>[ \\t]?`) and return `(depth, remaining_inner)`."""
+    depth = 0
+    rest = line
+    while True:
+        m = _BQ_STEP_RE.match(rest)
+        if not m:
+            break
+        depth += 1
+        rest = rest[m.end() :]
+    return depth, rest
+
+
+def _line_unclosed_comment_cutoff(
+    doc: ParsedDoc,
+    line_idx: int,
+    *,
+    min_inline_line: Optional[int] = None,
+) -> Optional[int]:
+    """Return char offset where an unclosed `<!--` ambiguity zone begins on `line_idx` (0 if shadowed from an earlier line), or None.
+
+    When ``min_inline_line`` is given, inline mid-line unclosed ``<!--`` occurrences from earlier sections
+    (``s_ln < min_inline_line`` with ``not is_block_start``) are ignored so legacy prose typos in earlier
+    sections do not invalidate later prompt sections, while standalone block-start ``<!--`` openers and any
+    unclosed ``<!--`` inside the section still apply strictly.
+    """
+    cutoff: Optional[int] = None
+    for s_ln, s_col, e_ln, is_block_start in doc.unclosed_comment_zones:
+        if min_inline_line is not None and not is_block_start and s_ln < min_inline_line:
+            continue
+        if s_ln < line_idx < e_ln:
+            return 0
+        if line_idx == s_ln:
+            if cutoff is None or s_col < cutoff:
+                cutoff = s_col
+    return cutoff
+
+
+def _line_visible_excluding_unclosed_comment(
+    doc: ParsedDoc,
+    line_idx: int,
+    spans: tuple[InlineSpan, ...],
+) -> str:
+    """Return visible text on `line_idx` excluding closed comments and any text inside an unclosed `<!--` ambiguity zone."""
+    cutoff = _line_unclosed_comment_cutoff(doc, line_idx)
+    if cutoff is None:
+        return "".join(sp.raw for sp in spans if sp.kind != "comment")
+    if cutoff == 0:
+        return ""
+    parts: list[str] = []
+    raw_pos = 0
+    for sp in spans:
+        sp_start = raw_pos
+        sp_end = raw_pos + len(sp.raw)
+        raw_pos = sp_end
+        if sp_start >= cutoff:
+            break
+        if sp.kind == "comment":
+            continue
+        if sp_end <= cutoff:
+            parts.append(sp.raw)
+        else:
+            parts.append(sp.raw[: cutoff - sp_start])
+            break
+    return "".join(parts)
 
 
 def _spans_visible_str(spans: tuple[InlineSpan, ...]) -> str:
@@ -742,24 +1486,86 @@ def parse_markdown(text: str, *, strip_comments: Optional[bool] = None) -> Parse
     blocks: list[Block] = []
     do_comments = True if strip_comments is None else strip_comments
 
-    # Pass 1: identify closed fenced code blocks and tokenize comments/inlines on remaining lines
-    fenced_ranges: dict[int, int] = {}
+    # Pass 1: single-pass O(N) tracking of fenced code blocks (closed & unclosed), raw HTML blocks
+    # (CommonMark Type-1 pre/script/style/textarea and Type-3/4/5), and comment/inline tokenization.
+    special_ranges: dict[int, tuple[int, str, bool]] = {}
     idx = 0
     in_comment = False
     line_spans: list[Optional[tuple[InlineSpan, ...]]] = [None] * n
+    unclosed_candidates: list[tuple[int, int]] = []
+    last_comment_close = max((k for k, line_txt in enumerate(lines) if "-->" in line_txt), default=-1) if do_comments else -1
 
     while idx < n:
         ln = lines[idx]
         if not in_comment:
             fm = FENCE_RE.match(ln)
             if fm and (fm.group(1)[0] == "~" or "`" not in fm.group(2)):
-                close_idx = _find_closing_fence(lines, idx, fm.group(1)[0], len(fm.group(1)))
+                f_char = fm.group(1)[0]
+                f_len = len(fm.group(1))
+                close_idx = _find_closing_fence(lines, idx, f_char, f_len)
                 if close_idx is not None:
-                    fenced_ranges[idx] = close_idx + 1
+                    special_ranges[idx] = (close_idx + 1, "fenced_code", True)
                     idx = close_idx + 1
+                else:
+                    special_ranges[idx] = (n, "fenced_code", False)
+                    idx = n
+                continue
+
+            m_html1 = _HTML1_OPEN_RE.match(ln)
+            if m_html1:
+                tag = m_html1.group(1).lower()
+                close_re = re.compile(rf"</{tag}[ \t]*>", re.I)
+                if close_re.search(ln[m_html1.end() :]):
+                    special_ranges[idx] = (idx + 1, "html_raw", True)
+                    idx += 1
                     continue
+                close_idx = None
+                for j in range(idx + 1, n):
+                    if close_re.search(lines[j]):
+                        close_idx = j
+                        break
+                if close_idx is not None:
+                    special_ranges[idx] = (close_idx + 1, "html_raw", True)
+                    idx = close_idx + 1
+                else:
+                    special_ranges[idx] = (n, "html_raw", False)
+                    idx = n
+                continue
+
+            m_html_seq = None
+            close_seq = ""
+            for rx, cseq in (
+                (_HTML3_OPEN_RE, "?>"),
+                (_HTML4_OPEN_RE, ">"),
+                (_HTML5_OPEN_RE, "]]>"),
+            ):
+                m_try = rx.match(ln)
+                if m_try:
+                    m_html_seq = m_try
+                    close_seq = cseq
+                    break
+            if m_html_seq is not None:
+                if close_seq in ln[m_html_seq.end() :]:
+                    special_ranges[idx] = (idx + 1, "html_raw", True)
+                    idx += 1
+                    continue
+                close_idx = None
+                for j in range(idx + 1, n):
+                    if close_seq in lines[j]:
+                        close_idx = j
+                        break
+                if close_idx is not None:
+                    special_ranges[idx] = (close_idx + 1, "html_raw", True)
+                    idx = close_idx + 1
+                else:
+                    special_ranges[idx] = (n, "html_raw", False)
+                    idx = n
+                continue
+
         if do_comments:
-            spans, in_comment = _tokenize_line_with_comments(lines, idx, in_comment)
+            spans, in_comment, unclosed_col = _tokenize_line_with_comments(lines, idx, in_comment, last_comment_close)
+            if unclosed_col is not None:
+                unclosed_candidates.append((idx, unclosed_col))
         else:
             spans = parse_inlines(ln)
         line_spans[idx] = spans
@@ -768,14 +1574,15 @@ def parse_markdown(text: str, *, strip_comments: Optional[bool] = None) -> Parse
     # Pass 2: group lines into typed blocks
     i = 0
     while i < n:
-        if i in fenced_ranges:
-            end_i = fenced_ranges[i]
+        if i in special_ranges:
+            end_i, sp_kind, sp_closed = special_ranges[i]
             blocks.append(
                 Block(
-                    kind="fenced_code",
+                    kind=sp_kind,
                     start_line=i,
                     end_line=end_i,
                     lines=tuple(lines[i:end_i]),
+                    is_closed=sp_closed,
                 )
             )
             i = end_i
@@ -784,7 +1591,7 @@ def parse_markdown(text: str, *, strip_comments: Optional[bool] = None) -> Parse
         spans = line_spans[i] or ()
         if _is_pure_comment_spans(spans):
             j = i + 1
-            while j < n and j not in fenced_ranges and _is_pure_comment_spans(line_spans[j] or ()):
+            while j < n and j not in special_ranges and _is_pure_comment_spans(line_spans[j] or ()):
                 j += 1
             blocks.append(
                 Block(
@@ -826,7 +1633,7 @@ def parse_markdown(text: str, *, strip_comments: Optional[bool] = None) -> Parse
         # Indented code block (>= 4 columns at block start)
         if col >= 4:
             j = i + 1
-            while j < n and j not in fenced_ranges:
+            while j < n and j not in special_ranges:
                 sp_j = line_spans[j] or ()
                 if _is_pure_comment_spans(sp_j):
                     break
@@ -834,13 +1641,13 @@ def parse_markdown(text: str, *, strip_comments: Optional[bool] = None) -> Parse
                 if not vis_j.strip():
                     # Keep blank line inside indented_code only if followed by another >=4-indented line
                     k = j + 1
-                    while k < n and k not in fenced_ranges and not _spans_visible_str(line_spans[k] or ()).strip():
+                    while k < n and k not in special_ranges and not _spans_visible_str(line_spans[k] or ()).strip():
                         if _is_pure_comment_spans(line_spans[k] or ()):
                             break
                         k += 1
                     if (
                         k < n
-                        and k not in fenced_ranges
+                        and k not in special_ranges
                         and not _is_pure_comment_spans(line_spans[k] or ())
                         and _col_indent(_spans_visible_str(line_spans[k] or ())) >= 4
                         and not _spans_visible_str(line_spans[k] or ()).lstrip().startswith("|")
@@ -894,7 +1701,7 @@ def parse_markdown(text: str, *, strip_comments: Optional[bool] = None) -> Parse
             checkbox = cb_m.group(1) if cb_m else None
             j = i + 1
             if col == 0:
-                while j < n and j not in fenced_ranges:
+                while j < n and j not in special_ranges:
                     sp_j = line_spans[j] or ()
                     if _is_pure_comment_spans(sp_j):
                         break
@@ -902,12 +1709,12 @@ def parse_markdown(text: str, *, strip_comments: Optional[bool] = None) -> Parse
                     if not vis_j.strip():
                         # Look ahead past blank lines for indented continuation (<4 cols; >=4 after blank is indented_code)
                         k = j + 1
-                        while k < n and k not in fenced_ranges:
+                        while k < n and k not in special_ranges:
                             sp_k = line_spans[k] or ()
                             if _is_pure_comment_spans(sp_k) or _spans_visible_str(sp_k).strip():
                                 break
                             k += 1
-                        if k < n and k not in fenced_ranges and not _is_pure_comment_spans(line_spans[k] or ()):
+                        if k < n and k not in special_ranges and not _is_pure_comment_spans(line_spans[k] or ()):
                             vis_k = _spans_visible_str(line_spans[k] or ())
                             col_k = _col_indent(vis_k)
                             if 0 < col_k < 4 and not HEAD_RE.match(vis_k) and not vis_k.lstrip().startswith("|"):
@@ -936,7 +1743,7 @@ def parse_markdown(text: str, *, strip_comments: Optional[bool] = None) -> Parse
 
         # Ordinary paragraph (consecutive plain/blockquote lines)
         j = i + 1
-        while j < n and j not in fenced_ranges:
+        while j < n and j not in special_ranges:
             sp_j = line_spans[j] or ()
             if _is_pure_comment_spans(sp_j):
                 break
@@ -965,7 +1772,39 @@ def parse_markdown(text: str, *, strip_comments: Optional[bool] = None) -> Parse
         )
         i = j
 
-    return ParsedDoc(lines=tuple(lines), blocks=tuple(blocks))
+    unclosed_zones: list[tuple[int, int, int, bool]] = []
+    if unclosed_candidates:
+        code_or_raw_lines: set[int] = set()
+        for blk in blocks:
+            if blk.kind in ("fenced_code", "html_raw", "indented_code"):
+                code_or_raw_lines.update(range(blk.start_line, blk.end_line))
+        block_eof_covered_from: Optional[int] = None
+        for u_ln, u_col in unclosed_candidates:
+            if u_ln in code_or_raw_lines:
+                continue
+            if block_eof_covered_from is not None and u_ln > block_eof_covered_from:
+                break
+            bq_depth, bq_inner = _parse_bq_depth_hl(lines[u_ln])
+            prefix_len = len(lines[u_ln]) - len(bq_inner)
+            lead_sp = len(bq_inner) - len(bq_inner.lstrip(" "))
+            is_block_start = (
+                lead_sp <= 3
+                and bq_inner[lead_sp:].startswith("<!--")
+                and u_col == prefix_len + lead_sp
+            )
+            if bq_depth > 0 and is_block_start:
+                end_ln = n
+                for j in range(u_ln + 1, n):
+                    if _parse_bq_depth_hl(lines[j])[0] < bq_depth:
+                        end_ln = j
+                        break
+            else:
+                end_ln = n
+                if is_block_start and block_eof_covered_from is None:
+                    block_eof_covered_from = u_ln
+            unclosed_zones.append((u_ln, u_col, end_ln, is_block_start))
+
+    return ParsedDoc(lines=tuple(lines), blocks=tuple(blocks), unclosed_comment_zones=tuple(unclosed_zones))
 
 
 # =====================================================================
@@ -1050,7 +1889,7 @@ def non_code_blocks_text(blocks: list[Block], *, include_inline_code: bool = Tru
     return "\n".join(
         b.visible_text(include_code=include_inline_code)
         for b in blocks
-        if b.kind not in ("fenced_code", "indented_code", "html_comment")
+        if b.kind not in _NON_CONTENT_BLOCK_KINDS
     )
 
 
@@ -1061,10 +1900,10 @@ def pointer_ok(text: str) -> bool:
     positive_import = any(
         ln.strip() == "@AGENTS.md"
         for b in doc.blocks
-        if b.kind not in ("fenced_code", "indented_code", "html_comment")
+        if b.kind not in _NON_CONTENT_BLOCK_KINDS
         for ln in b.visible_lines(include_code=False)
     )
-    visible_all = "\n".join(b.raw_text for b in doc.blocks if b.kind != "html_comment") or text
+    visible_all = "\n".join(b.raw_text for b in doc.blocks if b.kind not in ("html_comment", "html_raw")) or text
     positive = positive_import or bool(
         re.search(
             r"(?is)(?:see|read|先读|以|权威入口|authoritative|scope\s+root|project\s+root|line\s+root)[^\n]{0,180}AGENTS\.md"
@@ -1169,7 +2008,7 @@ def extract_progress_blocks(doc: ParsedDoc) -> list[Block]:
 
 def parse_card_state(text: str) -> Optional[str]:
     """Extract card state emoji from top-level 状态 line inside 进度回写 section.
-    Note (T13d 建议 6): Only top-level unordered list items (-/*/+ 状态：...) or bare lines containing a valid
+    Note: Only top-level unordered list items (-/*/+ 状态：...) or bare lines containing a valid
     state emoji are recognized; ordered lists (1. 状态：), table cells, or emoji-less words return None."""
     doc = parse_markdown(text, strip_comments=True)
     for b in extract_progress_blocks(doc):
@@ -1202,9 +2041,13 @@ def parse_card_state(text: str) -> Optional[str]:
     return None
 
 
+_REVIEWER_PREFIX_RE_SRC = (
+    r"(?:(?:[一二三四五六七八九十\d]{1,2}审|初审|复审|终审|盲审|跨家族|[Rr]\d{1,2})"
+    r"(?:[ \t]*[-－][ \t]*|[ \t]+)?)"
+)
 _PROGRESS_BARE_ROW_RE = re.compile(
     r"^\*{0,2}(?:状态|执行方"
-    r"|复核方(?:\*{0,2}[ \t]*(?:（[^（）\n]{1,24}）|\([^()\n]{1,24}\)|【[^【】\n]{1,24}】|\[[^\[\]\n]{1,24}\]|[RrvV]?\d{1,2}))?"
+    rf"|{_REVIEWER_PREFIX_RE_SRC}?\*{{0,2}}复核方(?:\*{{0,2}}[ \t]*(?:（[^（）\n]{{1,24}}）|\([^()\n]{{1,24}}\)|【[^【】\n]{{1,24}}】|\[[^\[\]\n]{{1,24}}\]|[RrvV]?\d{{1,2}}))?"
     r"|主控收口)\*{0,2}[ \t]*[:：]"
 )
 
@@ -1215,19 +2058,29 @@ def extract_card_progress_rows(text: str) -> list[tuple[str, int, str]]:
     rows: list[tuple[str, int, str]] = []
     for b in extract_progress_blocks(doc):
         if b.kind == "list_item" and b.bullet in ("-", "*", "+"):
-            for ln in b.visible_lines(include_code=True):
+            for offset, (spans, ln) in enumerate(zip(b.line_inlines, b.visible_lines(include_code=True))):
                 if re.match(r"^\s*[-*+]\s", ln):
                     s = ln.strip()
+                    if _REVIEWER_LINE_RE.match(s):
+                        s = _line_visible_excluding_unclosed_comment(doc, b.start_line + offset, spans).strip()
+                        if not s or not _REVIEWER_LINE_RE.match(s):
+                            continue
                     label = re.split(r"[:：]", s.lstrip("-*+ "))[0].replace("*", "").strip()[:16]
                     rows.append((label, len(s), s))
         elif b.kind == "paragraph":
-            for raw_ln, vis_ln in zip(b.lines, b.visible_lines(include_code=True)):
+            for offset, (raw_ln, spans, vis_ln) in enumerate(
+                zip(b.lines, b.line_inlines, b.visible_lines(include_code=True))
+            ):
                 if not raw_ln or raw_ln[0] in (" ", "\t", ">"):
                     continue
                 s = vis_ln.strip()
                 if not s or s.startswith(">"):
                     continue
                 if _PROGRESS_BARE_ROW_RE.match(s):
+                    if _REVIEWER_LINE_RE.match(s):
+                        s = _line_visible_excluding_unclosed_comment(doc, b.start_line + offset, spans).strip()
+                        if not s or not _REVIEWER_LINE_RE.match(s):
+                            continue
                     label = re.split(r"[:：]", s)[0].replace("*", "").strip()[:16]
                     rows.append((label, len(s), s))
     return rows
@@ -1493,9 +2346,33 @@ class CardHeaderInfo:
     cid_mismatch: bool = False
     review_requirement: str = ""
     duplicate_fields: tuple[str, ...] = ()
+    execution_target: str = ""
 
 
 VALID_REVIEW_REQUIREMENTS: frozenset[str] = frozenset({"跨家族", "独立", "可选"})
+VALID_EXECUTION_TARGETS: frozenset[str] = frozenset({"本地", "云端沙箱", "双端"})
+
+_EXEC_TARGET_ALIASES: dict[str, str] = {
+    "本地": "本地",
+    "本机": "本地",
+    "仅本地": "本地",
+    "本地环境": "本地",
+    "local": "本地",
+    "云端沙箱": "云端沙箱",
+    "云端": "云端沙箱",
+    "网页版": "云端沙箱",
+    "网页任务模式": "云端沙箱",
+    "网页版任务模式": "云端沙箱",
+    "任务模式": "云端沙箱",
+    "cloud": "云端沙箱",
+    "双端": "双端",
+    "双端皆可": "双端",
+    "双端通用": "双端",
+    "本地或云端": "双端",
+    "不限": "双端",
+    "both": "双端",
+    "any": "双端",
+}
 
 
 _REVIEW_REQ_ALIASES: dict[str, str] = {
@@ -1687,6 +2564,14 @@ def _clean_review_requirement(raw: str) -> str:
     return _REVIEW_REQ_ALIASES.get(compact, s)
 
 
+def _clean_execution_target(raw: str) -> str:
+    s = _clean_header_choice(raw)
+    if not s:
+        return ""
+    compact = re.sub(r"[\s\u3000]+", "", s)
+    return _EXEC_TARGET_ALIASES.get(compact.casefold(), _EXEC_TARGET_ALIASES.get(compact, s))
+
+
 def _clean_header_choice(raw: str) -> str:
     s = strip_placeholder_spans(raw).strip()
     # Multi-option template placeholders like 【格式整理｜数据与出图｜分析建模｜头条数字】 are unselected
@@ -1752,11 +2637,13 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
     artifact_type = ""
     audience = ""
     review_requirement = ""
+    execution_target = ""
     has_dep_line = False
     has_type_line = False
     art_occurrences = 0
     rev_occurrences = 0
-    _HDR_NEXT_FIELD = r"(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?(?:任务名|依赖|产物类型|复核要求|成品给谁看)\s*[:：]"
+    exec_tgt_occurrences = 0
+    _HDR_NEXT_FIELD = r"(?:[\s\u3000；;，,]+|\s*[|｜]\s*)?(?:任务名|依赖|产物类型|复核要求|成品给谁看|运行载体)\s*[:：]"
 
     for b in header_blocks:
         if b.kind not in ("paragraph", "list_item"):
@@ -1771,7 +2658,7 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
             m_dep = re.search(r"(?:^|[\s\u3000；;|｜,，])依赖\s*[:：]\s*(.*)$", s)
             if m_dep and not has_dep_line:
                 dep_raw = re.split(
-                    r"(?:[\s\u3000；;]+|\s*[|｜]\s*)(?=(?:任务名|产物类型|复核要求|成品给谁看)\s*[:：])",
+                    r"(?:[\s\u3000；;]+|\s*[|｜]\s*)(?=(?:任务名|产物类型|复核要求|成品给谁看|运行载体)\s*[:：])",
                     m_dep.group(1),
                 )[0]
                 is_tpl_dep = bool(
@@ -1783,7 +2670,7 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
                     dep_clean = strip_placeholder_spans(dep_raw).strip(" \t\u3000；;。")
                     depends = dep_clean if dep_clean else "—"
             m_tname = re.search(
-                r"(?:^|[\s\u3000；;|｜,，])任务名\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;]+|\s*[|｜]\s*)(?:依赖|产物类型|复核要求|成品给谁看)\s*[:：]|$)",
+                r"(?:^|[\s\u3000；;|｜,，])任务名\s*[:：]\s*(.*?)(?=(?:[\s\u3000；;]+|\s*[|｜]\s*)(?:依赖|产物类型|复核要求|成品给谁看|运行载体)\s*[:：]|$)",
                 s,
             )
             if m_tname and not explicit_task_name:
@@ -1805,6 +2692,13 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
                 rev_occurrences += 1
                 if not review_requirement:
                     review_requirement = _clean_review_requirement(m_rev.group(1))
+            for m_et in re.finditer(
+                rf"(?:^|[\s\u3000；;|｜,，])运行载体\s*[:：]\s*(.*?)(?={_HDR_NEXT_FIELD}|$)",
+                s,
+            ):
+                exec_tgt_occurrences += 1
+                if not execution_target:
+                    execution_target = _clean_execution_target(m_et.group(1))
             m_aud = re.search(
                 rf"(?:^|[\s\u3000；;|｜,，])成品给谁看\s*[:：]\s*(.*?)(?={_HDR_NEXT_FIELD}|$)",
                 s,
@@ -1817,6 +2711,8 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
         dup_fields.append("产物类型")
     if rev_occurrences > 1:
         dup_fields.append("复核要求")
+    if exec_tgt_occurrences > 1:
+        dup_fields.append("运行载体")
 
     final_task_name = explicit_task_name or base_task_name
     return CardHeaderInfo(
@@ -1834,6 +2730,7 @@ def parse_card_header(text: str, fallback_stem: str = "") -> CardHeaderInfo:
         cid_mismatch=cid_mismatch,
         review_requirement=review_requirement,
         duplicate_fields=tuple(dup_fields),
+        execution_target=execution_target,
     )
 
 
@@ -1931,7 +2828,7 @@ def parse_card_state_note(text: str) -> str:
 
 _EXECUTOR_LINE_RE = re.compile(r"^(?:[-*+][ \t]+)?\*{0,2}执行方\*{0,2}[ \t]*[:：](.*)$")
 _REVIEWER_LINE_RE = re.compile(
-    r"^(?:[-*+][ \t]+)?\*{0,2}复核方\*{0,2}"
+    rf"^(?:[-*+][ \t]+)?\*{{0,2}}{_REVIEWER_PREFIX_RE_SRC}?\*{{0,2}}复核方\*{{0,2}}"
     r"(?:[ \t]*(?:（[^（）\n]{1,24}）|\([^()\n]{1,24}\)|【[^【】\n]{1,24}】|\[[^\[\]\n]{1,24}\]|[RrvV]?\d{1,2}))?"
     r"\*{0,2}[ \t]*[:：](.*)$"
 )
@@ -1944,17 +2841,20 @@ def _extract_progress_role_entries(text: str, role: str) -> list[tuple[str, str]
     entries: list[tuple[str, str]] = []
     for b in extract_progress_blocks(doc):
         if b.kind == "list_item" and b.indent == 0:
-            pairs = list(zip(b.lines[:1], b.line_inlines[:1]))
+            triples = [(b.start_line, b.lines[0], b.line_inlines[0])]
         elif b.kind == "paragraph":
-            pairs = [
-                (raw_ln, spans)
-                for raw_ln, spans in zip(b.lines, b.line_inlines)
+            triples = [
+                (b.start_line + offset, raw_ln, spans)
+                for offset, (raw_ln, spans) in enumerate(zip(b.lines, b.line_inlines))
                 if raw_ln and raw_ln[0] not in (" ", "\t", ">")
             ]
         else:
             continue
-        for _, spans in pairs:
-            ln = "".join(sp.raw for sp in spans if sp.kind != "comment").strip()
+        for line_idx, _, spans in triples:
+            if role == "reviewer":
+                ln = _line_visible_excluding_unclosed_comment(doc, line_idx, spans).strip()
+            else:
+                ln = "".join(sp.raw for sp in spans if sp.kind != "comment").strip()
             if not ln or ln.startswith(">"):
                 continue
             m = line_re.match(ln)
@@ -2316,6 +3216,54 @@ def extract_prompt_headings(text: str) -> list[str]:
     return [b.title for b in doc.blocks if b.kind == "heading" and PROMPT_TITLE_RE.search(b.title)]
 
 
+def prompt_section_has_fenced_code(body: str) -> bool:
+    """Return True iff section body contains >=1 closed, non-empty fenced code block (``` or ~~~),
+    skipping HTML comments and rejecting fences inside an unclosed `<!--` ambiguity zone."""
+    sec_doc = parse_markdown(body, strip_comments=True)
+    for blk in sec_doc.blocks:
+        if (
+            blk.kind == "fenced_code"
+            and blk.is_closed
+            and len(blk.lines) >= 2
+            and _line_unclosed_comment_cutoff(sec_doc, blk.start_line) is None
+        ):
+            if "\n".join(blk.lines[1:-1]).strip():
+                return True
+    return False
+
+
+def find_prompt_sections_without_fence(text: str) -> list[str]:
+    """Return titles of prompt sections matched by extract_prompt_headings that lack a closed,
+    non-empty fenced code block outside HTML comments and unclosed `<!--` ambiguity zones."""
+    doc = parse_markdown(text, strip_comments=True)
+    blocks = doc.blocks
+    headings = [(idx, b) for idx, b in enumerate(blocks) if b.kind == "heading"]
+    missing: list[str] = []
+    n_blocks = len(blocks)
+    for h_pos, (blk_idx, b) in enumerate(headings):
+        if not PROMPT_TITLE_RE.search(b.title):
+            continue
+        end_blk_idx = n_blocks
+        for nxt_blk_idx, nxt in headings[h_pos + 1 :]:
+            if nxt.level <= b.level:
+                end_blk_idx = nxt_blk_idx
+                break
+        has_valid_fence = False
+        for blk in blocks[blk_idx + 1 : end_blk_idx]:
+            if (
+                blk.kind == "fenced_code"
+                and blk.is_closed
+                and len(blk.lines) >= 2
+                and _line_unclosed_comment_cutoff(doc, blk.start_line, min_inline_line=b.start_line) is None
+                and "\n".join(blk.lines[1:-1]).strip()
+            ):
+                has_valid_fence = True
+                break
+        if not has_valid_fence:
+            missing.append(b.title)
+    return missing
+
+
 def top_card_sections(text: str, k: int = 3) -> str:
     doc = parse_markdown(text)
     h2_starts = [b.start_line for b in doc.blocks if b.kind == "heading" and b.level == 2]
@@ -2368,7 +3316,7 @@ def is_handoff_heading(title: str) -> bool:
     """Recognized handoff headings: contain Handoff/交接, start with date, or start with T<id> + date.
     Headings whose subject is an archive/snapshot notice ('## 归档说明...', '## 2026-09-15 归档说明', '## 现状一屏...')
     are NOT handoff headings, whereas real handoffs mentioning '归档' in their topic ('## Handoff（2026-11-11，T5 归档整理）') ARE.
-    Note (T13d 建议 2): Both ## and ### are valid handoff levels; avoid using 'Handoff'/'交接' in inner ### subheadings."""
+    Note: Both ## and ### are valid handoff levels; avoid using 'Handoff'/'交接' in inner ### subheadings."""
     t = title.strip()
     if not t:
         return False
@@ -2488,7 +3436,7 @@ def status_fallback_scan(status: str, today: date) -> tuple[Optional[date], list
     doc = parse_markdown(status)
     lines_buf: list[str] = []
     for b in doc.blocks:
-        if b.kind in ("fenced_code", "indented_code", "html_comment", "heading"):
+        if b.kind in (*_NON_CONTENT_BLOCK_KINDS, "heading"):
             continue
         for ln in b.visible_lines(include_code=False):
             if re.search(r"STATUS_归档_|更早的交接段已归档", ln):
@@ -2505,7 +3453,7 @@ def missing_handoff_sections(seg: str) -> list[str]:
     seg_doc = parse_markdown(seg)
     visible_lines: list[str] = []
     for b in seg_doc.blocks:
-        if b.kind in ("fenced_code", "indented_code", "html_comment"):
+        if b.kind in _NON_CONTENT_BLOCK_KINDS:
             continue
         if b.kind == "heading":
             visible_lines.append(b.lines[0])
@@ -2543,7 +3491,7 @@ def extract_sec3_info(agents_text: str, today: date) -> Sec3Info:
 
     vis_lines: list[str] = []
     for b in sec_blocks:
-        if b.kind in ("fenced_code", "indented_code", "html_comment"):
+        if b.kind in _NON_CONTENT_BLOCK_KINDS:
             continue
         if b.kind == "heading":
             vis_lines.append(" ".join(b.visible_lines(include_code=False)))
@@ -2597,11 +3545,52 @@ class TldrInfo:
     raw_text: str
 
 
+_ANGLE_PLACEHOLDER_RE = re.compile(r"<[^>\s]+>")
+
+
+def extract_scope_anchor_detailed(text: str) -> tuple[str, list[str]]:
+    """Extract filled `路径锚点` value from preamble before first H2.
+    Returns (anchor, issues). Placeholder values (including `<课题名>/<线目录>`) yield ('', []).
+    Conflicting duplicate declarations yield ('', [issue])."""
+    doc = parse_markdown(text, strip_comments=True)
+    found: list[str] = []
+    seen_ci: set[str] = set()
+    for b in doc.blocks:
+        if b.kind == "heading" and b.level >= 2:
+            break
+        if b.kind in _NON_CONTENT_BLOCK_KINDS:
+            continue
+        for ln in b.lines:
+            s = _render_header_visible_text(re.sub(r"^(?:>\s*)+", "", ln).strip()).strip()
+            m = re.match(r"^(?:[-*+]\s+)?(?:路径锚点|项目路径标识|Scope\s*Anchor)\s*[:：]\s*(.*)$", s, re.I)
+            if m:
+                val = m.group(1).strip(" \t`*")
+                if (
+                    not val
+                    or PLACEHOLDER_RE.search(val)
+                    or PLACEHOLDER_SPAN_RE.search(val)
+                    or _ANGLE_PLACEHOLDER_RE.search(val)
+                ):
+                    continue
+                if val.casefold() not in seen_ci:
+                    seen_ci.add(val.casefold())
+                    found.append(val)
+    if len(found) > 1:
+        return "", [f"入口存在多个相互矛盾的路径锚点声明（{' / '.join(found[:4])}），请仅保留唯一有效路径锚点"]
+    return (found[0], []) if found else ("", [])
+
+
+def extract_scope_anchor(text: str) -> str:
+    """Extract filled `路径锚点` value from preamble before first H2, or '' if absent/placeholder/ambiguous."""
+    anchor, _ = extract_scope_anchor_detailed(text)
+    return anchor
+
+
 def extract_tldr_info(agents_text: str, today: date) -> TldrInfo:
     doc = parse_markdown(agents_text)
     start_b_idx: Optional[int] = None
     for idx, b in enumerate(doc.blocks):
-        if b.kind in ("fenced_code", "indented_code", "html_comment"):
+        if b.kind in _NON_CONTENT_BLOCK_KINDS:
             continue
         if b.kind == "heading" and b.level == 2:
             if re.search(r"TL;DR", b.title, re.I):
@@ -2642,7 +3631,7 @@ def extract_tldr_info(agents_text: str, today: date) -> TldrInfo:
         tldr_blocks.append(b)
 
     content_blocks = [
-        b for b in tldr_blocks if b.kind not in ("fenced_code", "indented_code", "html_comment")
+        b for b in tldr_blocks if b.kind not in _NON_CONTENT_BLOCK_KINDS
     ]
     raw_text = "\n".join(b.raw_text for b in content_blocks)
     vis_non_code_lines: list[str] = []
@@ -3071,7 +4060,7 @@ def _cli_main(argv: Optional[list[str]] = None) -> int:
 
     parser = argparse.ArgumentParser(description="handoff_lib 维护工具（生成或校验 协作规矩.md 首行哈希）")
     parser.add_argument("--stamp-rules", metavar="FILE", help="计算正文 SHA-256 并写入 FILE 第一行（UTF-8 LF）")
-    parser.add_argument("--rules-version", default="0.6.0", help="写入首行的规矩版本号（默认 0.6.0）")
+    parser.add_argument("--rules-version", default="0.6.1", help="写入首行的规矩版本号（默认 0.6.1）")
     parser.add_argument("--verify-rules", metavar="FILE", help="校验 FILE 的首行版本与正文 SHA-256")
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)

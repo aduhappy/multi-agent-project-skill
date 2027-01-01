@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 436 74" width="436" height="74" role="img" aria-label="multi-agent-project">
+  <title>multi-agent-project</title>
+  <style>
+    .wm-title { fill: #1e293b; }
+    .wm-node { stroke: #3b6998; fill: #eff6ff; }
+    .wm-hub { fill: #1e3a5f; }
+    .wm-line { stroke: #64748b; }
+    @media (prefers-color-scheme: dark) {
+      .wm-title { fill: #e6edf3; }
+      .wm-node { stroke: #60a5fa; fill: #1e293b; }
+      .wm-hub { fill: #3b82f6; }
+      .wm-line { stroke: #94a3b8; }
+    }
+  </style>
+  <g id="brand-mark" transform="translate(14, 11)">
+    <line class="wm-line" x1="12" y1="12" x2="36" y2="26" stroke-width="2" stroke-linecap="round"/>
+    <line class="wm-line" x1="12" y1="26" x2="36" y2="26" stroke-width="2" stroke-linecap="round"/>
+    <line class="wm-line" x1="12" y1="40" x2="36" y2="26" stroke-width="2" stroke-linecap="round"/>
+    <circle class="wm-node" cx="10" cy="12" r="5" stroke-width="2"/>
+    <circle class="wm-node" cx="10" cy="26" r="5" stroke-width="2"/>
+    <circle class="wm-node" cx="10" cy="40" r="5" stroke-width="2"/>
+    <rect class="wm-hub" x="32" y="13" width="22" height="26" rx="5"/>
+    <line x1="37" y1="21" x2="49" y2="21" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+    <line x1="37" y1="26" x2="49" y2="26" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+    <line x1="37" y1="31" x2="45" y2="31" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+  </g>
+  <g id="brand-text" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif">
+    <text class="wm-title" x="80" y="48" font-size="35" font-weight="700" letter-spacing="-0.6">multi-agent-project</text>
+  </g>
+</svg>

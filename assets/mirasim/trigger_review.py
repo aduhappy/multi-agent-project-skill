@@ -50,6 +50,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -168,8 +169,12 @@ _UNBRACKETED_FAMILY_STOP_RE = re.compile(
     re.IGNORECASE,
 )
 
+_REVIEWER_PREFIX_RE_SRC = (
+    r"(?:(?:[一二三四五六七八九十\d]{1,2}审|初审|复审|终审|盲审|跨家族|[Rr]\d{1,2})"
+    r"(?:[ \t]*[-－][ \t]*|[ \t]+)?)"
+)
 _REVIEWER_PROGRESS_LINE_RE = re.compile(
-    r"^[-*+][ \t]+\*{0,2}复核方\*{0,2}"
+    rf"^(?:[-*+][ \t]+)?\*{{0,2}}{_REVIEWER_PREFIX_RE_SRC}?\*{{0,2}}复核方\*{{0,2}}"
     r"(?:[ \t]*(?:（[^（）\n]{1,24}）|\([^()\n]{1,24}\)|【[^【】\n]{1,24}】|\[[^\[\]\n]{1,24}\]|[RrvV]?\d{1,2}))?"
     r"\*{0,2}[ \t]*[：:][ \t]*(.*)$"
 )
@@ -2968,15 +2973,34 @@ def load_state(state_path: Path, *, strict: bool = False) -> dict[str, Any]:
 def update_ledger_atomic(
     state_path: Path,
     mutator: Callable[[dict[str, Any]], tuple[bool, Any]],
+    *,
+    after_commit: Callable[[Any], None] | None = None,
+    on_error: Callable[[], None] | None = None,
 ) -> Any:
-    """Serialize shared review ledger read-modify-write under an O_EXCL lock (<state_path>.lock)."""
+    """Serialize shared review ledger read-modify-write under an O_EXCL lock (<state_path>.lock).
+
+    If ``after_commit`` is supplied, it runs while still holding ``<state_path>.lock`` right after
+    the ledger write commits, so per-fp lock cleanup cannot race with a concurrent re-claim.
+    If ``on_error`` is supplied and an exception occurs before commit finishes, it runs while still
+    holding ``<state_path>.lock`` so newly created per-fp locks can be rolled back atomically.
+    """
     lock_path = Path(f"{state_path}.lock")
     token = acquire_retry_excl_lock(lock_path, kind="review_ledger")
     try:
-        state = load_state(state_path, strict=True)
-        changed, result = mutator(state)
-        if changed:
-            atomic_write_json(state_path, state)
+        try:
+            state = load_state(state_path, strict=True)
+            changed, result = mutator(state)
+            if changed:
+                atomic_write_json(state_path, state)
+        except BaseException:
+            if on_error is not None:
+                try:
+                    on_error()
+                except Exception:
+                    pass
+            raise
+        if after_commit is not None:
+            after_commit(result)
         return result
     finally:
         release_retry_excl_lock(lock_path, token)
@@ -3082,26 +3106,160 @@ def remove_lock_if_matches(
     lock_path: Path,
     expected_fp: str | None = None,
     expected_pid: int | None = None,
+    expected_client_ref: str | None = None,
+    expected_lock_token: str | None = None,
+    *,
+    allow_legacy_tokenless: bool = False,
+    legacy_owner_pid: int | None = None,
 ) -> bool:
+    """Remove per-fp lock fail-closed only when ownership metadata matches this round.
+
+    If the on-disk lock carries a per-round unique identity (``lock_token`` and/or ``client_ref``),
+    removal requires exact matching proof from the caller; missing or mismatched proof preserves
+    the lock. Tokenless legacy/crash locks are only removed when ``allow_legacy_tokenless=True``
+    (called inside a serialized ledger transaction) and the lock's PID is either absent, dead, or
+    matches ``legacy_owner_pid``.
+    """
     if not lock_path.exists():
         return False
     try:
-        meta = json.loads(lock_path.read_text(encoding="utf-8"))
+        raw_meta = json.loads(lock_path.read_text(encoding="utf-8"))
     except Exception:
-        meta = {}
-    if isinstance(meta, dict):
-        if expected_fp is not None and meta.get("fp") not in (None, expected_fp):
+        return False
+    if not isinstance(raw_meta, dict):
+        return False
+    meta = raw_meta
+    if expected_fp is not None and meta.get("fp") != expected_fp:
+        return False
+    if expected_pid is not None and meta.get("pid") != expected_pid:
+        return False
+
+    lock_tok = meta.get("lock_token")
+    lock_cref = meta.get("client_ref")
+    has_lock_tok = isinstance(lock_tok, str) and bool(lock_tok.strip())
+    has_lock_cref = isinstance(lock_cref, str) and bool(lock_cref.strip())
+    has_exp_tok = isinstance(expected_lock_token, str) and bool(expected_lock_token.strip())
+    has_exp_cref = isinstance(expected_client_ref, str) and bool(expected_client_ref.strip())
+
+    if has_lock_tok:
+        if not has_exp_tok or lock_tok != expected_lock_token:
             return False
-        if expected_pid is not None and meta.get("pid") not in (None, expected_pid):
+    if has_lock_cref:
+        if not has_exp_cref or lock_cref != expected_client_ref:
             return False
+
+    if not has_lock_tok and not has_lock_cref:
+        if not allow_legacy_tokenless:
+            return False
+        meta_pid = meta.get("pid")
+        if meta_pid is not None:
+            pid_matches_owner = legacy_owner_pid is not None and meta_pid == legacy_owner_pid
+            if not pid_matches_owner and is_pid_alive(meta_pid):
+                return False
+
     return _unlink_with_retry(lock_path)
 
 
-def release_lock_safely(lock_path: Path, expected_pid: int, expected_fp: str | None = None) -> None:
+def release_lock_safely(
+    lock_path: Path,
+    expected_pid: int,
+    expected_fp: str | None = None,
+    expected_client_ref: str | None = None,
+    expected_lock_token: str | None = None,
+    *,
+    state_path: Path | None = None,
+) -> bool:
+    """Release this round's per-fp lock safely.
+
+    When ``state_path`` is provided, serializes under ``<state_path>.lock``, reloads the current
+    ledger record for ``expected_fp``, and removes ``lock_path`` ONLY if the current ledger record
+    still belongs to this round's ``(client_ref, lock_token)`` and the on-disk lock matches.
+    """
+    if state_path is not None:
+        ledger_lock = Path(f"{state_path}.lock")
+        token = None
+        try:
+            token = acquire_retry_excl_lock(ledger_lock, kind="review_ledger")
+            latest_state, _err = _load_state_strict_for_reconcile(state_path)
+            if latest_state is None:
+                return False
+            if expected_fp is not None:
+                cur = latest_state.get("triggered", {}).get(expected_fp)
+                if not isinstance(cur, dict):
+                    return False
+                if expected_client_ref is not None and cur.get("client_ref") != expected_client_ref:
+                    return False
+                if expected_lock_token is not None and cur.get("lock_token") != expected_lock_token:
+                    return False
+            return remove_lock_if_matches(
+                lock_path,
+                expected_fp=expected_fp,
+                expected_pid=expected_pid,
+                expected_client_ref=expected_client_ref,
+                expected_lock_token=expected_lock_token,
+                allow_legacy_tokenless=False,
+            )
+        except (OSError, SystemExit):
+            return False
+        finally:
+            if token is not None:
+                release_retry_excl_lock(ledger_lock, token)
     try:
-        remove_lock_if_matches(lock_path, expected_fp=expected_fp, expected_pid=expected_pid)
+        return remove_lock_if_matches(
+            lock_path,
+            expected_fp=expected_fp,
+            expected_pid=expected_pid,
+            expected_client_ref=expected_client_ref,
+            expected_lock_token=expected_lock_token,
+            allow_legacy_tokenless=False,
+        )
     except OSError:
-        pass
+        return False
+
+
+def _extract_caller_round_proof(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """Validate optional caller-supplied ``--client-ref`` / ``--lock-token`` round identity arguments."""
+    raw_cref = getattr(args, "client_ref", None)
+    req_cref: str | None = None
+    if raw_cref is not None:
+        s_cref = str(raw_cref).strip()
+        if not s_cref:
+            raise SystemExit("[ERROR] --client-ref 不能为空。")
+        req_cref = s_cref
+
+    raw_tok = getattr(args, "lock_token", None)
+    req_tok: str | None = None
+    if raw_tok is not None:
+        s_tok = str(raw_tok).strip()
+        if not s_tok:
+            raise SystemExit("[ERROR] --lock-token 不能为空。")
+        req_tok = s_tok
+
+    return req_cref, req_tok
+
+
+def _assert_round_ownership(
+    rec: dict[str, Any],
+    fp: str,
+    action: str,
+    req_cref: str | None,
+    req_tok: str | None,
+) -> None:
+    """Fail-closed when caller-provided round identity does not match the current ledger record."""
+    if req_cref is not None:
+        cur_cref = rec.get("client_ref")
+        if not isinstance(cur_cref, str) or cur_cref != req_cref:
+            raise SystemExit(
+                f"[BLOCKED] 轮次归属不匹配（fp={fp}，当前 client_ref={cur_cref!r}，"
+                f"请求 client_ref={req_cref!r}），拒绝执行 {action}，已保留当前账本与锁原样。"
+            )
+    if req_tok is not None:
+        cur_tok = rec.get("lock_token")
+        if not isinstance(cur_tok, str) or cur_tok != req_tok:
+            raise SystemExit(
+                f"[BLOCKED] 轮次归属不匹配（fp={fp}，lock_token 不符），"
+                f"拒绝执行 {action}，已保留当前账本与锁原样。"
+            )
 
 
 def build_reverify_guidance(prev_report_display: Path, prev_report_sha256: str) -> str:
@@ -3475,12 +3633,14 @@ def handle_commit(args: argparse.Namespace, state_path: Path, locks_dir: Path) -
         raise SystemExit("[ERROR] --commit 需要 --fp 与非空 --session-key 参数。")
     fp = args.fp.strip()
     clean_skey = args.session_key.strip()
+    req_cref, req_tok = _extract_caller_round_proof(args)
 
     def _commit_tx(cur_state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         triggered = cur_state.setdefault("triggered", {})
         rec = triggered.get(fp)
         if not isinstance(rec, dict):
             raise SystemExit(f"[ERROR] 复核账本中未找到 fp={fp}。")
+        _assert_round_ownership(rec, fp, "--commit", req_cref, req_tok)
         cur_status = rec.get("status", "success")
         if cur_status != "pending":
             raise SystemExit(
@@ -3494,13 +3654,26 @@ def handle_commit(args: argparse.Namespace, state_path: Path, locks_dir: Path) -
         rec["ts"] = committed_at
         return True, dict(rec)
 
-    rec = update_ledger_atomic(state_path, _commit_tx)
-    lock_removed = remove_lock_if_matches(locks_dir / f"review_{fp}.lock", expected_fp=fp)
+    lock_removed_box = [False]
+
+    def _after_commit_lock(committed_rec: dict[str, Any]) -> None:
+        lock_removed_box[0] = remove_lock_if_matches(
+            locks_dir / f"review_{fp}.lock",
+            expected_fp=fp,
+            expected_client_ref=committed_rec.get("client_ref"),
+            expected_lock_token=committed_rec.get("lock_token"),
+            allow_legacy_tokenless=True,
+            legacy_owner_pid=committed_rec.get("pid"),
+        )
+
+    rec = update_ledger_atomic(state_path, _commit_tx, after_commit=_after_commit_lock)
+    lock_removed = lock_removed_box[0]
 
     print(json.dumps({
         "ok": True,
         "action": "COMMITTED",
         "fp": fp,
+        "client_ref": rec.get("client_ref"),
         "sessionKey": rec["sessionKey"],
         "committed_at": rec["committed_at"],
         "lock_removed": lock_removed,
@@ -3508,17 +3681,272 @@ def handle_commit(args: argparse.Namespace, state_path: Path, locks_dir: Path) -
     return 0
 
 
+def _quote_cli_arg(val: str, *, shell: str | None = None) -> str:
+    """Quote a CLI argument as a shell verbatim literal without variable or command expansion."""
+    cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", val)
+    eff_shell = (shell or ("powershell" if os.name == "nt" else "posix")).lower()
+    if eff_shell == "powershell":
+        if not cleaned:
+            return "''"
+        if re.fullmatch(r"[A-Za-z0-9._/\\:-]+", cleaned) and not cleaned.startswith("-"):
+            return cleaned
+        escaped = cleaned
+        for q_ch in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+            escaped = escaped.replace(q_ch, q_ch + q_ch)
+        return f"'{escaped}'"
+    return shlex.quote(cleaned)
+
+
+def _format_cli_command(argv: list[str], *, shell: str | None = None) -> str:
+    parts: list[str] = []
+    for idx, tok in enumerate(argv):
+        if idx < 2 or (tok.startswith("--") and re.fullmatch(r"--[a-z0-9-]+", tok)):
+            parts.append(tok)
+        else:
+            parts.append(_quote_cli_arg(tok, shell=shell))
+    return " ".join(parts)
+
+
+def build_suggested_recovery_entries(
+    rec: dict[str, Any],
+    args: argparse.Namespace,
+) -> tuple[list[str], list[list[str]]]:
+    """Build up to 2 sanitized reusable recovery commands + structured argv arrays (fail-safe; never raises)."""
+    try:
+        ws_raw = str(rec.get("workspace") or getattr(args, "workspace", None) or "").strip()
+        card_raw = str(rec.get("card") or rec.get("card_id") or getattr(args, "card", None) or "").strip()
+        if not ws_raw or not card_raw:
+            return [], []
+
+        cfg = load_config(getattr(args, "config", None))
+        assistants = cfg.get("assistants") or {}
+        if not isinstance(assistants, dict) or not assistants:
+            return [], []
+
+        raw_mode = str(
+            rec.get("requested_mode")
+            or rec.get("delivery_mode")
+            or rec.get("mode")
+            or "mcp-lock"
+        ).strip().lower()
+        if raw_mode not in ("auto", "chat", "prompt", "mcp-lock"):
+            raw_mode = "mcp-lock"
+
+        orig_token = str(rec.get("reviewer_id") or rec.get("reviewer") or "").strip()
+        orig_id = norm_reviewer(orig_token, cfg) if orig_token else None
+        chosen = assistants.get(orig_id) if orig_id else None
+
+        try:
+            ws_cf = load_workspace_custom_families(Path(ws_raw))
+        except (Exception, SystemExit):
+            ws_cf = {}
+        eff_cf = merge_custom_families(cfg.get("custom_families") or {}, ws_cf)
+
+        exec_fams_set: set[str] = set()
+        exec_fams_lower: set[str] = set()
+        raw_ef = rec.get("executor_families")
+        if isinstance(raw_ef, list):
+            for ef in raw_ef:
+                if isinstance(ef, str) and ef.strip():
+                    ef_clean = _nfkc_strip(ef)
+                    if ef_clean and not _is_reserved_unknown(ef_clean):
+                        exec_fams_set.add(ef_clean)
+                        exec_fams_lower.add(ef_clean.lower())
+        if not exec_fams_lower:
+            try:
+                card_p_str = str(rec.get("card_path") or "").strip()
+                card_p = Path(card_p_str) if card_p_str else find_card(Path(ws_raw), card_raw)
+                if card_p.is_file():
+                    _, exec_line = extract_progress_section_fields(card_p.read_text(encoding="utf-8", errors="replace"))
+                    for ef in detect_families(exec_line, eff_cf):
+                        if ef and not _is_reserved_unknown(ef):
+                            ef_clean = _nfkc_strip(ef)
+                            exec_fams_set.add(ef_clean)
+                            exec_fams_lower.add(ef_clean.lower())
+            except (Exception, SystemExit):
+                pass
+
+        reverify_argv: list[str] = []
+        if rec.get("reverify") and rec.get("prev_report"):
+            prev_rep_str = str(rec["prev_report"])
+            if prev_rep_str.startswith("-"):
+                reverify_argv = ["--reverify", f"--prev-report={prev_rep_str}"]
+            else:
+                reverify_argv = ["--reverify", "--prev-report", prev_rep_str]
+
+        reviewer_argv: list[str] = ["--reviewer", orig_id] if orig_id else []
+        suggestions: list[str] = []
+        suggestions_argv: list[list[str]] = []
+
+        # 1. Next available & pre-verified fallback source for the original reviewer
+        if isinstance(chosen, dict):
+            fallbacks: list[dict[str, Any]] = list(chosen.get("fallbacks") or [])
+            if fallbacks:
+                cur_fb_idx = rec.get("fallback_index")
+                cur_src = str(rec.get("source") or "").strip()
+                fb_used = bool(rec.get("fallback_source_used"))
+
+                primary_src_norm = ""
+                for raw_p in ((chosen.get("prompt_fallback") or {}).get("source"), chosen.get("source")):
+                    if isinstance(raw_p, str) and not _has_unicode_cf(raw_p):
+                        s_p = _nfkc_strip(raw_p)
+                        if s_p:
+                            primary_src_norm = s_p
+                            break
+                primary_cmp = (primary_src_norm or "primary").lower()
+
+                start_idx: int | None = None
+                if isinstance(cur_fb_idx, int) and not isinstance(cur_fb_idx, bool) and cur_fb_idx >= 0:
+                    start_idx = cur_fb_idx + 1
+                elif fb_used and cur_src:
+                    matched_idx = -1
+                    for i, fb in enumerate(fallbacks):
+                        fb_s = str(fb.get("source") or f"fallback-{i}").strip()
+                        if fb_s.lower() == cur_src.lower():
+                            matched_idx = i
+                            break
+                    start_idx = (matched_idx + 1) if matched_idx >= 0 else 0
+                else:
+                    matched_idx = -1
+                    if cur_src and cur_src.lower() != primary_cmp:
+                        for i, fb in enumerate(fallbacks):
+                            fb_s = str(fb.get("source") or f"fallback-{i}").strip()
+                            if fb_s.lower() == cur_src.lower():
+                                matched_idx = i
+                                break
+                    start_idx = (matched_idx + 1) if matched_idx >= 0 else 0
+
+                if start_idx is not None:
+                    for cand_idx in range(start_idx, len(fallbacks)):
+                        cand_fb = fallbacks[cand_idx]
+                        if not isinstance(cand_fb, dict):
+                            continue
+                        earlier_names = {
+                            _nfkc_strip(fb_j["source"]).lower()
+                            for fb_j in fallbacks[:cand_idx]
+                            if isinstance(fb_j, dict)
+                            and isinstance(fb_j.get("source"), str)
+                            and not _has_unicode_cf(fb_j["source"])
+                            and _nfkc_strip(fb_j["source"])
+                        }
+                        raw_src = cand_fb.get("source")
+                        clean_src = ""
+                        if isinstance(raw_src, str) and not _has_unicode_cf(raw_src):
+                            if not any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_src):
+                                clean_src = _nfkc_strip(raw_src)
+                        is_ambiguous = (
+                            not clean_src
+                            or clean_src.lower() in ("primary", "next", "unknown")
+                            or bool(re.fullmatch(r"-?\d+", clean_src))
+                            or clean_src.startswith("-")
+                            or (bool(primary_src_norm) and clean_src.lower() == primary_src_norm.lower())
+                            or (clean_src.lower() in earlier_names)
+                        )
+                        cand_tokens = [str(cand_idx)] if is_ambiguous else [clean_src, str(cand_idx)]
+                        verified_tok: str | None = None
+                        for tok in cand_tokens:
+                            try:
+                                _pf, _src, _is_fb, _fb_i = resolve_delivery_source(
+                                    chosen, tok, exec_fams_set, extra_families=eff_cf
+                                )
+                                if _is_fb and _fb_i == cand_idx:
+                                    verified_tok = tok
+                                    break
+                            except (Exception, SystemExit):
+                                continue
+                        if verified_tok is not None:
+                            fb_mode = "prompt" if raw_mode == "chat" else raw_mode
+                            argv = [
+                                "python",
+                                "trigger_review.py",
+                                "--workspace",
+                                ws_raw,
+                                "--card",
+                                card_raw,
+                                "--mode",
+                                fb_mode,
+                                *reviewer_argv,
+                                "--fallback-source",
+                                verified_tok,
+                                *reverify_argv,
+                            ]
+                            suggestions_argv.append(argv)
+                            suggestions.append(_format_cli_command(argv))
+                            break
+
+        # 2. Next eligible cross-family reviewer
+        orig_fam = ""
+        if isinstance(chosen, dict):
+            orig_fam = _nfkc_strip(str(chosen.get("family") or ""))
+        if not orig_fam:
+            orig_fam = _nfkc_strip(str(rec.get("reviewer_family") or ""))
+        orig_fam_lower = orig_fam.lower() if orig_fam and not _is_reserved_unknown(orig_fam) else ""
+
+        seen_ids: set[str] = set()
+        ordered_ids: list[str] = []
+        for aid in list(cfg.get("code_order") or []) + list(cfg.get("prose_order") or []) + list(assistants.keys()):
+            if aid in assistants and aid not in seen_ids:
+                seen_ids.add(aid)
+                ordered_ids.append(aid)
+
+        has_alt_reviewer = False
+        for aid in ordered_ids:
+            if orig_id and aid == orig_id:
+                continue
+            cand = assistants[aid]
+            cand_fam = _nfkc_strip(str(cand.get("family") or ""))
+            if not cand_fam or _is_reserved_unknown(cand_fam):
+                continue
+            cand_fam_lower = cand_fam.lower()
+            if orig_fam_lower and cand_fam_lower == orig_fam_lower:
+                continue
+            if cand_fam_lower in exec_fams_lower:
+                continue
+            has_alt_reviewer = True
+            break
+
+        if has_alt_reviewer:
+            next_mode = "prompt" if (raw_mode == "chat" and reverify_argv) else raw_mode
+            argv = [
+                "python",
+                "trigger_review.py",
+                "--workspace",
+                ws_raw,
+                "--card",
+                card_raw,
+                "--mode",
+                next_mode,
+                *reviewer_argv,
+                "--next-reviewer",
+                *reverify_argv,
+            ]
+            suggestions_argv.append(argv)
+            suggestions.append(_format_cli_command(argv))
+
+        return suggestions[:2], suggestions_argv[:2]
+    except (Exception, SystemExit):
+        return [], []
+
+
+def build_suggested_recovery(rec: dict[str, Any], args: argparse.Namespace) -> list[str]:
+    """Build up to 2 sanitized reusable recovery commands for --void / --fail (fail-safe; never raises)."""
+    cmds, _ = build_suggested_recovery_entries(rec, args)
+    return cmds
+
+
 def handle_fail(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> int:
     if not args.fp:
         raise SystemExit("[ERROR] --fail 需要 --fp 参数。")
     fp = args.fp.strip()
     err_msg = (args.error or "marked failed by caller").strip()
+    req_cref, req_tok = _extract_caller_round_proof(args)
 
     def _fail_tx(cur_state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         triggered = cur_state.setdefault("triggered", {})
         rec = triggered.get(fp)
         if not isinstance(rec, dict):
             raise SystemExit(f"[ERROR] 复核账本中未找到 fp={fp}。")
+        _assert_round_ownership(rec, fp, "--fail", req_cref, req_tok)
         cur_status = rec.get("status", "success")
         if cur_status != "pending":
             raise SystemExit(
@@ -3532,16 +3960,32 @@ def handle_fail(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> 
         rec["failed_at"] = failed_at
         return True, dict(rec)
 
-    rec = update_ledger_atomic(state_path, _fail_tx)
-    lock_removed = remove_lock_if_matches(locks_dir / f"review_{fp}.lock", expected_fp=fp)
+    lock_removed_box = [False]
+
+    def _after_fail_lock(failed_rec: dict[str, Any]) -> None:
+        lock_removed_box[0] = remove_lock_if_matches(
+            locks_dir / f"review_{fp}.lock",
+            expected_fp=fp,
+            expected_client_ref=failed_rec.get("client_ref"),
+            expected_lock_token=failed_rec.get("lock_token"),
+            allow_legacy_tokenless=True,
+            legacy_owner_pid=failed_rec.get("pid"),
+        )
+
+    rec = update_ledger_atomic(state_path, _fail_tx, after_commit=_after_fail_lock)
+    lock_removed = lock_removed_box[0]
+    sugs, sugs_argv = build_suggested_recovery_entries(rec, args)
 
     print(json.dumps({
         "ok": True,
         "action": "MARKED_FAILURE",
         "fp": fp,
+        "client_ref": rec.get("client_ref"),
         "error": rec["error"],
         "failed_at": rec["failed_at"],
         "lock_removed": lock_removed,
+        "suggested_recovery": sugs,
+        "suggested_recovery_argv": sugs_argv,
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -3857,232 +4301,268 @@ def handle_reconcile(args: argparse.Namespace, state_path: Path, locks_dir: Path
             continue
 
         reconciled_at = utc_now_iso()
+        orig_rec_cref = rec.get("client_ref")
+        orig_rec_tok = rec.get("lock_token")
+        orig_rec_started = rec.get("started_at")
         if matched_key:
-            def _apply_reconcile_ok(cur_state: dict[str, Any]) -> tuple[bool, bool]:
+            def _apply_reconcile_ok(cur_state: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
                 cur = cur_state.setdefault("triggered", {}).get(fp)
                 if not isinstance(cur, dict) or cur.get("status", "success") != "pending":
-                    return False, False
+                    return False, None
+                if (
+                    cur.get("client_ref") != orig_rec_cref
+                    or cur.get("lock_token") != orig_rec_tok
+                    or cur.get("started_at") != orig_rec_started
+                ):
+                    return False, None
                 cur["status"] = "success"
                 cur["delivery_mode"] = cur.get("delivery_mode") or cur.get("mode") or "mcp-lock"
                 cur["sessionKey"] = matched_key
                 cur["reconciled_at"] = reconciled_at
                 cur["reconcile_outcome"] = "matched_live_session"
                 cur["ts"] = reconciled_at
-                return True, True
+                return True, dict(cur)
 
-            applied = update_ledger_atomic(state_path, _apply_reconcile_ok)
-            if applied:
-                remove_lock_if_matches(lock_path, expected_fp=fp)
+            def _after_reconcile_ok(applied_rec: dict[str, Any] | None) -> None:
+                if applied_rec is not None:
+                    remove_lock_if_matches(
+                        lock_path,
+                        expected_fp=fp,
+                        expected_client_ref=applied_rec.get("client_ref"),
+                        expected_lock_token=applied_rec.get("lock_token"),
+                        allow_legacy_tokenless=True,
+                        legacy_owner_pid=applied_rec.get("pid"),
+                    )
+
+            applied_rec = update_ledger_atomic(state_path, _apply_reconcile_ok, after_commit=_after_reconcile_ok)
+            if applied_rec is not None:
                 results.append({
                     "fp": fp,
                     "outcome": "reconciled_success",
                     "sessionKey": matched_key,
                 })
         else:
-            def _apply_reconcile_fail(cur_state: dict[str, Any]) -> tuple[bool, bool]:
+            def _apply_reconcile_fail(cur_state: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
                 cur = cur_state.setdefault("triggered", {}).get(fp)
                 if not isinstance(cur, dict) or cur.get("status", "success") != "pending":
-                    return False, False
+                    return False, None
+                if (
+                    cur.get("client_ref") != orig_rec_cref
+                    or cur.get("lock_token") != orig_rec_tok
+                    or cur.get("started_at") != orig_rec_started
+                ):
+                    return False, None
                 cur["status"] = "failure"
                 cur["error_code"] = "reconciled_no_session"
                 cur["error"] = "reconciled_no_session"
                 cur["error_msg"] = "reconciled against live sessions: no matching session created"
                 cur["reconciled_at"] = reconciled_at
                 cur["reconcile_outcome"] = "no_live_session"
-                return True, True
+                return True, dict(cur)
 
-            applied = update_ledger_atomic(state_path, _apply_reconcile_fail)
-            if applied:
-                remove_lock_if_matches(lock_path, expected_fp=fp)
+            def _after_reconcile_fail(applied_rec: dict[str, Any] | None) -> None:
+                if applied_rec is not None:
+                    remove_lock_if_matches(
+                        lock_path,
+                        expected_fp=fp,
+                        expected_client_ref=applied_rec.get("client_ref"),
+                        expected_lock_token=applied_rec.get("lock_token"),
+                        allow_legacy_tokenless=True,
+                        legacy_owner_pid=applied_rec.get("pid"),
+                    )
+
+            applied_rec = update_ledger_atomic(state_path, _apply_reconcile_fail, after_commit=_after_reconcile_fail)
+            if applied_rec is not None:
                 results.append({
                     "fp": fp,
                     "outcome": "reconciled_failure",
                     "error_code": "reconciled_no_session",
                 })
 
-    # Part 2: Orphan-lock recovery for review_*.lock only (strict ledger reload -> fail-closed!)
-    ledger_missing = not state_path.is_file()
-    latest_state, latest_err = _load_state_strict_for_reconcile(state_path)
-    if latest_state is None:
-        err_msg = latest_err or f"复核账本损坏或不可读：{state_path}"
-        print(json.dumps({
-            "ok": False,
-            "action": "RECONCILE_ABORTED_CORRUPT_LEDGER",
-            "state_path": str(state_path),
-            "error": err_msg,
-        }, ensure_ascii=False, indent=2))
-        print(err_msg, file=sys.stderr)
-        return 1
-    latest_triggered = latest_state["triggered"]
+    # Part 2: Orphan-lock recovery for review_*.lock only, serialized under <state_path>.lock
+    # so ledger reload, lock-file inspection, and orphan unlink cannot race with a concurrent re-claim.
     ledger_missing_indeterminate = False
+    ledger_lock_path = Path(f"{state_path}.lock")
+    part2_lock_token = acquire_retry_excl_lock(ledger_lock_path, kind="review_ledger")
+    try:
+        now_part2 = utc_now()
+        ledger_missing = not state_path.is_file()
+        latest_state, latest_err = _load_state_strict_for_reconcile(state_path)
+        if latest_state is None:
+            err_msg = latest_err or f"复核账本损坏或不可读：{state_path}"
+            print(json.dumps({
+                "ok": False,
+                "action": "RECONCILE_ABORTED_CORRUPT_LEDGER",
+                "state_path": str(state_path),
+                "error": err_msg,
+            }, ensure_ascii=False, indent=2))
+            print(err_msg, file=sys.stderr)
+            return 1
+        latest_triggered = latest_state["triggered"]
 
-    if locks_dir.is_dir():
-        for lf in sorted(locks_dir.glob("review_*.lock")):
-            meta: dict[str, Any] = {}
-            meta_parse_ok = False
-            try:
-                raw_meta = json.loads(lf.read_text(encoding="utf-8"))
-                if isinstance(raw_meta, dict):
-                    meta = raw_meta
-                    meta_parse_ok = True
-            except Exception:
-                meta = {}
-
-            file_fp = lf.stem[len("review_"):] if lf.stem.startswith("review_") else None
-            raw_meta_fp = meta.get("fp")
-            meta_errors: list[str] = []
-            if meta_parse_ok:
-                if "fp" in meta and (not isinstance(raw_meta_fp, str) or not raw_meta_fp.strip()):
-                    meta_errors.append("invalid_fp_type")
-                elif isinstance(raw_meta_fp, str) and file_fp and raw_meta_fp != file_fp:
-                    meta_errors.append("fp_filename_mismatch")
-                if "detached_hold" in meta and not isinstance(meta["detached_hold"], bool):
-                    meta_errors.append("invalid_detached_hold_type")
-                if "mode" in meta and meta["mode"] is not None and not isinstance(meta["mode"], str):
-                    meta_errors.append("invalid_mode_type")
-                if "hold_ttl_sec" in meta and meta["hold_ttl_sec"] is not None:
-                    hv = meta["hold_ttl_sec"]
-                    if isinstance(hv, bool) or not isinstance(hv, (int, float)) or hv < 0:
-                        meta_errors.append("invalid_hold_ttl_sec")
-                if "hold_expires_at" in meta and meta["hold_expires_at"] is not None:
-                    ev = meta["hold_expires_at"]
-                    if not isinstance(ev, str) or parse_iso(ev) is None:
-                        meta_errors.append("invalid_hold_expires_at")
-                if (
-                    "started_at" not in meta
-                    or not isinstance(meta["started_at"], str)
-                    or parse_iso(meta["started_at"]) is None
-                ):
-                    meta_errors.append("invalid_started_at")
-                if "pid" in meta and (
-                    isinstance(meta["pid"], bool)
-                    or not isinstance(meta["pid"], int)
-                    or meta["pid"] <= 0
-                ):
-                    meta_errors.append("invalid_pid_type")
-
-            l_fp = raw_meta_fp if (isinstance(raw_meta_fp, str) and raw_meta_fp.strip()) else file_fp
-            if args.fp and l_fp and l_fp != args.fp and (not file_fp or file_fp != args.fp):
-                continue
-
-            rec = latest_triggered.get(l_fp) if l_fp else None
-            if rec is None and file_fp and file_fp != l_fp:
-                rec = latest_triggered.get(file_fp)
-            if isinstance(rec, dict) and rec.get("status", "success") == "pending":
-                continue
-
-            l_pid = meta.get("pid")
-            l_started = parse_iso(meta.get("started_at")) if isinstance(meta.get("started_at"), str) else None
-            if l_started is None:
+        if locks_dir.is_dir():
+            for lf in sorted(locks_dir.glob("review_*.lock")):
+                meta: dict[str, Any] = {}
+                meta_parse_ok = False
                 try:
-                    l_started = datetime.fromtimestamp(lf.stat().st_mtime, tz=timezone.utc)
-                except OSError:
-                    l_started = now
-            age_sec = (now - l_started).total_seconds()
-            alive = is_pid_alive(l_pid)
-            is_terminal_rec = isinstance(rec, dict) and rec.get("status", "success") in ("success", "failure", "voided")
+                    raw_meta = json.loads(lf.read_text(encoding="utf-8"))
+                    if isinstance(raw_meta, dict):
+                        meta = raw_meta
+                        meta_parse_ok = True
+                except Exception:
+                    meta = {}
 
-            # Fail-closed guard: unparseable or abnormal lock metadata without terminal ledger proof -> keep unless --force-reconcile
-            if (not is_terminal_rec) and ((not meta_parse_ok) or bool(meta_errors)) and not args.force_reconcile:
-                if ledger_missing:
-                    ledger_missing_indeterminate = True
-                kept_bad: dict[str, Any] = {
-                    "file": lf.name,
-                    "fp": l_fp,
-                    "pid": l_pid,
-                    "age_seconds": round(age_sec, 1),
-                    "abnormal_lock_meta": True,
-                    "reason": (
-                        "INDETERMINATE_LEDGER_STATE"
-                        if ledger_missing
-                        else "abnormal_lock_meta_kept"
-                    ),
-                }
-                if not meta_parse_ok:
-                    kept_bad["corrupt_lock_meta"] = True
-                if meta_errors:
-                    kept_bad["meta_errors"] = meta_errors
-                if ledger_missing:
-                    kept_bad["ledger_missing_indeterminate"] = True
-                orphan_skipped_active.append(kept_bad)
-                continue
+                file_fp = lf.stem[len("review_"):] if lf.stem.startswith("review_") else None
+                raw_meta_fp = meta.get("fp")
+                meta_errors: list[str] = []
+                if meta_parse_ok:
+                    if "fp" in meta and (not isinstance(raw_meta_fp, str) or not raw_meta_fp.strip()):
+                        meta_errors.append("invalid_fp_type")
+                    elif isinstance(raw_meta_fp, str) and file_fp and raw_meta_fp != file_fp:
+                        meta_errors.append("fp_filename_mismatch")
+                    if "detached_hold" in meta and not isinstance(meta["detached_hold"], bool):
+                        meta_errors.append("invalid_detached_hold_type")
+                    if "mode" in meta and meta["mode"] is not None and not isinstance(meta["mode"], str):
+                        meta_errors.append("invalid_mode_type")
+                    if "hold_ttl_sec" in meta and meta["hold_ttl_sec"] is not None:
+                        hv = meta["hold_ttl_sec"]
+                        if isinstance(hv, bool) or not isinstance(hv, (int, float)) or hv < 0:
+                            meta_errors.append("invalid_hold_ttl_sec")
+                    if "hold_expires_at" in meta and meta["hold_expires_at"] is not None:
+                        ev = meta["hold_expires_at"]
+                        if not isinstance(ev, str) or parse_iso(ev) is None:
+                            meta_errors.append("invalid_hold_expires_at")
+                    if (
+                        "started_at" not in meta
+                        or not isinstance(meta["started_at"], str)
+                        or parse_iso(meta["started_at"]) is None
+                    ):
+                        meta_errors.append("invalid_started_at")
+                    if "pid" in meta and (
+                        isinstance(meta["pid"], bool)
+                        or not isinstance(meta["pid"], int)
+                        or meta["pid"] <= 0
+                    ):
+                        meta_errors.append("invalid_pid_type")
 
-            # Fail-closed guard: active detached_hold lock within hold_ttl_sec MUST NEVER be deleted
-            # as a dead_pid_orphan when no terminal ledger proof exists (including missing ledger!).
-            l_detached = (meta.get("detached_hold") is True) or (meta.get("mode") == "mcp-lock")
-            if l_detached and not is_terminal_rec:
-                raw_ttl = meta.get("hold_ttl_sec")
-                eff_hold_ttl = (
-                    int(raw_ttl)
-                    if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool) and raw_ttl >= 0
-                    else DEFAULT_HOLD_TTL_SEC
-                )
-                hold_exp_dt = parse_iso(meta.get("hold_expires_at"))
-                hold_expired = (age_sec > eff_hold_ttl) or (hold_exp_dt is not None and now > hold_exp_dt)
-                if not hold_expired and not args.force_reconcile:
-                    kept_item: dict[str, Any] = {
+                l_fp = raw_meta_fp if (isinstance(raw_meta_fp, str) and raw_meta_fp.strip()) else file_fp
+                if args.fp and l_fp and l_fp != args.fp and (not file_fp or file_fp != args.fp):
+                    continue
+
+                rec = latest_triggered.get(l_fp) if l_fp else None
+                if rec is None and file_fp and file_fp != l_fp:
+                    rec = latest_triggered.get(file_fp)
+                if isinstance(rec, dict) and rec.get("status", "success") == "pending":
+                    continue
+
+                l_pid = meta.get("pid")
+                l_started = parse_iso(meta.get("started_at")) if isinstance(meta.get("started_at"), str) else None
+                if l_started is None:
+                    try:
+                        l_started = datetime.fromtimestamp(lf.stat().st_mtime, tz=timezone.utc)
+                    except OSError:
+                        l_started = now_part2
+                age_sec = (now_part2 - l_started).total_seconds()
+                alive = is_pid_alive(l_pid)
+                is_terminal_rec = isinstance(rec, dict) and rec.get("status", "success") in ("success", "failure", "voided")
+
+                # Fail-closed guard: unparseable or abnormal lock metadata without terminal ledger proof -> keep unless --force-reconcile
+                if (not is_terminal_rec) and ((not meta_parse_ok) or bool(meta_errors)) and not args.force_reconcile:
+                    if ledger_missing:
+                        ledger_missing_indeterminate = True
+                    kept_bad: dict[str, Any] = {
                         "file": lf.name,
                         "fp": l_fp,
                         "pid": l_pid,
-                        "detached_hold": True,
-                        "hold_ttl_sec": eff_hold_ttl,
                         "age_seconds": round(age_sec, 1),
+                        "abnormal_lock_meta": True,
                         "reason": (
                             "INDETERMINATE_LEDGER_STATE"
                             if ledger_missing
-                            else "detached_hold_active_kept"
+                            else "abnormal_lock_meta_kept"
                         ),
                     }
+                    if not meta_parse_ok:
+                        kept_bad["corrupt_lock_meta"] = True
+                    if meta_errors:
+                        kept_bad["meta_errors"] = meta_errors
                     if ledger_missing:
-                        ledger_missing_indeterminate = True
-                        kept_item["ledger_missing_indeterminate"] = True
-                    orphan_skipped_active.append(kept_item)
+                        kept_bad["ledger_missing_indeterminate"] = True
+                    orphan_skipped_active.append(kept_bad)
                     continue
 
-                # Detached hold has expired (or --force-reconcile): reclaim only when expired or forced
-                try:
-                    lf.unlink()
-                    orphan_reclaimed.append({
-                        "file": lf.name,
-                        "fp": l_fp,
-                        "pid": l_pid,
-                        "pid_alive": alive,
-                        "detached_hold": True,
-                        "age_seconds": round(age_sec, 1),
-                        "reason": (
-                            "detached_hold_expired_orphan"
-                            if hold_expired
-                            else "force_reconcile_detached_orphan"
-                        ),
-                    })
-                except OSError:
-                    pass
-                continue
+                # Fail-closed guard: active detached_hold lock within hold_ttl_sec MUST NEVER be deleted
+                # as a dead_pid_orphan when no terminal ledger proof exists (including missing ledger!).
+                l_detached = (meta.get("detached_hold") is True) or (meta.get("mode") == "mcp-lock")
+                if l_detached and not is_terminal_rec:
+                    raw_ttl = meta.get("hold_ttl_sec")
+                    eff_hold_ttl = (
+                        int(raw_ttl)
+                        if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool) and raw_ttl >= 0
+                        else DEFAULT_HOLD_TTL_SEC
+                    )
+                    hold_exp_dt = parse_iso(meta.get("hold_expires_at"))
+                    hold_expired = (age_sec > eff_hold_ttl) or (hold_exp_dt is not None and now_part2 > hold_exp_dt)
+                    if not hold_expired and not args.force_reconcile:
+                        kept_item: dict[str, Any] = {
+                            "file": lf.name,
+                            "fp": l_fp,
+                            "pid": l_pid,
+                            "detached_hold": True,
+                            "hold_ttl_sec": eff_hold_ttl,
+                            "age_seconds": round(age_sec, 1),
+                            "reason": (
+                                "INDETERMINATE_LEDGER_STATE"
+                                if ledger_missing
+                                else "detached_hold_active_kept"
+                            ),
+                        }
+                        if ledger_missing:
+                            ledger_missing_indeterminate = True
+                            kept_item["ledger_missing_indeterminate"] = True
+                        orphan_skipped_active.append(kept_item)
+                        continue
 
-            if is_terminal_rec or (not alive) or (age_sec > lease_sec) or args.force_reconcile:
-                try:
-                    lf.unlink()
-                    orphan_reclaimed.append({
+                    # Detached hold has expired (or --force-reconcile): reclaim only when expired or forced
+                    if _unlink_with_retry(lf):
+                        orphan_reclaimed.append({
+                            "file": lf.name,
+                            "fp": l_fp,
+                            "pid": l_pid,
+                            "pid_alive": alive,
+                            "detached_hold": True,
+                            "age_seconds": round(age_sec, 1),
+                            "reason": (
+                                "detached_hold_expired_orphan"
+                                if hold_expired
+                                else "force_reconcile_detached_orphan"
+                            ),
+                        })
+                    continue
+
+                if is_terminal_rec or (not alive) or (age_sec > lease_sec) or args.force_reconcile:
+                    if _unlink_with_retry(lf):
+                        orphan_reclaimed.append({
+                            "file": lf.name,
+                            "fp": l_fp,
+                            "pid": l_pid,
+                            "pid_alive": alive,
+                            "age_seconds": round(age_sec, 1),
+                            "reason": (
+                                f"terminal_ledger({rec.get('status', 'success')})"
+                                if is_terminal_rec
+                                else ("dead_pid_orphan" if not alive else "lease_expired_orphan")
+                            ),
+                        })
+                else:
+                    orphan_skipped_active.append({
                         "file": lf.name,
                         "fp": l_fp,
                         "pid": l_pid,
-                        "pid_alive": alive,
                         "age_seconds": round(age_sec, 1),
-                        "reason": (
-                            f"terminal_ledger({rec.get('status', 'success')})"
-                            if is_terminal_rec
-                            else ("dead_pid_orphan" if not alive else "lease_expired_orphan")
-                        ),
                     })
-                except OSError:
-                    pass
-            else:
-                orphan_skipped_active.append({
-                    "file": lf.name,
-                    "fp": l_fp,
-                    "pid": l_pid,
-                    "age_seconds": round(age_sec, 1),
-                })
+    finally:
+        release_retry_excl_lock(ledger_lock_path, part2_lock_token)
 
     reconcile_out: dict[str, Any] = {
         "ok": True,
@@ -4102,12 +4582,14 @@ def handle_void(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> 
     reason = (args.reason or "").strip()
     if not reason:
         raise SystemExit("[ERROR] --void 必须提供非空 --reason 说明作废原因。")
+    req_cref, req_tok = _extract_caller_round_proof(args)
 
     def _void_tx(cur_state: dict[str, Any]) -> tuple[bool, tuple[bool, dict[str, Any]]]:
         triggered = cur_state.setdefault("triggered", {})
         rec = triggered.get(fp)
         if not isinstance(rec, dict):
             raise SystemExit(f"[ERROR] 复核账本中未找到 fp={fp}。")
+        _assert_round_ownership(rec, fp, "--void", req_cref, req_tok)
         if rec.get("status") == "voided":
             return False, (True, dict(rec))
 
@@ -4123,21 +4605,36 @@ def handle_void(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> 
         rec["void_reason"] = reason
         return True, (False, dict(rec))
 
-    already_voided, rec = update_ledger_atomic(state_path, _void_tx)
-
     removed_locks: list[str] = []
     lock_path = locks_dir / f"review_{fp}.lock"
-    if remove_lock_if_matches(lock_path, expected_fp=fp):
-        removed_locks.append(lock_path.name)
+
+    def _after_void_lock(tx_res: tuple[bool, dict[str, Any]]) -> None:
+        _already, voided_rec = tx_res
+        if remove_lock_if_matches(
+            lock_path,
+            expected_fp=fp,
+            expected_client_ref=voided_rec.get("client_ref"),
+            expected_lock_token=voided_rec.get("lock_token"),
+            allow_legacy_tokenless=True,
+            legacy_owner_pid=voided_rec.get("pid"),
+        ):
+            removed_locks.append(lock_path.name)
+
+    already_voided, rec = update_ledger_atomic(state_path, _void_tx, after_commit=_after_void_lock)
+
+    suggested_recovery, suggested_recovery_argv = build_suggested_recovery_entries(rec, args)
 
     if already_voided:
         print(json.dumps({
             "ok": True,
             "action": "ALREADY_VOIDED",
             "fp": fp,
+            "client_ref": rec.get("client_ref"),
             "lock_removed": bool(removed_locks),
             "removed_locks": removed_locks,
             "record": rec,
+            "suggested_recovery": suggested_recovery,
+            "suggested_recovery_argv": suggested_recovery_argv,
         }, ensure_ascii=False, indent=2))
         return 0
 
@@ -4145,9 +4642,12 @@ def handle_void(args: argparse.Namespace, state_path: Path, locks_dir: Path) -> 
         "ok": True,
         "action": "VOIDED",
         "fp": fp,
+        "client_ref": rec.get("client_ref"),
         "void_reason": reason,
         "lock_removed": bool(removed_locks),
         "removed_locks": removed_locks,
+        "suggested_recovery": suggested_recovery,
+        "suggested_recovery_argv": suggested_recovery_argv,
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -4240,6 +4740,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--commit", action="store_true", help="Finalize mcp-lock pending review record to success.")
     ap.add_argument("--fail", action="store_true", help="Finalize mcp-lock pending review record to failure.")
     ap.add_argument("--fp", default=None, help="Review fingerprint (used by --commit/--fail/--status/--reconcile).")
+    ap.add_argument(
+        "--client-ref",
+        default=None,
+        help="Optional per-round client_ref ownership proof (for --commit/--fail/--void).",
+    )
+    ap.add_argument(
+        "--lock-token",
+        default=None,
+        help="Optional per-round lock_token ownership proof (for --commit/--fail/--void).",
+    )
     ap.add_argument("--session-key", default=None, help="SessionKey returned by MCP prompt (for --commit).")
     ap.add_argument("--error", default=None, help="Failure reason (for --fail).")
     ap.add_argument("--status", action="store_true", help="Show review ledger records and active review locks.")
@@ -4618,6 +5128,7 @@ def main(argv: list[str] | None = None) -> int:
     mirasim_cmd = None if is_mcp_lock else resolve_mirasim_cmd(args.mirasim_cmd)
     lock_path = locks_dir / f"review_{fp}.lock"
     pid = os.getpid()
+    lock_token = secrets.token_hex(12)
     started_dt = utc_now()
     started_at = started_dt.isoformat()
     hold_expires_at = (
@@ -4628,6 +5139,7 @@ def main(argv: list[str] | None = None) -> int:
         "kind": "review",
         "fp": fp,
         "pid": pid,
+        "lock_token": lock_token,
         "workspace": str(ws),
         "workspace_canonical": ws_canonical,
         "card": args.card,
@@ -4647,8 +5159,7 @@ def main(argv: list[str] | None = None) -> int:
         lock_payload["hold_ttl_sec"] = hold_ttl_sec
         lock_payload["hold_expires_at"] = hold_expires_at
 
-    acquire_excl_lock(lock_path, lock_payload)
-
+    lock_acquired = False
     keep_lock_for_mcp = False
     try:
         pending_record: dict[str, Any] = {
@@ -4675,6 +5186,7 @@ def main(argv: list[str] | None = None) -> int:
             "mode": effective_delivery_mode,
             "detached_hold": is_mcp_lock,
             "client_ref": client_ref,
+            "lock_token": lock_token,
             "pid": pid,
             "sessionKey": None,
         }
@@ -4690,6 +5202,7 @@ def main(argv: list[str] | None = None) -> int:
             pending_record["hold_expires_at"] = hold_expires_at
 
         def _claim_pending(cur_state: dict[str, Any]) -> tuple[bool, tuple[str | None, dict[str, Any] | None]]:
+            nonlocal lock_acquired
             triggered = cur_state.setdefault("triggered", {})
             prev_rec = triggered.get(fp)
             if isinstance(prev_rec, dict):
@@ -4699,6 +5212,10 @@ def main(argv: list[str] | None = None) -> int:
                     return False, ("ALREADY_PENDING", prev_rec)
                 if prev_st == "success" and not args.force:
                     return False, ("ALREADY_TRIGGERED", prev_rec)
+
+            # Acquire per-fp lock INSIDE the ledger transaction lock so claim and --fail/--void/--commit cannot race.
+            acquire_excl_lock(lock_path, lock_payload)
+            lock_acquired = True
 
             history = list(prev_rec.get("history", [])) if isinstance(prev_rec, dict) else []
             if isinstance(prev_rec, dict):
@@ -4713,7 +5230,22 @@ def main(argv: list[str] | None = None) -> int:
             triggered[fp] = rec_copy
             return True, (None, None)
 
-        early_action, existing_prev = update_ledger_atomic(state_path, _claim_pending)
+        def _rollback_claim_lock() -> None:
+            nonlocal lock_acquired
+            if lock_acquired:
+                remove_lock_if_matches(
+                    lock_path,
+                    expected_fp=fp,
+                    expected_pid=pid,
+                    expected_client_ref=client_ref,
+                    expected_lock_token=lock_token,
+                    allow_legacy_tokenless=False,
+                )
+                lock_acquired = False
+
+        early_action, existing_prev = update_ledger_atomic(
+            state_path, _claim_pending, on_error=_rollback_claim_lock
+        )
         if early_action == "ALREADY_PENDING":
             print(json.dumps({
                 "ok": False,
@@ -4743,6 +5275,7 @@ def main(argv: list[str] | None = None) -> int:
                 "fp": fp,
                 "fingerprint": fp,
                 "client_ref": client_ref,
+                "lock_token": lock_token,
                 "lock_file": str(lock_path),
                 "detached_hold": True,
                 "hold_ttl_sec": hold_ttl_sec,
@@ -4753,8 +5286,14 @@ def main(argv: list[str] | None = None) -> int:
                     "atom": "prompt",
                     "args": mcp_args,
                 },
-                "commit_hint": f"trigger_review.py --commit --fp {fp} --session-key <KEY>",
-                "fail_hint": f"trigger_review.py --fail --fp {fp} --error \"<REASON>\"",
+                "commit_hint": (
+                    f"trigger_review.py --commit --fp {fp} --client-ref {client_ref} "
+                    f"--lock-token {lock_token} --session-key <KEY>"
+                ),
+                "fail_hint": (
+                    f"trigger_review.py --fail --fp {fp} --client-ref {client_ref} "
+                    f"--lock-token {lock_token} --error \"<REASON>\""
+                ),
             })
             print(json.dumps(mcp_out, ensure_ascii=False, indent=2))
             return 0
@@ -4762,11 +5301,15 @@ def main(argv: list[str] | None = None) -> int:
         def _persist_failure(delivery_mode: str, err_detail: Any, fb_from: str | None = None) -> None:
             fail_ts = utc_now_iso()
 
-            def _apply_fail(cur_state: dict[str, Any]) -> tuple[bool, None]:
+            def _apply_fail(cur_state: dict[str, Any]) -> tuple[bool, bool]:
                 entry = cur_state.setdefault("triggered", {}).get(fp)
-                if not isinstance(entry, dict):
-                    entry = dict(pending_record)
-                    cur_state["triggered"][fp] = entry
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("status", "success") != "pending"
+                    or entry.get("client_ref") != client_ref
+                    or entry.get("lock_token") != lock_token
+                ):
+                    return False, False
                 entry.update({
                     "status": "failure",
                     "delivery_mode": delivery_mode,
@@ -4775,9 +5318,22 @@ def main(argv: list[str] | None = None) -> int:
                 })
                 if fb_from:
                     entry["fallback_from"] = fb_from
-                return True, None
+                return True, True
 
-            update_ledger_atomic(state_path, _apply_fail)
+            def _after_persist_fail(owned: bool) -> None:
+                nonlocal lock_acquired
+                if owned:
+                    remove_lock_if_matches(
+                        lock_path,
+                        expected_fp=fp,
+                        expected_pid=pid,
+                        expected_client_ref=client_ref,
+                        expected_lock_token=lock_token,
+                        allow_legacy_tokenless=False,
+                    )
+                    lock_acquired = False
+
+            update_ledger_atomic(state_path, _apply_fail, after_commit=_after_persist_fail)
 
         assert mirasim_cmd is not None
         actual_mode = effective_delivery_mode
@@ -4834,6 +5390,8 @@ def main(argv: list[str] | None = None) -> int:
             "prev_report": str(prev_report_display) if prev_report_display else None,
             "prev_report_sha256": prev_report_sha256,
             "client_ref": client_ref,
+            "lock_token": lock_token,
+            "pid": pid,
             "executor_families": sorted(effective_exec_fams),
             "delivery_mode": actual_mode,
         }
@@ -4853,26 +5411,70 @@ def main(argv: list[str] | None = None) -> int:
             record["assistant"] = active_target_meta.get("assistant")
             record["fallback_target"] = delivery_info.get("fallback_target")
 
-        def _commit_success(cur_state: dict[str, Any]) -> tuple[bool, None]:
+        def _commit_success(cur_state: dict[str, Any]) -> tuple[bool, tuple[bool, dict[str, Any] | None]]:
             triggered = cur_state.setdefault("triggered", {})
             existing = triggered.get(fp)
-            if isinstance(existing, dict) and existing.get("history"):
+            if (
+                not isinstance(existing, dict)
+                or existing.get("status", "success") != "pending"
+                or existing.get("client_ref") != client_ref
+                or existing.get("lock_token") != lock_token
+            ):
+                return False, (False, dict(existing) if isinstance(existing, dict) else None)
+            if existing.get("history"):
                 record["history"] = existing["history"]
             triggered[fp] = record
-            return True, None
+            return True, (True, dict(record))
 
-        update_ledger_atomic(state_path, _commit_success)
+        def _after_commit_success(commit_res: tuple[bool, dict[str, Any] | None]) -> None:
+            nonlocal lock_acquired
+            committed_ok, _cur_rec = commit_res
+            if committed_ok:
+                remove_lock_if_matches(
+                    lock_path,
+                    expected_fp=fp,
+                    expected_pid=pid,
+                    expected_client_ref=client_ref,
+                    expected_lock_token=lock_token,
+                    allow_legacy_tokenless=False,
+                )
+                lock_acquired = False
+
+        committed_ok, cur_rec_after = update_ledger_atomic(
+            state_path, _commit_success, after_commit=_after_commit_success
+        )
+        if not committed_ok:
+            print(json.dumps({
+                "ok": False,
+                "action": "ROUND_SUPERSEDED",
+                "fp": fp,
+                "fingerprint": fp,
+                "client_ref": client_ref,
+                "delivery_mode": actual_mode,
+                "current_record": cur_rec_after,
+                "orphaned_delivery": delivery_info,
+                "error": "本轮派发返回时账本记录已被终结或由新轮次接管，已保持当前账本与锁文件原样。",
+            }, ensure_ascii=False, indent=2))
+            return 1
 
         summary["delivery_mode"] = actual_mode
         summary["client_ref"] = client_ref
+        summary["lock_token"] = lock_token
         if fallback_from:
             summary["fallback_from"] = fallback_from
         summary.update(delivery_info)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     finally:
-        if not keep_lock_for_mcp:
-            release_lock_safely(lock_path, pid, expected_fp=fp)
+        if lock_acquired and not keep_lock_for_mcp:
+            release_lock_safely(
+                lock_path,
+                pid,
+                expected_fp=fp,
+                expected_client_ref=client_ref,
+                expected_lock_token=lock_token,
+                state_path=state_path,
+            )
 
 
 if __name__ == "__main__":

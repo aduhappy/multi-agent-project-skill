@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 468" width="1120" height="468" role="img" aria-label="长期归档维护与云端单包协同">
+  <title>长期归档维护与云端单包协同</title>
+  <defs>
+    <marker id="arr-down-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arr-down-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="466" rx="16" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <g id="header">
+    <text x="36" y="42" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="19.5" font-weight="700" fill="#0f172a">长期可维护保障：按需归档滑窗 + 云盘单包协同</text>
+    <text x="1084" y="41" text-anchor="end" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.4" fill="#64748b">控制冷启动体积，冲突即停、失败尝试回滚</text>
+    <line x1="36" y1="58" x2="1084" y2="58" stroke="#e2e8f0" stroke-width="1.2"/>
+  </g>
+
+  <g id="panel-left">
+    <rect x="36" y="76" width="510" height="370" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+    <text x="56" y="106" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#0f172a">A. 入口与状态文件归档（冷热分层）</text>
+
+    <rect x="56" y="122" width="470" height="102" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.3"/>
+    <text x="68" y="143" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.8" font-weight="700" fill="#1d4ed8">活跃热区（每次开窗优先读）</text>
+      <text x="68" y="164" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.3" fill="#1e293b">• AGENTS.md · 软线 15 KB / 硬线 25 KB</text>
+      <text x="68" y="186" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.3" fill="#1e293b">• STATUS.md · 默认目标 5 段/15 KB（保底 2 段，在办卡钉住）</text>
+      <text x="68" y="208" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.3" fill="#1e293b">• 文档/任务卡/ · 活跃与近期收口卡</text>
+
+    <line x1="291" y1="224" x2="291" y2="246" stroke="#0d9488" stroke-width="2" marker-end="url(#arr-down-teal)"/>
+
+    <rect x="56" y="250" width="470" height="44" rx="8" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.3"/>
+    <text x="291" y="268" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.6" font-weight="700" fill="#0f766e">archive_status.py  /  sync_board.py --auto-archive</text>
+    <text x="291" y="286" text-anchor="middle" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="10.6" fill="#115e59">手动可归档 STATUS/AGENTS §3/旧卡与已取代决策；同步联动仅处理 STATUS</text>
+
+    <line x1="291" y1="294" x2="291" y2="312" stroke="#0d9488" stroke-width="2" marker-end="url(#arr-down-teal)"/>
+
+    <rect x="56" y="316" width="470" height="114" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3"/>
+    <text x="68" y="335" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.3" font-weight="700" fill="#334155">冷归档区（真实默认落盘路径）</text>
+      <rect x="68" y="344" width="206" height="21" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="171.0" y="358.5" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="10.2" fill="#334155">文档/STATUS_归档_至&lt;日期&gt;.md</text>
+      <rect x="282" y="344" width="232" height="21" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="398.0" y="358.5" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="10.2" fill="#334155">文档/任务卡/_归档/归档索引.md</text>
+      <rect x="68" y="372" width="366" height="21" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="251.0" y="386.5" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="10.2" fill="#334155">文档/决策记录/决策登记表_已取代归档_至&lt;日期&gt;.md</text>
+    <text x="68" y="417" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="10.8" font-weight="600" fill="#b45309">A003（线级主控默认严格）：超硬线阻断，a003_strict=false 降为警告</text>
+  </g>
+
+  <g id="panel-right">
+    <rect x="574" y="76" width="510" height="370" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+    <text x="594" y="106" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#0f172a">B. 本地 ⇄ 云端沙箱单包协同（Google Drive）</text>
+
+    <rect x="594" y="122" width="470" height="102" rx="10" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.3"/>
+    <text x="606" y="143" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.4" font-weight="700" fill="#b45309">云端沙箱打包（cloud_drop.py pack：打非空载荷单包）</text>
+      <text x="606" y="164" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.3" fill="#1e293b">• 只读云盘文档，不原地覆写原正文</text>
+      <text x="606" y="186" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.3" fill="#1e293b">• 打单包：交付物 + 卡面回写 + 增量交接（主控可 --controlled-update）</text>
+      <text x="606" y="208" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.3" fill="#1e293b">• 外部收件箱投 _云端投递/&lt;项目&gt;/&lt;日期&gt;/；项目内投 文档/_云端投递/</text>
+
+    <line x1="829" y1="224" x2="829" y2="246" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-down-blue)"/>
+
+    <rect x="594" y="250" width="470" height="30" rx="15" fill="#1e3a5f"/>
+    <text x="829" y="269" text-anchor="middle" font-family="Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="11.0" font-weight="600" fill="#ffffff">外部：apply --drop &lt;日期目录&gt;  ｜  项目内：apply [--all-lines]</text>
+
+    <line x1="829" y1="280" x2="829" y2="302" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-down-blue)"/>
+
+    <rect x="594" y="306" width="470" height="124" rx="10" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.3"/>
+    <text x="606" y="328" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="12.8" font-weight="700" fill="#0f766e">本地工作区（cloud_drop.py apply）</text>
+      <text x="606" y="352" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.3" fill="#1e293b">• 两阶段预检 + 路径锚点 + 基线/并发冲突检测（冲突即停）</text>
+      <text x="606" y="376" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.3" fill="#1e293b">• 单文件临时文件原子替换；提交失败尝试回滚并报告未恢复路径</text>
+      <text x="606" y="400" font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, -apple-system, sans-serif" font-size="11.3" fill="#1e293b">• 写 applied_ledger.jsonl 防重放，收口后按需 purge 卸重</text>
+  </g>
+</svg>
